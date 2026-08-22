@@ -275,26 +275,23 @@ class SaltEvent:
 
     # pylint: disable=W1701
     def __del__(self):
-        # On this LTS branch ``__del__`` both surfaces the leak via
-        # ``warn_until_close`` (loud WARNING-level log record and
-        # ``ResourceWarning``) AND falls back to calling ``destroy()`` as
-        # a safety net, so callers that historically relied on GC-time
-        # cleanup (e.g. sseape's fire-and-forget
-        # ``get_master_event(...).fire_event(...)`` pattern) do not
-        # silently leak one ``master_event_pull.ipc`` (and, for
-        # ``listen=True``, one ``master_event_pub.ipc``) socket per
-        # instance.
+        # Deliberately does NOT close the sockets -- Python's ``__del__``
+        # runs during GC (may be arbitrarily delayed, may skip on reference
+        # cycles) and during interpreter shutdown (when the world is
+        # already tearing down and closing sockets can raise from a
+        # partially-freed C extension).  Instead we emit a ``ResourceWarning``
+        # (routed through the Salt logger so it survives Python's default
+        # ``ResourceWarning`` filter) so callers that missed the ``with``
+        # / ``destroy()`` contract surface loudly in tests / sentry / log
+        # aggregators and can be fixed at the source.
         #
-        # The companion change on ``master`` (Potassium) drops the
-        # ``destroy()`` fallback and requires callers to use a context
-        # manager or explicit ``destroy()``; the loud warning here is the
-        # migration signal for that change.
-        #
-        # Python's ``__del__`` runs during GC (may be delayed, may skip
-        # on reference cycles) and during interpreter shutdown (when the
-        # world is already tearing down and closing sockets can raise
-        # from a partially-freed C extension).  Everything below is
-        # guarded so a finalizer never propagates an exception.
+        # Unlike the LTS branch, ``master`` does NOT fall back to
+        # ``self.destroy()`` here -- callers MUST use a context manager
+        # or explicit ``destroy()``.  The WARNING-level log record is
+        # the migration signal for out-of-tree consumers (like sseape's
+        # inline ``get_master_event(...).fire_event(...)`` pattern) that
+        # historically relied on GC-time cleanup before commit
+        # ``0c3f53d9172``.
         try:
             unclosed = (
                 getattr(self, "subscriber", None) is not None
@@ -310,11 +307,6 @@ class SaltEvent:
             source=self,
             log=log,
         )
-        try:
-            self.destroy()
-        except Exception:  # pylint: disable=broad-except
-            # Finalizer must never raise.
-            pass
 
     # pylint: enable=W1701
 

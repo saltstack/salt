@@ -2317,26 +2317,6 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
 
     # pylint: disable=W1701
     def __del__(self):
-        # On this LTS branch ``__del__`` both surfaces the leak via
-        # ``warn_until_close`` (loud WARNING-level log record and
-        # ``ResourceWarning``) AND falls back to calling ``close()`` as
-        # a safety net, so callers that historically relied on GC-time
-        # cleanup (typically ``MinionManager`` teardown paths that
-        # bypass explicit destroy) do not silently leak the pub/pull
-        # sockets, the per-loop cached ``_TCPPubServerPublisher`` map,
-        # the pub_server ``IOStream``, and the io_loop backing them.
-        #
-        # The companion change on ``master`` (Potassium) drops the
-        # ``close()`` fallback and requires callers to use a context
-        # manager or explicit ``close()``; the loud warning here is the
-        # migration signal for that change.
-        #
-        # Python's ``__del__`` runs during GC (may be delayed, may skip
-        # on reference cycles) and during interpreter shutdown (when
-        # the world is already tearing down and closing an
-        # ``IOStream`` or an io_loop can raise from a partially-freed C
-        # extension).  The ``close()`` call chain below is guarded so a
-        # finalizer never propagates an exception.
         if getattr(self, "_creator_pid", None) is not None and (
             os.getpid() != self._creator_pid
         ):
@@ -2346,25 +2326,10 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
             # responsibility).  Precedent: same guard in
             # ``salt/utils/asynchronous.py::SyncWrapper.__del__``.
             return
-        try:
-            already_closed = getattr(self, "_closing", True)
-        except Exception:  # pylint: disable=broad-except
-            return
-        if already_closed:
-            return
-        salt.utils.resource_warnings.warn_until_close(
-            f"unclosed publish server {self!r}", source=self, log=log
-        )
-        try:
-            self.close()
-        except Exception:  # pylint: disable=broad-except
-            # Finalizer must never raise.  ``close()`` walks pub_sock,
-            # ``_async_pub_by_loop`` cached publishers, pub_server,
-            # pull_sock, io_loop -- each step is guarded individually
-            # inside ``close()``.  This outer handler catches any
-            # residual failure from a partially-freed C extension
-            # during interpreter shutdown.
-            pass
+        if not getattr(self, "_closing", True):
+            salt.utils.resource_warnings.warn_until_close(
+                f"unclosed publish server {self!r}", source=self, log=log
+            )
 
     # pylint: enable=W1701
 
@@ -2599,31 +2564,6 @@ class _TCPPubServerPublisher:
 
     # pylint: disable=W1701
     def __del__(self):
-        # On this LTS branch ``__del__`` both surfaces the leak via
-        # ``warn_until_close`` (loud WARNING-level log record and
-        # ``ResourceWarning``) AND falls back to calling ``close()`` as
-        # a safety net, so callers that historically relied on GC-time
-        # cleanup do not silently leak the underlying ``IOStream``
-        # socket FD and the in-flight ``_connecting_future``.
-        #
-        # Motivation: raw ``_TCPPubServerPublisher`` instances get
-        # cached per-loop in ``PublishServer._async_pub_by_loop`` on
-        # the minion; a botched outer teardown that never calls
-        # ``PublishServer.close()`` (see the sibling fixes referenced
-        # from issue #70175) leaves these publishers unclosed and one
-        # ``pull.ipc`` client FD leaks per instance.
-        #
-        # The companion change on ``master`` (Potassium) drops the
-        # ``close()`` fallback and requires callers to use a context
-        # manager or explicit ``close()``; the loud warning here is the
-        # migration signal for that change.
-        #
-        # Python's ``__del__`` runs during GC (may be delayed, may skip
-        # on reference cycles) and during interpreter shutdown (when
-        # the world is already tearing down and touching a tornado
-        # ``IOStream`` can raise from a partially-freed C extension).
-        # The ``close()`` call chain is guarded so a finalizer never
-        # propagates an exception.
         if getattr(self, "_creator_pid", None) is not None and (
             os.getpid() != self._creator_pid
         ):
@@ -2632,24 +2572,10 @@ class _TCPPubServerPublisher:
             # do NOT emit a leak warning.  Same rationale as the
             # ``PublishServer.__del__`` guard above.
             return
-        try:
-            already_closed = getattr(self, "_closing", True)
-        except Exception:  # pylint: disable=broad-except
-            return
-        if already_closed:
-            return
-        salt.utils.resource_warnings.warn_until_close(
-            f"unclosed publisher client {self!r}", source=self, log=log
-        )
-        try:
-            self.close()
-        except Exception:  # pylint: disable=broad-except
-            # Finalizer must never raise.  ``close()`` handles the
-            # ``_connecting_future`` and ``stream.close()`` steps
-            # individually with try/except-pass; this outer handler is
-            # a last resort for partially-freed C extensions during
-            # interpreter shutdown.
-            pass
+        if not getattr(self, "_closing", True):
+            salt.utils.resource_warnings.warn_until_close(
+                f"unclosed publisher client {self!r}", source=self, log=log
+            )
 
     # pylint: enable=W1701
 
