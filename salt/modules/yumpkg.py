@@ -1292,7 +1292,14 @@ def install(
         .. versionadded:: 2014.7.0
 
     skip_verify
-        Skip the GPG verification check (e.g., ``--nogpgcheck``)
+        Skip the GPG verification check. For packages installed from a
+        configured repository this passes ``--nogpgcheck``. For packages
+        installed via the ``sources`` parameter, the RPM signature is
+        checked directly (equivalent to ``rpm -K -v``), since yum/dnf's
+        ``--nogpgcheck``/``gpgcheck`` repo setting does not apply to
+        locally-specified package files. A package with no signature at
+        all, or one signed by a key that isn't trusted on the minion, fails
+        this check.
 
     downloadonly
         Only download the packages, do not install.
@@ -1497,6 +1504,7 @@ def install(
     #
     # The reason that we need both items is to be able to modify the installed
     # version of held packages.
+    errors = []
     if pkg_type == "repository":
         has_wildcards = []
         has_comparison = []
@@ -1520,9 +1528,19 @@ def install(
                 raise CommandExecutionError(f'Advisory id "{advisory_id}" not found')
             else:
                 pkg_params_items.append(advisory_id)
-    else:
+    elif pkg_type == "file":
         pkg_params_items = []
+        verify_result = (
+            None if skip_verify else __salt__["lowpkg.verify_signature"](*pkg_params)
+        )
         for pkg_source in pkg_params:
+            if verify_result is not None and not verify_result.get(pkg_source):
+                errors.append(
+                    "The package {} does not have a valid GPG signature "
+                    "and skip_verify is not enabled. Set 'skip_verify' to "
+                    "True to install it anyway.".format(pkg_source)
+                )
+                continue
             if "lowpkg.bin_pkg_info" in __salt__:
                 rpm_info = __salt__["lowpkg.bin_pkg_info"](pkg_source)
             else:
@@ -1539,8 +1557,9 @@ def install(
                 pkg_params_items.append(
                     [rpm_info["name"], pkg_source, rpm_info["version"]]
                 )
+    else:
+        pkg_params_items = []
 
-    errors = []
     for pkg_item_list in pkg_params_items:
         if pkg_type == "repository":
             pkgname, version_num = pkg_item_list

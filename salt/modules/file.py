@@ -849,25 +849,23 @@ def get_source_sum(
     else:
         try:
             proto = urllib.parse.urlparse(source_hash).scheme
-            if proto in salt.utils.files.VALID_PROTOS:
-                hash_fn = __salt__["cp.cache_file"](
-                    source_hash, saltenv, verify_ssl=verify_ssl
-                )
-                if not hash_fn:
-                    raise CommandExecutionError(
-                        "Source hash file {} not found".format(
-                            salt.utils.url.redact_http_basic_auth(source_hash)
-                        )
-                    )
-            else:
-                if proto != "":
-                    # Some unsupported protocol (e.g. foo://) is being used.
-                    # We'll get into this else block if a hash expression
-                    # (like md5=<md5 checksum here>), but in those cases, the
-                    # protocol will be an empty string, in which case we avoid
-                    # this error condition.
-                    _invalid_source_hash_format()
         except (AttributeError, TypeError):
+            _invalid_source_hash_format()
+            proto = ""
+        if proto in salt.utils.files.VALID_PROTOS:
+            hash_fn = __salt__["cp.cache_file"](
+                source_hash, saltenv, verify_ssl=verify_ssl
+            )
+            if not hash_fn:
+                raise CommandExecutionError(
+                    "Source hash file {} not found".format(
+                        salt.utils.url.redact_http_basic_auth(source_hash)
+                    )
+                )
+        elif proto != "":
+            # Some unsupported protocol (e.g. foo://) is being used.
+            # We'll get into this elif block if proto is non-empty but not
+            # in VALID_PROTOS. hash expressions have proto == "".
             _invalid_source_hash_format()
 
     if hash_fn is not None:

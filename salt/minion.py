@@ -13,6 +13,7 @@ import logging
 import multiprocessing
 import os
 import random
+import secrets
 import signal
 import stat
 import sys
@@ -705,6 +706,49 @@ def _resolve_memory_reference(max_opt):
     return vm.total, vm.used, "system"
 
 
+def _ensure_ipc_write_token(opts):
+    """
+    On Windows the local IPC uses TCP loopback (any local process can
+    connect). Generate a per-startup write token so that handle_event can
+    reject control-plane events that arrive without it (CVE-2026-47855).
+
+    No-op if a token is already present in opts: callers spawning child
+    Minions from a parent process (e.g. MinionManager's per-master Minion
+    instances) must inherit the parent's token via opts rather than
+    generating their own, or the shared token file would be clobbered.
+
+    This must run before the IPC event-listening socket is bound, so there
+    is no window where the socket accepts connections without a token
+    already in place to check against.
+    """
+    if opts.get("ipc_mode") != "tcp" or opts.get("ipc_write_token"):
+        return
+    opts["ipc_write_token"] = secrets.token_hex(32)
+    token_path = os.path.join(opts["sock_dir"], "ipc_write_token")
+    with salt.utils.files.set_umask(0o177):
+        with salt.utils.files.fopen(token_path, "w") as fp_:
+            fp_.write(opts["ipc_write_token"])
+    if salt.utils.platform.is_windows():
+        try:
+            from salt.utils import win_dacl
+
+            win_dacl.set_owner(obj_name=token_path, principal="S-1-5-32-544")
+            dacl = win_dacl.dacl(obj_type="file")
+            for principal in ("S-1-5-18", "S-1-5-32-544", "S-1-3-4"):
+                dacl.add_ace(
+                    principal=principal,
+                    access_mode="grant",
+                    permissions="full_control",
+                    applies_to="this_folder_only",
+                )
+            dacl.save(obj_name=token_path, protected=True)
+        except Exception:  # pylint: disable=broad-except
+            log.critical(
+                "Unable to securely set permissions on IPC write token file '%s'.",
+                token_path,
+            )
+
+
 class MinionBase:
     def __init__(self, opts):
         self.opts = opts
@@ -1183,7 +1227,35 @@ class MinionBase:
                                 ]
                             )
                             if policy == "any" and bool(cnt) or cnt == len(mapping):
-                                self.opts["master"] = proto_data["master"]
+                                discovered_master = proto_data["master"]
+                                # SSDP discovery is unauthenticated; a rogue
+                                # responder can redirect the minion to an
+                                # attacker-controlled master (CVE-2026-47815).
+                                # Config validation (_update_discovery_config)
+                                # already refuses to start in this state unless
+                                # discovery_insecure_auth is set, so this is
+                                # defense-in-depth, not the primary enforcement.
+                                if not self.opts.get("master_finger"):
+                                    if not self.opts.get("discovery_insecure_auth"):
+                                        log.critical(
+                                            "SSDP discovered master '%s' but "
+                                            "master_finger is not configured. "
+                                            "Refusing to connect to an "
+                                            "unverified master. Set "
+                                            "master_finger, or set "
+                                            "discovery_insecure_auth: True to "
+                                            "explicitly allow this.",
+                                            discovered_master,
+                                        )
+                                        return
+                                    log.critical(
+                                        "SSDP discovered master '%s' with no "
+                                        "master_finger configured; proceeding "
+                                        "because discovery_insecure_auth is "
+                                        "set to True.",
+                                        discovered_master,
+                                    )
+                                self.opts["master"] = discovered_master
                                 return
 
     def _return_retry_timer(self, max=False):
@@ -1413,6 +1485,13 @@ class MinionManager(MinionBase):
         self.max_auth_wait = self.opts["acceptance_wait_time_max"]
         self.minions = []
         self.jid_queue = []
+
+        # Must run before _bind() opens the IPC event-listening socket, so
+        # there is no window where it accepts connections before a token
+        # exists to check incoming events against (CVE-2026-47855). Each
+        # per-master Minion spawned later inherits this token via its
+        # deep-copied opts.
+        _ensure_ipc_write_token(self.opts)
 
         self.io_loop = salt.ext.tornado.ioloop.IOLoop.current()
         self.process_manager = ProcessManager(name="MultiMinionProcessManager")
@@ -1670,6 +1749,12 @@ class Minion(MinionBase):
         """
         # this means that the parent class doesn't know *which* master we connect to
         super().__init__(opts)
+
+        # Normally already set by MinionManager before this Minion was
+        # spawned (see _ensure_ipc_write_token's docstring); this is a
+        # fallback for standalone Minion instantiation without a
+        # MinionManager wrapper.
+        _ensure_ipc_write_token(self.opts)
 
         # Clean up stale queue lock that might have been left behind if the minion
         # was killed forcefully (SIGKILL). This ensures recovery on restart.
@@ -3903,6 +3988,30 @@ class Minion(MinionBase):
         if not self.ready:
             raise salt.ext.tornado.gen.Return()
         tag, data = salt.utils.event.SaltEvent.unpack(package)
+
+        # On TCP IPC (Windows) the event pull socket is reachable by any local
+        # process.  Reject control-plane events that lack the per-startup write
+        # token to prevent unprivileged local users from injecting scheduler
+        # or beacon mutations, environment variable changes, forged master
+        # auth credentials, or forwarded requests to the master
+        # (CVE-2026-47855).
+        _IPC_PROTECTED = (
+            "manage_schedule",
+            "manage_beacons",
+            "module_refresh",
+            "environ_setenv",
+            "_minion_mine",
+            "fire_master",
+            "__master_req_channel_payload",
+            "salt/auth/creds",
+        )
+        if self.opts.get("ipc_mode") == "tcp" and self.opts.get("ipc_write_token"):
+            if tag.startswith(_IPC_PROTECTED):
+                if data.get("_ipc_token") != self.opts["ipc_write_token"]:
+                    log.warning(
+                        "Dropping event '%s': missing or invalid IPC token", tag
+                    )
+                    raise salt.ext.tornado.gen.Return()
 
         if "proxy_target" in data and self.opts.get("metaproxy") == "deltaproxy":
             proxy_target = data["proxy_target"]

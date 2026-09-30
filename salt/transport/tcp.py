@@ -432,7 +432,10 @@ class SaltMessageServer(salt.ext.tornado.tcpserver.TCPServer):
         """
         log.trace("Req client %s connected", address)
         self.clients.append((stream, address))
-        unpacker = salt.utils.msgpack.Unpacker()
+        unpacker = salt.utils.msgpack.Unpacker(
+            max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+            **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+        )
         try:
             while True:
                 wire_bytes = yield stream.read_bytes(4096, partial=True)
@@ -445,11 +448,17 @@ class SaltMessageServer(salt.ext.tornado.tcpserver.TCPServer):
                     )
         except _StreamClosedError:
             log.trace("req client disconnected %s", address)
-            unpacker = salt.utils.msgpack.Unpacker()
+            unpacker = salt.utils.msgpack.Unpacker(
+                max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+                **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+            )
             self.remove_client((stream, address))
         except Exception as e:  # pylint: disable=broad-except
             log.trace("other master-side exception: %s", e, exc_info=True)
-            unpacker = salt.utils.msgpack.Unpacker()
+            unpacker = salt.utils.msgpack.Unpacker(
+                max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+                **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+            )
             self.remove_client((stream, address))
             stream.close()
 
@@ -656,7 +665,10 @@ class MessageClient:
     @salt.ext.tornado.gen.coroutine
     def _stream_return(self):
         self._stream_return_running = True
-        unpacker = salt.utils.msgpack.Unpacker()
+        unpacker = salt.utils.msgpack.Unpacker(
+            max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+            **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+        )
         while not self._closed and not self._closing:
             try:
                 wire_bytes = yield self._stream.read_bytes(4096, partial=True)
@@ -696,7 +708,10 @@ class MessageClient:
                 self._stream = None
                 if stream:
                     stream.close()
-                unpacker = salt.utils.msgpack.Unpacker()
+                unpacker = salt.utils.msgpack.Unpacker(
+                    max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+                    **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+                )
                 yield self.connect()
             except TypeError:
                 # This is an invalid transport
@@ -720,7 +735,10 @@ class MessageClient:
                 self._stream = None
                 if stream:
                     stream.close()
-                unpacker = salt.utils.msgpack.Unpacker()
+                unpacker = salt.utils.msgpack.Unpacker(
+                    max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+                    **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+                )
                 yield self.connect()
         self._stream_return_running = False
 
@@ -895,7 +913,10 @@ class PubServer(salt.ext.tornado.tcpserver.TCPServer):
     def _stream_read(
         self, client, _StreamClosedError=salt.ext.tornado.iostream.StreamClosedError
     ):
-        unpacker = salt.utils.msgpack.Unpacker()
+        unpacker = salt.utils.msgpack.Unpacker(
+            max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+            **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+        )
         while not self._closing:
             try:
                 client._read_until_future = client.stream.read_bytes(4096, partial=True)
