@@ -1565,6 +1565,8 @@ def job_status(name, time_fmt="%Y-%m-%dT%H:%M:%S"):
                 event_ret = event_bus.get_event(
                     tag="/salt/minion/minion_schedule_job_status_complete", wait=30
                 )
+                if event_ret is None:
+                    return {}
                 data = event_ret.get("data", {})
                 return convert_datetime_objects_in_dict_to_string(data, time_fmt)
     except KeyError:

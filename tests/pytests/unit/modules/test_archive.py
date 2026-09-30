@@ -1,10 +1,45 @@
 import os.path
+import stat
 
 import pytest
 
 import salt.modules.archive as archive
-from salt.exceptions import CommandNotFoundError
+import salt.utils.platform
+from salt.exceptions import CommandExecutionError, CommandNotFoundError
 from tests.support.mock import MagicMock, patch
+
+
+class SymlinkZipFileMock:
+    """Mock a ZipFile that contains symlink entries for path traversal testing."""
+
+    def __init__(self, symlink_entries):
+        self._symlink_entries = symlink_entries
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def close(self):
+        pass
+
+    def namelist(self):
+        return list(self._symlink_entries.keys())
+
+    def getinfo(self, name):
+        info = MagicMock()
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        return info
+
+    def read(self, name):
+        return self._symlink_entries[name].encode()
+
+    def extract(self, name, dest, password=None):
+        pass
 
 
 class ZipFileMock(MagicMock):
@@ -502,6 +537,65 @@ def test_unzip_raises_exception_if_not_found():
                     template="jinja",
                 )
             assert not mock.called
+
+
+@pytest.mark.skipif(
+    salt.utils.platform.is_windows(), reason="Symlink handling is Linux/macOS only"
+)
+def test_unzip_symlink_path_traversal_raises():
+    """Symlink entries whose resolved path escapes dest raise CommandExecutionError."""
+    traversal_cases = [
+        "app/../../../tmp/escaped",
+        "../escaped",
+        "subdir/../../escaped",
+    ]
+    for malicious_target in traversal_cases:
+        mock_zip = SymlinkZipFileMock({malicious_target: "/etc/passwd"})
+        with patch("zipfile.ZipFile", mock_zip):
+            with pytest.raises(CommandExecutionError, match="outside extraction"):
+                archive.unzip("/fake/archive.zip", "/opt/dest", extract_perms=False)
+
+
+@pytest.mark.skipif(
+    salt.utils.platform.is_windows(), reason="Symlink handling is Linux/macOS only"
+)
+def test_unzip_symlink_within_dest_succeeds():
+    """Symlink entries whose resolved path stays within dest are created normally."""
+    mock_zip = SymlinkZipFileMock({"app/link": "../other/target"})
+    symlink_calls = []
+    with patch("zipfile.ZipFile", mock_zip):
+        with patch(
+            "os.symlink",
+            side_effect=lambda src, dst: symlink_calls.append((src, dst)),
+        ):
+            ret = archive.unzip("/fake/archive.zip", "/opt/dest", extract_perms=False)
+    assert ret == ["app/link"]
+    assert len(symlink_calls) == 1
+    src, dst = symlink_calls[0]
+    assert src == "../other/target"
+    assert dst == os.path.join("/opt/dest", "app/link")
+
+
+@pytest.mark.skipif(
+    salt.utils.platform.is_windows(), reason="Symlink handling is Linux/macOS only"
+)
+def test_unzip_symlink_target_absolute_path_raises():
+    """Symlink entries whose target is an absolute path raise CommandExecutionError."""
+    mock_zip = SymlinkZipFileMock({"app/link": "/etc/shadow"})
+    with patch("zipfile.ZipFile", mock_zip):
+        with pytest.raises(CommandExecutionError, match="symlink target"):
+            archive.unzip("/fake/archive.zip", "/opt/dest", extract_perms=False)
+
+
+@pytest.mark.skipif(
+    salt.utils.platform.is_windows(), reason="Symlink handling is Linux/macOS only"
+)
+def test_unzip_symlink_target_traversal_raises():
+    """Symlink entries whose relative target escapes dest raise CommandExecutionError."""
+    mock_zip = SymlinkZipFileMock({"app/link": "../../../etc/passwd"})
+    with patch("zipfile.ZipFile", mock_zip):
+        with pytest.raises(CommandExecutionError, match="symlink target"):
+            archive.unzip("/fake/archive.zip", "/opt/dest", extract_perms=False)
 
 
 def test_rar():

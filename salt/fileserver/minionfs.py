@@ -37,6 +37,7 @@ import salt.utils.hashutils
 import salt.utils.path
 import salt.utils.stringutils
 import salt.utils.url
+import salt.utils.verify
 import salt.utils.versions
 
 log = logging.getLogger(__name__)
@@ -89,9 +90,22 @@ def find_file(path, tgt_env="base", **kwargs):  # pylint: disable=W0613
         minion, pushed_file = path.split(os.sep, 1)
     except ValueError:
         return fnd
-    if not _is_exposed(minion):
+    if not _is_exposed(minion) or not salt.utils.verify.valid_id(__opts__, minion):
         return fnd
-    full = os.path.join(__opts__["cachedir"], "minions", minion, "files", pushed_file)
+    # Reject absolute pushed_file components; os.path.join would discard the
+    # cachedir prefix entirely if pushed_file begins with os.sep, allowing an
+    # attacker to read arbitrary master filesystem paths.
+    if os.path.isabs(pushed_file):
+        return fnd
+    root = os.path.join(__opts__["cachedir"], "minions", minion, "files")
+    full = os.path.join(root, pushed_file)
+    if not salt.utils.verify.clean_path(
+        root,
+        full,
+        subdir=True,
+        realpath=not __opts__.get("fileserver_followsymlinks", True),
+    ):
+        return fnd
     if os.path.isfile(full) and not salt.fileserver.is_file_ignored(__opts__, full):
         fnd["path"] = full
         fnd["rel"] = path

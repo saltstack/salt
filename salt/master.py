@@ -5202,7 +5202,10 @@ class ClearFuncs(TransportMethods):
             runner_check = self.ckminions.runner_check(
                 auth_check.get("auth_list", []),
                 clear_load["fun"],
-                clear_load.get("kwarg", {}),
+                {
+                    "arg": clear_load.get("arg", []),
+                    "kwarg": clear_load.get("kwarg", {}),
+                },
             )
             if not runner_check:
                 return {
@@ -5278,7 +5281,10 @@ class ClearFuncs(TransportMethods):
             wheel_check = self.ckminions.wheel_check(
                 auth_check.get("auth_list", []),
                 clear_load["fun"],
-                clear_load.get("kwarg", {}),
+                {
+                    "arg": clear_load.get("arg", []),
+                    "kwarg": clear_load.get("kwarg", {}),
+                },
             )
             if not wheel_check:
                 return {
@@ -5805,7 +5811,10 @@ class ClearFuncs(TransportMethods):
             runner_check = self.ckminions.runner_check(
                 auth_check.get("auth_list", []),
                 clear_load["fun"],
-                clear_load.get("kwarg", {}),
+                {
+                    "arg": clear_load.get("arg", []),
+                    "kwarg": clear_load.get("kwarg", {}),
+                },
             )
             if not runner_check:
                 return {
@@ -5860,7 +5869,10 @@ class ClearFuncs(TransportMethods):
             wheel_check = self.ckminions.wheel_check(
                 auth_check.get("auth_list", []),
                 clear_load["fun"],
-                clear_load.get("kwarg", {}),
+                {
+                    "arg": clear_load.get("arg", []),
+                    "kwarg": clear_load.get("kwarg", {}),
+                },
             )
             if not wheel_check:
                 return {

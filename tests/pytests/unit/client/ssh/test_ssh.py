@@ -1,5 +1,6 @@
 import pytest
 
+import salt.client.ssh.client
 import salt.client.ssh.shell
 import salt.config
 import salt.utils.files
@@ -372,3 +373,149 @@ def test_handle_routine_single_run_invalid_retcode(opts, caplog):
 
     assert exit_code == 1
     assert "Got an invalid retcode for host 'localhost': 'None'" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Tests for case-insensitive ProxyCommand filter (CVE-2026-47811)
+# ---------------------------------------------------------------------------
+
+
+class TestSanitizeKwargs:
+    """Tests for salt.client.ssh.client.SSHClient.sanitize_kwargs()."""
+
+    @pytest.fixture
+    def client(self, temp_salt_master):
+        opts = temp_salt_master.config.copy()
+        with patch("salt.client.ssh.client.SSHClient.__init__", return_value=None):
+            obj = salt.client.ssh.client.SSHClient.__new__(
+                salt.client.ssh.client.SSHClient
+            )
+            obj.opts = opts
+            return obj
+
+    def test_proxycommand_exact_case_filtered(self, client):
+        result = client.sanitize_kwargs({"roster": "ProxyCommand /bin/evil"})
+        assert "roster" not in result
+
+    def test_proxycommand_lowercase_filtered(self, client):
+        result = client.sanitize_kwargs({"roster": "proxycommand /bin/evil"})
+        assert "roster" not in result
+
+    def test_proxycommand_uppercase_filtered(self, client):
+        result = client.sanitize_kwargs({"roster": "PROXYCOMMAND /bin/evil"})
+        assert "roster" not in result
+
+    def test_proxycommand_mixed_case_filtered(self, client):
+        result = client.sanitize_kwargs({"roster": "ProXyCOmmAnD /bin/evil"})
+        assert "roster" not in result
+
+    def test_safe_roster_value_passes(self, client):
+        result = client.sanitize_kwargs({"roster": "flat"})
+        assert result.get("roster") == "flat"
+
+    def test_proxycommand_in_list_filtered(self, client):
+        result = client.sanitize_kwargs({"rosters": ["flat", "PROXYCOMMAND /evil"]})
+        assert result.get("rosters") == ["flat"]
+
+    def test_ssh_options_allows_known_safe_option(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["stricthostkeychecking=no"]})
+        assert result.get("ssh_options") == ["stricthostkeychecking=no"]
+
+    def test_ssh_options_rejects_localcommand(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["localcommand=/bin/evil"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_options_rejects_proxyjump(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["proxyjump=evil"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_options_rejects_identityfile(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["identityfile=/etc/shadow"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_options_rejects_match_block(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["match exec /bin/evil"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_options_rejects_unknown_option_case_insensitive(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["LocalCommand=/bin/evil"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_remote_port_forwards_always_rejected(self, client):
+        result = client.sanitize_kwargs(
+            {"ssh_remote_port_forwards": "8080:internal:80"}
+        )
+        assert "ssh_remote_port_forwards" not in result
+
+
+class TestSanitizeKwargsSshOptionSmuggling:
+    """
+    Proof-of-bypass tests for the ssh_options allowlist introduced in
+    CVE-2026-47811. ``_is_safe_ssh_option()`` inspects only
+    ``item.split("=", 1)[0].strip().lower()`` and checks it against
+    ``_SSH_ALLOWED_OPTIONS``. Downstream in
+    ``salt.client.ssh.shell.Shell._ssh_opts`` each accepted item is
+    emitted as ``f"-o {opt}"`` and joined into a single command line
+    that ``_split_cmd`` tokenizes with ``shlex.split``. Any whitespace
+    (space, newline, tab) embedded in an otherwise-allowlisted item
+    survives the key check and is expanded by ``shlex`` into a second
+    ``-o`` token carrying an attacker-controlled directive
+    (``LocalCommand``, ``ProxyCommand``, ``Match exec``, ...).
+
+    Each test below feeds ``sanitize_kwargs`` a smuggle payload whose
+    key portion is allowlisted (``stricthostkeychecking``) and asserts
+    the sanitized ``ssh_options`` list contains no item that
+    ``shlex.split("-o <item>")`` would expand to more than one ``-o``
+    token. The follow-up fix rejects any item containing whitespace
+    or control characters, closing this bypass class.
+    """
+
+    @pytest.fixture
+    def client(self, temp_salt_master):
+        opts = temp_salt_master.config.copy()
+        with patch("salt.client.ssh.client.SSHClient.__init__", return_value=None):
+            obj = salt.client.ssh.client.SSHClient.__new__(
+                salt.client.ssh.client.SSHClient
+            )
+            obj.opts = opts
+            return obj
+
+    @staticmethod
+    def _smuggles_second_o(item):
+        """Return True if the sanitized item, when emitted as ``-o {item}``
+        and passed through ``shlex.split`` (mirroring
+        ``Shell._ssh_opts`` + ``Shell._split_cmd``), expands to more
+        than one ``-o`` token — i.e. the allowlist has been bypassed."""
+        import shlex
+
+        return shlex.split(f"-o {item}").count("-o") > 1
+
+    def test_ssh_options_rejects_space_smuggled_second_o(self, client):
+        """Case A: space-smuggled ``-o LocalCommand=...`` after an
+        allowlisted key must be dropped from ssh_options."""
+        payload = "stricthostkeychecking=no -o LocalCommand=/tmp/evil"
+        result = client.sanitize_kwargs({"ssh_options": [payload]})
+        sanitized = result.get("ssh_options", [])
+        assert not any(
+            self._smuggles_second_o(item) for item in sanitized
+        ), f"space-smuggled second -o survived sanitize_kwargs: {sanitized!r}"
+
+    def test_ssh_options_rejects_newline_smuggled_second_o(self, client):
+        """Case B: newline-smuggled ``-o LocalCommand=...`` after an
+        allowlisted key must be dropped from ssh_options."""
+        payload = "stricthostkeychecking=no\n-o LocalCommand=/tmp/evil"
+        result = client.sanitize_kwargs({"ssh_options": [payload]})
+        sanitized = result.get("ssh_options", [])
+        assert not any(
+            self._smuggles_second_o(item) for item in sanitized
+        ), f"newline-smuggled second -o survived sanitize_kwargs: {sanitized!r}"
+
+    def test_ssh_options_rejects_tab_smuggled_second_o(self, client):
+        """Case C: tab-smuggled ``-o LocalCommand=...`` after an
+        allowlisted key must be dropped from ssh_options."""
+        payload = "stricthostkeychecking=no\t-o LocalCommand=/tmp/evil"
+        result = client.sanitize_kwargs({"ssh_options": [payload]})
+        sanitized = result.get("ssh_options", [])
+        assert not any(
+            self._smuggles_second_o(item) for item in sanitized
+        ), f"tab-smuggled second -o survived sanitize_kwargs: {sanitized!r}"

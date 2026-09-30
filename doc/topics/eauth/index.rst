@@ -73,10 +73,17 @@ modules <all-salt.runners>` the following ``@`` syntax must be used:
           - '@wheel'   # to allow access to all wheel modules
           - '@runner'  # to allow access to all runner modules
           - '@jobs'    # to allow access to the jobs runner and/or wheel module
+          - '@events'  # to allow access to the salt-api event stream
 
 .. note::
-    The runner/wheel markup is different, since there are no minions to scope the
+    The runner/wheel/events markup is different, since there are no minions to scope the
     acl to.
+
+.. note::
+    Accounts without ``@events`` in their ACL cannot access the salt-api
+    event stream. If you need to temporarily restore access for accounts
+    while updating their ACLs, see the ``events_insecure_auth`` master
+    config option.
 
 .. note::
     Globs will not match wheel or runners! They must be explicitly

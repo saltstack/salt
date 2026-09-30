@@ -231,7 +231,13 @@ def verify_files(files, user):
 
 
 def verify_env(
-    dirs, user, permissive=False, pki_dir="", skip_extra=False, root_dir=ROOT_DIR
+    dirs,
+    user,
+    permissive=False,
+    pki_dir="",
+    skip_extra=False,
+    root_dir=ROOT_DIR,
+    token_dir="",
 ):
     """
     Verify that the named directories are in place and that the environment
@@ -253,7 +259,12 @@ def verify_env(
             continue
         if not os.path.isdir(dir_):
             try:
-                with salt.utils.files.set_umask(0o022):
+                # token_dir holds bearer tokens as filenames, so create it
+                # directly at 0o700 instead of the default 0o755, closing
+                # the window where it would otherwise be briefly
+                # world-listable before the chmod below runs.
+                umask = 0o077 if (token_dir and dir_ == token_dir) else 0o022
+                with salt.utils.files.set_umask(umask):
                     os.makedirs(dir_)
                 # If starting the process as root, chown the new dirs
                 if os.getuid() == 0:
@@ -324,6 +335,19 @@ def verify_env(
                         log.critical(
                             'Unable to securely set the permissions of "%s".', dir_
                         )
+
+        # token_dir must be strictly 0o700: token filenames ARE the bearer
+        # tokens, so any group or other read/execute bit lets a local user
+        # enumerate valid eauth tokens by listing the directory.
+        if token_dir and dir_ == token_dir:
+            smode = stat.S_IMODE(mode.st_mode)
+            if smode != 0o700:
+                if os.access(dir_, os.W_OK):
+                    os.chmod(dir_, 0o700)
+                else:
+                    log.critical(
+                        'Unable to securely set the permissions of "%s".', dir_
+                    )
 
     if skip_extra is False:
         # Run the extra verification checks
@@ -542,10 +566,19 @@ def clean_path(root, path, subdir=False, realpath=True):
     normroot = os.path.normpath(root)
     if not os.path.isabs(path):
         path = os.path.join(normroot, path)
-    normpath = os.path.normpath(path)
     if realpath:
+        # Resolve symlinks on the original path before normpath so that a
+        # symlink gadget (e.g. jail/sub/dot -> .) cannot survive normpath
+        # string-folding and then fool the boundary check.
         normroot = _realpath(normroot)
-        normpath = _realpath(normpath)
+        normpath = _realpath(path)
+    else:
+        # Without realpath we cannot follow symlinks, so reject any path that
+        # is not already in normalised form; a non-normalised path could encode
+        # a traversal that normpath folds away before we check the boundary.
+        if path != os.path.normpath(path):
+            return ""
+        normpath = os.path.normpath(path)
     if subdir:
         if os.path.commonpath([normpath, normroot]) == normroot:
             return normpath
@@ -590,6 +623,13 @@ def safe_py_code(code):
     Check a string to see if it has any potentially unsafe routines which
     could be executed via python, this routine is used to improve the
     safety of modules suct as virtualenv
+
+    .. warning::
+        This function is **not** a security boundary.  The keyword blocklist
+        is trivially bypassed (e.g. string concatenation, getattr tricks).
+        Callers that need to embed user input inside executable Python code
+        must use an allowlist or pass the value out-of-band (e.g. as a
+        command-line argument) rather than relying on this check.
     """
     bads = ("import", ";", "subprocess", "eval", "open", "file", "exec", "input")
     for bad in bads:

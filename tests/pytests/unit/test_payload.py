@@ -8,6 +8,7 @@ import datetime
 import logging
 from collections import OrderedDict
 
+import pytest
 import zmq
 
 import salt.exceptions
@@ -303,3 +304,60 @@ def test_SREQ_set_tcp_keepalive():
     )
     socket = req.socket
     assert req._socket.getsockopt(zmq.TCP_KEEPALIVE_INTVL) == 100
+
+
+# ---------------------------------------------------------------------------
+# Tests for payload size limit (CVE-2026-47820)
+# ---------------------------------------------------------------------------
+
+
+def test_loads_rejects_oversized_message():
+    """loads() must reject messages larger than the configured max size."""
+    from salt.exceptions import SaltDeserializationError
+
+    big_msg = b"\x00" * 10
+    with pytest.raises(SaltDeserializationError, match="exceeds maximum"):
+        salt.payload.loads(big_msg, max_size=5)
+
+
+def test_loads_accepts_message_within_limit():
+    """loads() must accept messages within the size limit."""
+    import salt.utils.msgpack
+
+    small_payload = salt.utils.msgpack.dumps({"key": "value"})
+    result = salt.payload.loads(small_payload, max_size=len(small_payload))
+    assert result == {b"key": b"value"} or result == {"key": "value"}
+
+
+def test_loads_no_limit_when_max_size_zero():
+    """Passing max_size=0 disables the size check."""
+    import salt.utils.msgpack
+
+    payload = salt.utils.msgpack.dumps({"key": "value"})
+    result = salt.payload.loads(payload, max_size=0)
+    assert result is not None
+
+
+def test_loads_default_max_size_is_100mib():
+    """_DEFAULT_MAX_PAYLOAD_SIZE is 100 MiB."""
+    assert salt.payload._DEFAULT_MAX_PAYLOAD_SIZE == 100 * 1024 * 1024
+
+
+def test_loads_rejects_oversized_array_element_count():
+    """
+    A message far under the byte-size limit but claiming an element count
+    over max_array_len must still be rejected (CVE-2026-47820) -- bounding
+    wire bytes alone does not bound decoded Python object count/memory.
+    """
+    # array32 header (0xdd) claiming 2,000,000 elements, with no element
+    # data at all -- the overall message is 5 bytes, far under max_size.
+    huge_array_header = b"\xdd" + (2_000_000).to_bytes(4, "big")
+    with pytest.raises(salt.exceptions.SaltDeserializationError):
+        salt.payload.loads(huge_array_header)
+
+
+def test_loads_accepts_array_within_element_count_limit():
+    """loads() must still decode ordinary, reasonably-sized collections."""
+    payload = salt.utils.msgpack.dumps(list(range(10)))
+    result = salt.payload.loads(payload)
+    assert result == list(range(10))

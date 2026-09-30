@@ -229,20 +229,37 @@ def salt_master_factory(
             f"{salt_auth_account_2_factory.group_name}%": [
                 "@wheel",
                 "@runner",
+                "@events",
                 "test.*",
             ],
-            salt_netapi_account_factory.username: ["@wheel", "@runner", "test.*"],
-            salt_eauth_account_factory.username: ["@wheel", "@runner", "test.*"],
+            salt_netapi_account_factory.username: [
+                "@wheel",
+                "@runner",
+                "@events",
+                "test.*",
+            ],
+            salt_eauth_account_factory.username: [
+                "@wheel",
+                "@runner",
+                "@events",
+                "test.*",
+            ],
         },
         "auto": {
             salt_netapi_account_factory.username: [
                 "@wheel",
                 "@runner",
+                "@events",
                 "test.*",
                 "grains.*",
             ],
-            salt_auto_account_factory.username: ["@wheel", "@runner", "test.*"],
-            "*": ["@wheel", "@runner", "test.*"],
+            salt_auto_account_factory.username: [
+                "@wheel",
+                "@runner",
+                "@events",
+                "test.*",
+            ],
+            "*": ["@wheel", "@runner", "@events", "test.*"],
         },
     }
 

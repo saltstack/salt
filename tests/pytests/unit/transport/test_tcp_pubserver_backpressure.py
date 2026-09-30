@@ -66,16 +66,6 @@ pytestmark = [
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "unfixed on 3008.x head as of 2026-08-26 -- PubServer._stream_read "
-        "constructs salt.utils.msgpack.Unpacker() with no max_buffer_size, "
-        "pinning ~1 MB C-heap per subscriber (fuzz report "
-        "agents/reports/fuzz-pubserverchannel-3008x-20260826-0918.md, "
-        "finding P1)"
-    ),
-)
 async def test_pub_server_stream_read_unpacker_has_max_buffer_size_cap(
     master_opts, io_loop
 ):
