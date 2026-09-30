@@ -14,7 +14,6 @@ import sys
 import salt.utils.files
 import salt.utils.path
 import salt.utils.platform
-import salt.utils.verify
 from salt.exceptions import CommandExecutionError, SaltInvocationError
 
 KNOWN_BINARY_NAMES = frozenset(
@@ -449,7 +448,13 @@ def get_distribution_path(venv, distribution):
 
         salt '*' virtualenv.get_distribution_path /path/to/my/venv my_distribution
     """
-    _verify_safe_py_code(distribution)
+    # Allowlist: PEP 508 distribution names are alphanumeric plus [-_.].
+    # Reject anything else before it can be injected into the code string.
+    if not re.match(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$", distribution):
+        raise SaltInvocationError(
+            "Invalid distribution name '{}': only alphanumeric characters, "
+            "dashes, dots, and underscores are allowed.".format(distribution)
+        )
     bin_path = _verify_virtualenv(venv)
 
     ret = __salt__["cmd.exec_code_all"](
@@ -489,7 +494,7 @@ def get_resource_path(venv, package=None, resource=None):
 
         salt '*' virtualenv.get_resource_path /path/to/my/venv my_package my/resource.xml
     """
-    _verify_safe_py_code(package, resource)
+    _verify_safe_resource_args(package, resource)
     bin_path = _verify_virtualenv(venv)
 
     ret = __salt__["cmd.exec_code_all"](
@@ -529,7 +534,7 @@ def get_resource_content(venv, package=None, resource=None):
 
         salt '*' virtualenv.get_resource_content /path/to/my/venv my_package my/resource.xml
     """
-    _verify_safe_py_code(package, resource)
+    _verify_safe_resource_args(package, resource)
     bin_path = _verify_virtualenv(venv)
 
     ret = __salt__["cmd.exec_code_all"](
@@ -569,10 +574,29 @@ def _install_script(source, cwd, python, user, saltenv="base", use_vt=False):
         os.remove(tmppath)
 
 
-def _verify_safe_py_code(*args):
-    for arg in args:
-        if not salt.utils.verify.safe_py_code(arg):
-            raise SaltInvocationError(f"Unsafe python code detected in '{arg}'")
+_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_RESOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-/]*$")
+
+
+def _verify_safe_resource_args(package, resource):
+    """
+    Validate the package/resource identifiers interpolated into code that
+    get_resource_path/get_resource_content execute inside the target
+    virtualenv. safe_py_code's blocklist is bypassable (see its docstring),
+    so use an allowlist instead: package must look like a dotted Python
+    module path, and resource must be a plain relative path with no parent
+    directory traversal.
+    """
+    if not _PACKAGE_NAME_RE.match(package):
+        raise SaltInvocationError(
+            "Invalid package name '{}': only dotted Python identifiers are "
+            "allowed.".format(package)
+        )
+    if not _RESOURCE_NAME_RE.match(resource) or ".." in resource.split("/"):
+        raise SaltInvocationError(
+            "Invalid resource path '{}': must be a relative path with no "
+            "parent directory references.".format(resource)
+        )
 
 
 def _verify_virtualenv(venv_path):

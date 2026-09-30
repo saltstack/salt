@@ -168,6 +168,7 @@ class Master(
             permissive=self.config["permissive_pki_access"],
             root_dir=self.config["root_dir"],
             pki_dir=pki_dir,
+            token_dir=self.config["token_dir"],
         )
 
     def prepare(self):

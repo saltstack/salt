@@ -1192,6 +1192,7 @@ def salt_master_factory(
             salt_api_account_factory.username: [
                 "@wheel",
                 "@runner",
+                "@events",
                 "test.*",
                 "grains.*",
             ],

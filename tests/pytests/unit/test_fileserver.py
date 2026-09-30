@@ -90,6 +90,58 @@ def test_file_server_url_escape(tmp_path):
     assert ret == {"path": "", "rel": ""}
 
 
+def test_file_server_double_slash_resolves_normally(tmp_path):
+    """
+    A double-slash in a salt:// path (e.g. from an accidental trailing
+    slash in a templated path) must be normalized and resolve normally,
+    not be rejected outright (CVE-2026-41868 follow-up: the dispatcher-
+    level fix normalizes repeated separators instead of blocking them, so
+    it doesn't break legitimate paths for any backend).
+    """
+    (tmp_path / "srv").mkdir()
+    (tmp_path / "srv" / "salt").mkdir()
+    (tmp_path / "srv" / "salt" / "foo").mkdir()
+    (tmp_path / "srv" / "salt" / "foo" / "bar.txt").write_text("hello")
+    fileroot = str(tmp_path / "srv" / "salt")
+    opts = {
+        "fileserver_backend": ["roots"],
+        "extension_modules": "",
+        "optimization_order": [0, 1],
+        "file_roots": {
+            "base": [fileroot],
+        },
+        "file_ignore_regex": "",
+        "file_ignore_glob": "",
+        "fileserver_followsymlinks": True,
+    }
+    fs = salt.fileserver.Fileserver(opts)
+    ret = fs.find_file("foo//bar.txt", "base")
+    assert ret["path"] == str(tmp_path / "srv" / "salt" / "foo" / "bar.txt")
+
+
+def test_file_server_absolute_path_still_blocked(tmp_path):
+    """
+    Normalizing repeated separators must not weaken the existing isabs
+    rejection for a genuinely absolute path.
+    """
+    (tmp_path / "srv").mkdir()
+    (tmp_path / "srv" / "salt").mkdir()
+    fileroot = str(tmp_path / "srv" / "salt")
+    opts = {
+        "fileserver_backend": ["roots"],
+        "extension_modules": "",
+        "optimization_order": [0, 1],
+        "file_roots": {
+            "base": [fileroot],
+        },
+        "file_ignore_regex": "",
+        "file_ignore_glob": "",
+    }
+    fs = salt.fileserver.Fileserver(opts)
+    ret = fs.find_file("/etc/passwd", "base")
+    assert ret == {"path": "", "rel": ""}
+
+
 def test_file_server_serve_url_escape(tmp_path):
     (tmp_path / "srv").mkdir()
     (tmp_path / "srv" / "salt").mkdir()
