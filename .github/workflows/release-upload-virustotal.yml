@@ -33,6 +33,7 @@ env:
 jobs:
   upload-virustotal:
     name: Upload VirusTotal
+    if: \$\{\{ github.repository == 'saltstack/salt' }}
     environment: release
     runs-on:
       - self-hosted
