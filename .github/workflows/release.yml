@@ -187,7 +187,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPi
-    if: ${{ always() && ! failure() && ! cancelled() && github.event.repository.fork != true && !contains(inputs.salt-version, '-') }}
+    if: ${{ always() && ! failure() && ! cancelled() && github.event.repository.fork != true && github.repository == 'saltstack/salt' && !contains(inputs.salt-version, '-') }}
     needs:
       - prepare-workflow
       - release
