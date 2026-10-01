@@ -258,6 +258,10 @@ jobs:
     name: Set the ${{ github.workflow }} Pipeline Exit Status
     if: ${{ !cancelled() && always() }}
     runs-on: ubuntu-22.04
+    permissions:
+      actions: read  # im-open/workflow-conclusion needs this to list jobs; without it the action falls back to its fallback-conclusion and this job spuriously fails when any needed job was legitimately skipped (e.g. publish-pypi on salt-priv).
+      contents: write
+      pull-requests: write
     needs:
       - check-requirements
       - prepare-workflow
