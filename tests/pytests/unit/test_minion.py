@@ -1686,10 +1686,10 @@ def _run_eval_master(opts):
     (where the random_master warning lives) without touching the network:
     DNS resolution is stubbed and the pub channel connects immediately.
     """
-    io_loop = salt.ext.tornado.ioloop.IOLoop()
+    io_loop = tornado.ioloop.IOLoop()
     minion = salt.minion.MinionBase(opts)
     mock_channel = MagicMock()
-    mock_channel.connect.return_value = salt.ext.tornado.gen.maybe_future(None)
+    mock_channel.connect.return_value = tornado.gen.maybe_future(None)
     mock_channel.auth.gen_token.return_value = b"token"
     try:
         with patch(
@@ -1785,7 +1785,7 @@ class TestIPCWriteToken:
 
         dispatched = []
 
-        @salt.ext.tornado.gen.coroutine
+        @tornado.gen.coroutine
         def _run():
             m = MagicMock()
             m.opts = minion_opts
@@ -1801,11 +1801,11 @@ class TestIPCWriteToken:
                 pkg = b""
                 try:
                     yield salt.minion.Minion.handle_event(m, pkg)
-                except (salt.ext.tornado.gen.Return, StopIteration):
+                except (tornado.gen.Return, StopIteration):
                     pass
                 dispatched.append(m.manage_schedule.called)
 
-        salt.ext.tornado.ioloop.IOLoop.current().run_sync(_run)
+        tornado.ioloop.IOLoop.current().run_sync(_run)
         assert dispatched == [False]
 
     def test_protected_event_accepted_with_token(self, minion_opts):
@@ -1816,7 +1816,7 @@ class TestIPCWriteToken:
 
         dispatched = []
 
-        @salt.ext.tornado.gen.coroutine
+        @tornado.gen.coroutine
         def _run():
             m = MagicMock()
             m.opts = minion_opts
@@ -1835,11 +1835,11 @@ class TestIPCWriteToken:
                 pkg = b""
                 try:
                     yield salt.minion.Minion.handle_event(m, pkg)
-                except (salt.ext.tornado.gen.Return, StopIteration):
+                except (tornado.gen.Return, StopIteration):
                     pass
                 dispatched.append(m.manage_schedule.called)
 
-        salt.ext.tornado.ioloop.IOLoop.current().run_sync(_run)
+        tornado.ioloop.IOLoop.current().run_sync(_run)
         assert dispatched == [True]
 
     def test_unprotected_event_passes_without_token(self, minion_opts):
@@ -1850,7 +1850,7 @@ class TestIPCWriteToken:
 
         reached_dispatch = []
 
-        @salt.ext.tornado.gen.coroutine
+        @tornado.gen.coroutine
         def _run():
             m = MagicMock()
             m.opts = minion_opts
@@ -1866,11 +1866,11 @@ class TestIPCWriteToken:
                 pkg = b""
                 try:
                     yield salt.minion.Minion.handle_event(m, pkg)
-                except (salt.ext.tornado.gen.Return, StopIteration):
+                except (tornado.gen.Return, StopIteration):
                     pass
                 reached_dispatch.append(m.beacons_refresh.called)
 
-        salt.ext.tornado.ioloop.IOLoop.current().run_sync(_run)
+        tornado.ioloop.IOLoop.current().run_sync(_run)
         assert reached_dispatch == [True]
 
     @pytest.mark.parametrize(
@@ -1896,7 +1896,7 @@ class TestIPCWriteToken:
 
         dispatched = []
 
-        @salt.ext.tornado.gen.coroutine
+        @tornado.gen.coroutine
         def _run():
             m = MagicMock()
             m.opts = minion_opts
@@ -1912,11 +1912,11 @@ class TestIPCWriteToken:
                 pkg = b""
                 try:
                     yield salt.minion.Minion.handle_event(m, pkg)
-                except (salt.ext.tornado.gen.Return, StopIteration):
+                except (tornado.gen.Return, StopIteration):
                     pass
                 dispatched.append(getattr(m, attr).called)
 
-        salt.ext.tornado.ioloop.IOLoop.current().run_sync(_run)
+        tornado.ioloop.IOLoop.current().run_sync(_run)
         assert dispatched == [False]
 
     @pytest.mark.parametrize(
@@ -1937,7 +1937,7 @@ class TestIPCWriteToken:
 
         dispatched = []
 
-        @salt.ext.tornado.gen.coroutine
+        @tornado.gen.coroutine
         def _run():
             m = MagicMock()
             m.opts = minion_opts
@@ -1953,11 +1953,11 @@ class TestIPCWriteToken:
                 pkg = b""
                 try:
                     yield salt.minion.Minion.handle_event(m, pkg)
-                except (salt.ext.tornado.gen.Return, StopIteration):
+                except (tornado.gen.Return, StopIteration):
                     pass
                 dispatched.append(getattr(m, attr).called)
 
-        salt.ext.tornado.ioloop.IOLoop.current().run_sync(_run)
+        tornado.ioloop.IOLoop.current().run_sync(_run)
         assert dispatched == [True]
 
 
