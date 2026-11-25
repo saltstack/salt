@@ -152,8 +152,8 @@ def test_minion_does_not_crash_on_overlay_save_failure(functional_minion):
     # The collector must still return the plugin static for this SR --
     # it reads from an overlay file that doesn't exist (write failed),
     # so the fallback path returns gdict unchanged.
-    collected = functional_minion._collect_resource_grains_for(
-        [f"{_RTYPE}:{_SR_ID}"]
+    collected = functional_minion._collect_resource_grains(
+        resources={_RTYPE: [_SR_ID]}
     )
     key = f"{_RTYPE}:{_SR_ID}"
     assert key in collected, collected

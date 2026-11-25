@@ -135,8 +135,7 @@ def test_setval_on_one_sr_does_not_affect_siblings(functional_minion_multi_sr):
     result = _setval(opts, _RTYPE, "alpha", "touched", "yes")
     assert result == {"touched": "yes"}
 
-    srns = [f"{_RTYPE}:{rid}" for rid in _SR_IDS]
-    collected = minion._collect_resource_grains_for(srns)
+    collected = minion._collect_resource_grains(resources={_RTYPE: list(_SR_IDS)})
 
     alpha = collected[f"{_RTYPE}:alpha"]
     beta = collected[f"{_RTYPE}:beta"]
@@ -161,8 +160,11 @@ def test_same_bare_id_different_types_isolated(functional_minion_multi_sr):
     result = _setval(opts, _RTYPE, _SHARED_BARE_ID, "owner", "alice")
     assert result == {"owner": "alice"}
 
-    collected = minion._collect_resource_grains_for(
-        [f"{_RTYPE}:{_SHARED_BARE_ID}", f"{_ALT_RTYPE}:{_SHARED_BARE_ID}"]
+    collected = minion._collect_resource_grains(
+        resources={
+            _RTYPE: [_SHARED_BARE_ID],
+            _ALT_RTYPE: [_SHARED_BARE_ID],
+        }
     )
 
     dummy_view = collected[f"{_RTYPE}:{_SHARED_BARE_ID}"]
