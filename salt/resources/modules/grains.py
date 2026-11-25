@@ -67,8 +67,8 @@ Within this module (docstrings, log messages, error strings) use the terms
 import copy
 import logging
 import os
-import tempfile
 
+import salt.utils.atomicfile
 import salt.utils.data
 import salt.utils.files
 import salt.utils.yaml
@@ -177,10 +177,14 @@ def _save_overlay(opts, resource_type, resource_id, overlay):
     """
     Atomically persist the SR grains overlay to disk.
 
-    The overlay is written to a temp file inside
-    ``<cachedir>/resources/.tmp/`` (created with mode ``0600``) and then
-    ``os.rename``'d into place so readers never see a torn file. The parent
-    ``.../<resource_type>/<resource_id>/`` directory is created if missing.
+    Uses :func:`salt.utils.atomicfile.atomic_open` — writes to a sibling
+    temp file, fsyncs, then atomically renames into place so readers
+    never see a torn file. The parent ``.../<resource_type>/<resource_id>/``
+    directory is created if missing. The overlay file is chmod'd to
+    ``0o600`` after the rename so a crash between the close and the chmod
+    still leaves the file at the ``atomic_open`` default (0o644 under
+    umask 0o022), which is tolerable on a minion-private cachedir whose
+    parent directory is already 0o700.
 
     Any underlying :class:`OSError` (``EACCES`` from a read-only mount,
     ``ENOSPC`` from a full disk, ``EROFS``) is re-raised as a
@@ -201,36 +205,13 @@ def _save_overlay(opts, resource_type, resource_id, overlay):
     parent = os.path.dirname(path)
     try:
         os.makedirs(parent, mode=0o700, exist_ok=True)
-        tmp_root = os.path.join(opts["cachedir"], "resources", ".tmp")
-        os.makedirs(tmp_root, mode=0o700, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix="grains.", suffix=".yaml", dir=tmp_root
-        )
-    except OSError as exc:
-        raise SaltCacheError(
-            f"unable to write resource grains overlay to {path}: {exc}"
-        ) from exc
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fp_:
+        with salt.utils.atomicfile.atomic_open(path, "wb") as fp_:
             fp_.write(salt.utils.yaml.safe_dump(overlay).encode("utf-8"))
-            fp_.flush()
-            os.fsync(fp_.fileno())
-        os.rename(tmp_path, path)
+        os.chmod(path, 0o600)
     except OSError as exc:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
         raise SaltCacheError(
             f"unable to write resource grains overlay to {path}: {exc}"
         ) from exc
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
 
 
 def _merged_view(opts, resource_type, resource_id):
