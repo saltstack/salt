@@ -148,17 +148,19 @@ def test_chunked_rendering_bounds_peak_memory(synth_minion):
     minion, rids = synth_minion
 
     # --- Test A: 10 chunks of 100 ---
-    chunk_srns_list = [
-        [f"{_RTYPE}:{rid}" for rid in rids[start : start + _CHUNK_SIZE]]
+    chunk_rids_list = [
+        rids[start : start + _CHUNK_SIZE]
         for start in range(0, _SR_COUNT, _CHUNK_SIZE)
     ]
     per_iteration_peaks = []
-    for chunk_srns in chunk_srns_list:
+    for chunk_rids in chunk_rids_list:
         peak, out = _measure_peak(
-            lambda s=chunk_srns: minion._collect_resource_grains_for(s)
+            lambda r=chunk_rids: minion._collect_resource_grains(
+                resources={_RTYPE: r}
+            )
         )
         # Sanity: the chunk actually rendered.
-        assert len(out) == len(chunk_srns), (len(out), len(chunk_srns))
+        assert len(out) == len(chunk_rids), (len(out), len(chunk_rids))
         del out
         per_iteration_peaks.append(peak)
 
@@ -181,9 +183,10 @@ def test_chunked_rendering_bounds_peak_memory(synth_minion):
     )
 
     # --- Test B: 1 call of 1000 ---
-    all_srns = [f"{_RTYPE}:{rid}" for rid in rids]
     single_peak, out = _measure_peak(
-        lambda s=all_srns: minion._collect_resource_grains_for(s)
+        lambda r=list(rids): minion._collect_resource_grains(
+            resources={_RTYPE: r}
+        )
     )
     assert len(out) == _SR_COUNT, len(out)
     del out
@@ -203,10 +206,10 @@ def test_chunked_rendering_bounds_peak_memory(synth_minion):
 
 def test_single_srn_calls_do_not_drift(synth_minion):
     """
-    Test C: ``_collect_resource_grains_for([one_srn])`` called 1000
-    times in a loop. ``tracemalloc`` peak between iterations must NOT
-    drift upward -- the ceiling is independent of how many prior calls
-    have been made.
+    Test C: ``_collect_resource_grains(resources={rtype: [one_rid]})``
+    called 1000 times in a loop. ``tracemalloc`` peak between iterations
+    must NOT drift upward -- the ceiling is independent of how many
+    prior calls have been made.
     """
     minion, rids = synth_minion
 
@@ -216,8 +219,8 @@ def test_single_srn_calls_do_not_drift(synth_minion):
     for i, rid in enumerate(rids):
         srn = f"{_RTYPE}:{rid}"
 
-        def _render(s=srn):
-            return minion._collect_resource_grains_for([s])
+        def _render(r=rid):
+            return minion._collect_resource_grains(resources={_RTYPE: [r]})
 
         if i % 100 == 0:
             peak, out = _measure_peak(_render)
