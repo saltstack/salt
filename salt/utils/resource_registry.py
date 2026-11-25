@@ -9,7 +9,7 @@ the set of resources a minion owns.
 Architecture (Strategy 1 of ``mmap-compaction-design.md`` §"Secondaries"):
 
 * **Primary index** (``by_id``) is a :class:`~salt.utils.mmap_cache.MmapCache`
-  file on disk keyed by composite SRN (``"type:id"``) with a small JSON
+  file on disk keyed by composite ``"<type>:<id>"`` with a small JSON
   payload (``{"m": <minion_id>, "t": <resource_type>}``). Reads and writes
   are O(1) linear-probing hash lookups; compaction uses sorted placement
   (``pack_sorted``) and completes in ~1 s for 1M entries.
@@ -49,9 +49,9 @@ that backs grain-based targeting of resources (``salt -G``, ``salt -P``,
 Schema:
 
 * **Bank name**: ``"resource_grains"``.
-* **Key**: composite SRN of the form ``"<resource_type>:<resource_id>"`` —
-  same shape produced by :func:`resource_index_srn_key` and used by the
-  primary mmap index. Composite keying lets two resources share a bare id
+* **Key**: composite ``"<resource_type>:<resource_id>"`` — same shape
+  produced by :func:`resource_index_srn_key` and used by the primary mmap
+  index. Composite keying lets two resources share a bare id
   across types without colliding (e.g. ``"dummy:web-01"`` and
   ``"ssh:web-01"`` are distinct entries).
 * **Value**: the per-resource grain dict returned by
@@ -64,8 +64,9 @@ Lifecycle:
 * **Write**: master ``_register_resources`` handler stores entries on every
   registration (intra-process visibility immediate, cross-process via the
   filesystem-backed cache).
-* **Flush**: when a minion re-registers with a smaller resource set, SRNs
-  that disappear from the payload are flushed *only if* the registry shows
+* **Flush**: when a minion re-registers with a smaller resource set,
+  composite keys that disappear from the payload are flushed *only if* the
+  registry shows
   they're no longer owned by anyone. Multi-minion safe by design.
 * **Match**: :meth:`salt.utils.minions.CkMinions._augment_grain_match_with_resource_grains`
   walks the bank for every grain/grain-pcre check and appends matched bare
@@ -105,7 +106,7 @@ RESOURCE_BANK = "resources"
 #: via :func:`salt.cluster.ring_membership.get_ring`.
 RESOURCE_INDEX_RING_NAME = "resource_index"
 
-#: Cache bank holding per-resource grain dicts indexed by composite SRN
+#: Cache bank holding per-resource grain dicts indexed by composite
 #: ``"<type>:<id>"``. Populated by the master's ``_register_resources``
 #: handler from the load shipped by
 #: :meth:`salt.minion.Minion._collect_resource_grains`. Consumed by
@@ -172,13 +173,14 @@ def parse_srn(expression):
     """
     Parse a ``T@`` pattern into its ``type`` and ``id`` components.
 
-    A full Salt Resource Name (SRN) has the form ``<type>:<id>``. A bare
+    A full composite resource key has the form ``<type>:<id>``. A bare
     expression contains only a type with no colon.
 
     ``parse_srn("vcf_host")``          -> ``{"type": "vcf_host", "id": None}``
     ``parse_srn("vcf_host:esxi-01")``  -> ``{"type": "vcf_host", "id": "esxi-01"}``
 
-    :param str expression: A bare resource type or a full SRN.
+    :param str expression: A bare resource type or a full ``<type>:<id>``
+                           composite resource key.
     :rtype: dict
     """
     if not expression or not isinstance(expression, str):
@@ -822,7 +824,8 @@ class ResourceRegistry:
     def get_managing_minions_for_srn(self, resource_type, resource_id):
         """
         Return the list of minion IDs that manage the resource identified
-        by the SRN ``(resource_type, resource_id)``, or an empty list.
+        by the composite key ``(resource_type, resource_id)``, or an
+        empty list.
 
         Preferred over :meth:`get_managing_minions_for_id` — composite
         keys avoid cross-type collisions.
@@ -881,7 +884,8 @@ class ResourceRegistry:
 
     def has_srn(self, resource_type, resource_id):
         """
-        Return ``True`` if any minion currently manages this SRN.
+        Return ``True`` if any minion currently manages this
+        ``(resource_type, resource_id)`` pair.
 
         :rtype: bool
         """
@@ -930,7 +934,7 @@ class ResourceRegistry:
         """
         Register the full set of resources managed by ``minion_id``,
         replacing any prior set. Per-minion delta is computed internally so
-        only changed SRN keys are written to the primary.
+        only changed ``<type>:<id>`` keys are written to the primary.
 
         :param str minion_id: The reporting minion.
         :param dict resources: ``{resource_type: [resource_id, ...]}``
