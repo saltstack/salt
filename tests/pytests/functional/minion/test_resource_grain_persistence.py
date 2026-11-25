@@ -114,12 +114,12 @@ def test_setval_survives_minion_restart(functional_minion, sr_id, tmp_path):
 
     # Drop the live minion and build a brand-new one pointing at the same
     # cachedir. The second instance should surface the overlay on its
-    # first _collect_resource_grains_for() pass.
+    # first _collect_resource_grains() pass.
     del functional_minion
     opts2 = _build_opts(tmp_path, [sr_id])
     minion2 = salt.minion.SMinion(opts2)
 
-    collected = minion2._collect_resource_grains_for([f"{_RTYPE}:{sr_id}"])
+    collected = minion2._collect_resource_grains(resources={_RTYPE: [sr_id]})
     key = f"{_RTYPE}:{sr_id}"
     assert key in collected, collected
     assert collected[key].get("custom") == "val", collected[key]
@@ -151,7 +151,7 @@ def test_overlay_file_read_on_fresh_collect_resource_grains(
     opts2 = _build_opts(tmp_path, [sr_id])
     minion2 = salt.minion.SMinion(opts2)
 
-    collected = minion2._collect_resource_grains_for([f"{_RTYPE}:{sr_id}"])
+    collected = minion2._collect_resource_grains(resources={_RTYPE: [sr_id]})
     key = f"{_RTYPE}:{sr_id}"
     assert key in collected, collected
     assert collected[key].get("preseeded") is True, collected[key]
