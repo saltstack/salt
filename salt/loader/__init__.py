@@ -388,6 +388,98 @@ def _resource_type_module_dirs(
     return cli_per_type + ext_per_type + entry_point_per_type + sys_per_type
 
 
+def _resource_framework_module_dirs(
+    opts,
+    ext_type,
+    tag=None,
+    int_type=None,
+    base_path=None,
+    load_extensions=True,
+):
+    """
+    Return the framework-level salt resource (SR) override directories
+    for a given ``ext_type`` (``modules``, ``states``, etc.) — the
+    per-type segment is **omitted**, so these dirs apply to every
+    resource type loaded through :func:`resource_modules`.
+
+    Layers checked, in priority order:
+
+    * ``<cli module_dir>/resources/<ext_type>/`` for each
+      ``opts["module_dirs"]`` entry
+    * ``<extension_modules>/resources/<ext_type>/``
+    * ``<entry-point-package>/resources/<ext_type>/`` for every
+      entry-point-contributed package under ``salt.loader``
+    * ``<SALT_BASE_PATH>/resources/<ext_type>/``
+
+    This is the companion to :func:`_resource_type_module_dirs`:
+    per-type dirs give a specific SR type its own module set,
+    framework dirs give every SR a shared baseline.  Both feed into
+    the same deny-by-default :func:`resource_modules` LazyLoader —
+    framework modules are only reachable from a resource context
+    (``__salt__`` inside a resource), never from the managing minion's
+    own loader; callers that want managing-minion access still use the
+    ``__minion__`` escape hatch.
+
+    :param dict opts: The Salt options dictionary.
+    :param str ext_type: Loader ext_type, e.g. ``"modules"``.
+    :param str tag: Loader tag; accepted for signature parity with
+        :func:`_resource_type_module_dirs` and currently unused.
+    :param str int_type: Internal subdir name to probe in place of
+        ``ext_type`` (e.g. ``"module"`` for execution modules).
+    :param str base_path: Override for :data:`SALT_BASE_PATH`,
+        primarily for tests.
+    :param bool load_extensions: When ``False``, skip the
+        ``salt.loader`` entry-point walk.
+    :rtype: list
+    :return: Ordered list of existing framework overlay directories.
+    """
+    subpath_parts = ("resources", int_type or ext_type)
+
+    def _per_type(base):
+        if not base:
+            return []
+        candidate = os.path.join(base, *subpath_parts)
+        return [candidate] if os.path.isdir(candidate) else []
+
+    cli_per_type = []
+    for _dir in opts.get("module_dirs", []):
+        cli_per_type.extend(_per_type(_dir))
+
+    ext_per_type = _per_type(opts.get("extension_modules"))
+
+    # Walk the same entry-point packages :func:`_module_dirs` would
+    # walk, but only accept their per-type overlay dir — never the
+    # entry-point's own ``<ext_type>`` root.
+    entry_point_per_type = []
+    if load_extensions:
+        for entry_point in entrypoints.iter_entry_points("salt.loader"):
+            with catch_entry_points_exception(entry_point) as ctx:
+                loaded_entry_point = entry_point.load()
+            if ctx.exception_caught:
+                continue
+            if isinstance(loaded_entry_point, types.ModuleType):
+                for loaded_entry_point_path in loaded_entry_point.__path__:
+                    entry_point_per_type.extend(_per_type(loaded_entry_point_path))
+            # Function-style entry points are considered path providers
+            # in :func:`_module_dirs`; we take their parent dir as the
+            # package root and probe for the per-type overlay under it.
+            elif isinstance(loaded_entry_point, types.FunctionType):
+                with catch_entry_points_exception(entry_point) as ctx:
+                    loaded_entry_point_value = loaded_entry_point()
+                if ctx.exception_caught:
+                    continue
+                if isinstance(loaded_entry_point_value, dict):
+                    for path in loaded_entry_point_value.get(ext_type, ()):
+                        entry_point_per_type.extend(_per_type(os.path.dirname(path)))
+                else:
+                    for path in loaded_entry_point_value:
+                        entry_point_per_type.extend(_per_type(os.path.dirname(path)))
+
+    sys_per_type = _per_type(base_path or str(SALT_BASE_PATH))
+
+    return cli_per_type + ext_per_type + entry_point_per_type + sys_per_type
+
+
 def minion_mods(
     opts,
     context=None,
@@ -852,7 +944,8 @@ def resource_modules(
         pack["__minion__"] = minion_mods
 
     return LazyLoader(
-        _resource_type_module_dirs(resource_opts, "modules", "module"),
+        _resource_type_module_dirs(resource_opts, "modules", "module")
+        + _resource_framework_module_dirs(resource_opts, "modules", "module"),
         resource_opts,
         tag="module",
         pack=pack,
