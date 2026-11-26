@@ -1,5 +1,5 @@
 """
-Memory-ceiling and FD-leak coverage for the per-SR grain overlay path.
+Memory-ceiling and FD-leak coverage for the per-salt-resource grain overlay path.
 
 The invariant under test (see user-memory
 ``feedback_minion_never_holds_full_resource_set``): the minion's
@@ -9,7 +9,7 @@ to ``O(chunk_size x per_sr_grain_cost)``, NOT
 (:meth:`salt.minion.Minion._overlay_resource_grain_file`) adds to
 ``per_sr_grain_cost`` but must not change the chunk-vs-total scaling.
 
-The tests here build a synthetic ``SMinion`` carrying N=1000 SRs of a
+The tests here build a synthetic ``SMinion`` carrying N=1000 salt resources of a
 single rtype, half with an on-disk overlay YAML, and compare peak
 tracemalloc deltas across:
 
@@ -47,7 +47,7 @@ _OVERLAY_GRAIN = {f"overlay_key_{i}": "o" * 50 for i in range(10)}
 
 
 def _build_opts(tmp_path):
-    """Minimal opts dict with a cachedir and ``_SR_COUNT`` synth SRs."""
+    """Minimal opts dict with a cachedir and ``_SR_COUNT`` synth salt resources."""
     cachedir = tmp_path / "cache"
     cachedir.mkdir(exist_ok=True)
     (tmp_path / "srv" / "salt").mkdir(parents=True, exist_ok=True)
@@ -79,7 +79,7 @@ def _make_synth_grains_fn():
 
 
 def _seed_overlay(cachedir, rid):
-    """Drop a ~500-byte overlay YAML next to the SR's expected path."""
+    """Drop a ~500-byte overlay YAML next to the salt resource's expected path."""
     overlay_dir = os.path.join(cachedir, "resources", _RTYPE, rid)
     os.makedirs(overlay_dir, exist_ok=True)
     overlay_path = os.path.join(overlay_dir, "grains.yaml")
@@ -90,7 +90,7 @@ def _seed_overlay(cachedir, rid):
 @pytest.fixture
 def synth_minion(tmp_path):
     """
-    SMinion carrying ``_SR_COUNT`` synthetic SRs under a single rtype.
+    SMinion carrying ``_SR_COUNT`` synthetic salt resources under a single rtype.
     Half have an on-disk overlay. The synthetic rtype's ``grains`` entry
     is installed directly into ``resource_funcs`` -- no real plugin on
     disk is required.
@@ -101,7 +101,7 @@ def synth_minion(tmp_path):
     minion.opts["resources"] = {_RTYPE: list(rids)}
     minion.resource_funcs[f"{_RTYPE}.grains"] = _make_synth_grains_fn()
 
-    # Seed overlays for every other SR.
+    # Seed overlays for every other salt resource.
     for rid in rids[::2]:
         _seed_overlay(minion.opts["cachedir"], rid)
 
@@ -131,9 +131,9 @@ def test_chunked_rendering_bounds_peak_memory(synth_minion):
     """
     Test A + Test B combined.
 
-    Render the full 1000-SR set in two ways:
+    Render the full 1000-salt resource set in two ways:
 
-    * ten chunks of 100 SRs (drop each chunk's dict between iterations)
+    * ten chunks of 100 salt resources (drop each chunk's dict between iterations)
     * one call rendering all 1000 at once
 
     The single-call peak must be meaningfully larger (ratio >= 3x
@@ -251,7 +251,7 @@ def test_overlay_reader_does_not_leak_file_descriptors(synth_minion):
     """
     minion, rids = synth_minion
 
-    # Pick an SR we know has an overlay seeded (even-indexed).
+    # Pick a salt resource we know has an overlay seeded (even-indexed).
     rid = rids[0]
     overlay_path = os.path.join(
         minion.opts["cachedir"], "resources", _RTYPE, rid, "grains.yaml"

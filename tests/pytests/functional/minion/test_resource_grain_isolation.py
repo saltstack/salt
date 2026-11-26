@@ -1,10 +1,10 @@
 """
-Functional coverage for SR grain overlay isolation across multiple SRs.
+Functional coverage for salt resource grain overlay isolation across multiple salt resources.
 
 Confirms that the on-disk layout
 ``<cachedir>/resources/<rtype>/<rid>/grains.yaml`` keeps overlays strictly
-scoped per (rtype, rid): writing to one SR never leaks into siblings, and
-two SRs with the same bare id under different rtypes do not alias.
+scoped per (rtype, rid): writing to one salt resource never leaks into siblings, and
+two salt resources with the same bare id under different rtypes do not alias.
 """
 
 import contextlib
@@ -97,8 +97,8 @@ def _make_alt_grains_fn(minion):
 @pytest.fixture
 def functional_minion_multi_sr(tmp_path):
     """
-    Masterless minion configured with three SRs of the same rtype
-    (``alpha``, ``beta``, ``gamma``) plus one SR of a second rtype whose
+    Masterless minion configured with three salt resources of the same rtype
+    (``alpha``, ``beta``, ``gamma``) plus one salt resource of a second rtype whose
     bare id collides with one of the first three. Enough to exercise
     both "sibling leak" and "cross-type alias" invariants.
     """
@@ -125,7 +125,7 @@ def functional_minion_multi_sr(tmp_path):
 def test_setval_on_one_sr_does_not_affect_siblings(functional_minion_multi_sr):
     """
     ``grains.setval`` against ``alpha`` must not alter the grain dict
-    returned for ``beta`` or ``gamma``. Each SR has its own overlay
+    returned for ``beta`` or ``gamma``. Each salt resource has its own overlay
     directory and no shared mutable state.
     """
     minion = functional_minion_multi_sr
@@ -148,7 +148,7 @@ def test_setval_on_one_sr_does_not_affect_siblings(functional_minion_multi_sr):
 
 def test_same_bare_id_different_types_isolated(functional_minion_multi_sr):
     """
-    Two SRs with the same bare id (``shared-01``) under different
+    Two salt resources with the same bare id (``shared-01``) under different
     rtypes (``foo``, ``bar``) must have independent overlays. Writing
     under ``foo:shared-01`` must not surface in
     ``bar:shared-01``'s ``grains.items``.

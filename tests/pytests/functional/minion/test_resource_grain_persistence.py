@@ -1,8 +1,8 @@
 """
-Functional coverage for SR grain overlay persistence across minion restarts.
+Functional coverage for salt resource grain overlay persistence across minion restarts.
 
 Spins up a real minion instance (no master) with a synthetic resource type
-configured, calls ``grains.setval`` against one SR, then stops and restarts
+configured, calls ``grains.setval`` against one salt resource, then stops and restarts
 the minion and verifies the overlay file is still read on the next
 ``_collect_resource_grains`` pass.
 """
@@ -53,7 +53,7 @@ def _build_opts(tmp_path, resource_ids):
 def _setval(opts, rid, key, val):
     """
     Invoke :func:`salt.resources.modules.grains.setval` against a specific
-    SR (``rid`` under type ``dummy``) with the framework module's dunders
+    salt resource (``rid`` under type ``dummy``) with the framework module's dunders
     patched in. Returns the module's return value.
     """
     resource = {"id": rid, "type": _RTYPE}
@@ -74,7 +74,7 @@ def _setval(opts, rid, key, val):
 
 @pytest.fixture
 def sr_id():
-    """Stable SR id used by every test in this module."""
+    """Stable salt resource id used by every test in this module."""
     yield "dummy-01"
 
 
@@ -93,9 +93,9 @@ def functional_minion(tmp_path, sr_id):
 
 def test_setval_survives_minion_restart(functional_minion, sr_id, tmp_path):
     """
-    After ``grains.setval`` writes an overlay key to an SR, stopping
+    After ``grains.setval`` writes an overlay key to a salt resource, stopping
     the minion and starting a fresh instance against the same cachedir
-    must see the key in ``grains.items`` for that SR. The overlay file
+    must see the key in ``grains.items`` for that salt resource. The overlay file
     is the source of truth -- nothing lives only in memory.
     """
     # Set an overlay key against the live minion's opts.
@@ -132,7 +132,7 @@ def test_overlay_file_read_on_fresh_collect_resource_grains(
     functional_minion, sr_id, tmp_path
 ):
     """
-    Dropping a hand-authored ``grains.yaml`` into the SR's overlay
+    Dropping a hand-authored ``grains.yaml`` into the salt resource's overlay
     directory BEFORE the minion starts must be picked up by the first
     ``_collect_resource_grains`` pass -- i.e. the collector does not
     require a prior ``setval`` call to initialize the file.

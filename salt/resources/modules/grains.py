@@ -1,16 +1,16 @@
 """
-Framework-level ``grains`` execution module for salt resources (SRs).
+Framework-level ``grains`` execution module for salt resources.
 
-This module is a framework-level execution module shared by every salt resource
-(SR) type. The resource loader auto-exposes it to every SR so an operator can
-run ``salt <resource_id> grains.setval key value`` (and the other usual
-``grains.*`` verbs) against any SR without each SR type having to re-implement
-the surface.
+This module is a framework-level execution module shared by every salt
+resource type. The resource loader auto-exposes it to every salt resource
+so an operator can run ``salt <resource_id> grains.setval key value``
+(and the other usual ``grains.*`` verbs) against any salt resource
+without each salt resource type having to re-implement the surface.
 
 Per-type shadowing
 ------------------
 
-A specific SR type may wholesale override this module by dropping its own
+A specific salt resource type may wholesale override this module by dropping its own
 ``salt/resources/<type>/modules/grains.py`` into the tree. The loader will
 prefer the per-type module when present and fall back to this framework-level
 module otherwise. Do NOT subclass or import from this module from a per-type
@@ -23,7 +23,7 @@ The effective grains dict seen by callers of :func:`get` / :func:`items` is::
 
     plugin_static | overlay
 
-where ``plugin_static`` is the fresh snapshot returned by the SR plugin's
+where ``plugin_static`` is the fresh snapshot returned by the salt resource plugin's
 ``grains()`` function (packed into ``__grains__`` by the loader for this
 invocation) and ``overlay`` is the operator-set, on-disk YAML overlay managed
 by this module. Operator-set values always win over plugin static values.
@@ -31,7 +31,7 @@ by this module. Operator-set values always win over plugin static values.
 Persistence
 -----------
 
-The overlay is persisted per-SR at::
+The overlay is persisted per salt resource at::
 
     <__opts__["cachedir"]>/resources/<__resource__["type"]>/<__resource__["id"]>/grains.yaml
 
@@ -43,7 +43,7 @@ Pillar is off-limits
 
 This module MUST NOT read, write, refresh, or otherwise touch pillar. Resource
 registry data is not pillar data. After every mutation this module fires
-``saltutil.refresh_resources`` so the minion re-ships the updated SR grains to
+``saltutil.refresh_resources`` so the minion re-ships the updated salt resource grains to
 the master; it does NOT call ``saltutil.refresh_pillar`` or
 ``saltutil.refresh_grains``.
 
@@ -60,8 +60,8 @@ at write time (any mutating function raises
 Terminology
 -----------
 
-Within this module (docstrings, log messages, error strings) use the terms
-"salt resource" or "SR". Do NOT use "SRN".
+Within this module (docstrings, log messages, error strings) write
+"salt resource" in full. Do NOT abbreviate to "SR" or use "SRN".
 """
 
 import copy
@@ -83,28 +83,11 @@ __virtualname__ = "grains"
 RESERVED_KEYS = ("resource_id", "type")
 
 
-def __virtual__():
-    """
-    Load only when the loader has packed a resource context.
-
-    Framework-level resource modules are not reachable from the normal minion
-    dispatch; they only make sense when invoked through the SR loader, which
-    sets ``__resource__``. When ``__resource__`` is missing we return the
-    standard "not applicable" tuple so this module is silently skipped.
-
-    :rtype: bool or tuple
-    :returns: ``True`` when ``__resource__`` is populated, else a
-              ``(False, reason)`` tuple.
-    """
-    resource = globals().get("__resource__")
-    if (
-        isinstance(resource, dict)
-        and resource
-        and resource.get("id")
-        and resource.get("type")
-    ):
-        return True
-    return (False, "framework resource module requires a resource dispatch context")
+# No ``__virtual__`` gate: this module lives under
+# ``salt/resources/modules/`` which is only probed by
+# :func:`salt.loader.resource_modules`, so it is never reachable from
+# the managing minion's own loader. The deny-by-default guarantee comes
+# from the probed-directory list, not from a runtime check.
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +97,7 @@ def __virtual__():
 
 def _resource_grains_path(opts, resource_type, resource_id):
     """
-    Return the absolute path of the on-disk grains overlay for an SR.
+    Return the absolute path of the on-disk grains overlay for a salt resource.
 
     The path is::
 
@@ -124,8 +107,8 @@ def _resource_grains_path(opts, resource_type, resource_id):
     computes the path.
 
     :param dict opts: Minion ``__opts__`` (must contain ``cachedir``).
-    :param str resource_type: SR type (``__resource__["type"]``).
-    :param str resource_id: SR id (``__resource__["id"]``).
+    :param str resource_type: salt resource type (``__resource__["type"]``).
+    :param str resource_id: salt resource id (``__resource__["id"]``).
     :rtype: str
     :returns: Absolute filesystem path to the overlay YAML file.
     """
@@ -140,15 +123,15 @@ def _resource_grains_path(opts, resource_type, resource_id):
 
 def _load_overlay(opts, resource_type, resource_id):
     """
-    Load the on-disk grains overlay for an SR.
+    Load the on-disk grains overlay for a salt resource.
 
     Returns an empty dict when the overlay file does not exist. Raises
     :exc:`salt.exceptions.SaltCacheError` when the file exists but cannot be
     parsed (corrupt YAML, unreadable, or does not deserialize to a mapping).
 
     :param dict opts: Minion ``__opts__``.
-    :param str resource_type: SR type.
-    :param str resource_id: SR id.
+    :param str resource_type: salt resource type.
+    :param str resource_id: salt resource id.
     :rtype: dict
     :returns: The overlay mapping; ``{}`` when no overlay file exists.
     :raises salt.exceptions.SaltCacheError: when the overlay file is present
@@ -162,20 +145,20 @@ def _load_overlay(opts, resource_type, resource_id):
             data = salt.utils.yaml.safe_load(fp_)
     except (OSError, salt.utils.yaml.YAMLError) as exc:
         raise SaltCacheError(
-            f"Unable to read SR grains overlay at {path}: {exc}"
+            f"Unable to read salt resource grains overlay at {path}: {exc}"
         ) from exc
     if data is None:
         return {}
     if not isinstance(data, dict):
         raise SaltCacheError(
-            f"SR grains overlay at {path} did not deserialize to a mapping"
+            f"salt resource grains overlay at {path} did not deserialize to a mapping"
         )
     return data
 
 
 def _save_overlay(opts, resource_type, resource_id, overlay):
     """
-    Atomically persist the SR grains overlay to disk.
+    Atomically persist the salt resource grains overlay to disk.
 
     Uses :func:`salt.utils.atomicfile.atomic_open` — writes to a sibling
     temp file, fsyncs, then atomically renames into place so readers
@@ -194,8 +177,8 @@ def _save_overlay(opts, resource_type, resource_id, overlay):
     silent log-and-return-anyway behaviour.
 
     :param dict opts: Minion ``__opts__``.
-    :param str resource_type: SR type.
-    :param str resource_id: SR id.
+    :param str resource_type: salt resource type.
+    :param str resource_id: salt resource id.
     :param dict overlay: The overlay mapping to persist.
     :rtype: None
     :raises salt.exceptions.SaltCacheError: when the overlay cannot be
@@ -216,7 +199,7 @@ def _save_overlay(opts, resource_type, resource_id, overlay):
 
 def _merged_view(opts, resource_type, resource_id):
     """
-    Return the merged grains view for this SR.
+    Return the merged grains view for this salt resource.
 
     The merged view is ``plugin_static | overlay`` (operator-set overlay wins
     over the plugin's fresh snapshot). The plugin static dict is read from
@@ -225,8 +208,8 @@ def _merged_view(opts, resource_type, resource_id):
     through :func:`_save_overlay`.
 
     :param dict opts: Minion ``__opts__``.
-    :param str resource_type: SR type.
-    :param str resource_id: SR id.
+    :param str resource_type: salt resource type.
+    :param str resource_id: salt resource id.
     :rtype: dict
     :returns: A new dict representing the merged view.
     """
@@ -242,7 +225,7 @@ def _reject_reserved(key):
     Raise if ``key`` collides with a framework-reserved grain name.
 
     The framework reserves :data:`RESERVED_KEYS` (``resource_id`` and ``type``)
-    so the master can trust them to identify the SR. Operators attempting to
+    so the master can trust them to identify the salt resource. Operators attempting to
     set or delete a reserved key get a clear
     :exc:`salt.exceptions.SaltInvocationError`.
 
@@ -252,14 +235,14 @@ def _reject_reserved(key):
     """
     if key in RESERVED_KEYS:
         raise SaltInvocationError(
-            f"Grain key {key!r} is reserved by the salt resource (SR) "
+            f"Grain key {key!r} is reserved by the salt resource "
             "framework and cannot be set or deleted via grains.*"
         )
 
 
 def _lock_path(opts, resource_type, resource_id):
     """
-    Return the path to the per-SR advisory lock file sitting next to the
+    Return the path to the per-salt-resource advisory lock file sitting next to the
     overlay YAML. The lock file is held by :func:`salt.utils.files.flopen`
     for the full read-modify-write cycle so concurrent writers on the same
     minion serialize and no interleaved partial writes become visible.
@@ -288,14 +271,14 @@ def _ensure_overlay_parent(opts, resource_type, resource_id):
 def _refresh_resources():
     """
     Fire ``saltutil.refresh_resources`` on the minion so it re-ships updated
-    SR grains to the master. Deliberately avoids ``refresh_pillar`` and
+    salt resource grains to the master. Deliberately avoids ``refresh_pillar`` and
     ``refresh_grains`` -- resource registry data is not pillar data.
     """
     dunder_salt = globals().get("__salt__") or {}
     refresher = dunder_salt.get("saltutil.refresh_resources")
     if refresher is None:
         log.debug(
-            "saltutil.refresh_resources unavailable; SR grains overlay "
+            "saltutil.refresh_resources unavailable; salt resource grains overlay "
             "persisted but minion will re-ship only on next natural refresh"
         )
         return
@@ -312,11 +295,11 @@ def _refresh_resources():
 
 def setval(key, val, destructive=False):
     """
-    Set a single grain key in this SR's overlay.
+    Set a single grain key in this salt resource's overlay.
 
     When ``destructive`` is ``True`` and ``val`` is ``None`` (or omitted), the
     key is removed from the overlay. After a successful mutation this function
-    fires ``saltutil.refresh_resources`` so the minion re-ships updated SR
+    fires ``saltutil.refresh_resources`` so the minion re-ships updated salt resource
     grains to the master.
 
     The return shape matches :func:`salt.modules.grains.setval` -- the dict
@@ -367,7 +350,7 @@ def setval(key, val, destructive=False):
 
 def setvals(grains, destructive=False):
     """
-    Bulk-set multiple grain keys in this SR's overlay.
+    Bulk-set multiple grain keys in this salt resource's overlay.
 
     ``grains`` is a mapping of key -> value. When ``destructive`` is ``True``,
     entries whose value is ``None`` are removed from the overlay rather than
@@ -425,7 +408,7 @@ def setvals(grains, destructive=False):
 
 def append(key, val, convert=False, delimiter=":"):
     """
-    Append ``val`` to the list stored at ``key`` in this SR's overlay.
+    Append ``val`` to the list stored at ``key`` in this salt resource's overlay.
 
     ``delimiter`` enables nested-key traversal, matching the stock grains
     module's semantics (e.g. ``a:b:c`` with the default ``:`` delimiter
@@ -515,7 +498,7 @@ def append(key, val, convert=False, delimiter=":"):
 
 def delval(key, destructive=False):
     """
-    Delete a grain key from this SR's overlay.
+    Delete a grain key from this salt resource's overlay.
 
     This is the explicit delete entry point; semantically equivalent to
     ``setval(key, None, destructive=destructive)``. When ``destructive`` is
@@ -572,7 +555,7 @@ def delval(key, destructive=False):
 
 def get(key, default=None, delimiter=":"):
     """
-    Return the value of ``key`` from the merged SR grains view.
+    Return the value of ``key`` from the merged salt resource grains view.
 
     The merged view is ``plugin_static | overlay`` (operator overlay wins).
     ``delimiter`` enables nested-key traversal (e.g. ``net:ipv4`` addresses
@@ -600,7 +583,7 @@ def get(key, default=None, delimiter=":"):
 
 def items(sanitize=False):
     """
-    Return the full merged grains view for this SR.
+    Return the full merged grains view for this salt resource.
 
     The merged view is ``plugin_static | overlay``. When ``sanitize`` is
     ``True``, callers get the same sanitized shape that
@@ -634,7 +617,7 @@ def items(sanitize=False):
 
 def has_value(key):
     """
-    Return whether ``key`` exists in the merged SR grains view.
+    Return whether ``key`` exists in the merged salt resource grains view.
 
     A key with a ``None`` value still counts as present (matching the stock
     grains module).

@@ -1,7 +1,7 @@
 """
 Unit coverage for ``salt.minion._collect_resource_grains`` overlay layering.
 
-``_collect_resource_grains`` is the minion-side helper that, for each SR the
+``_collect_resource_grains`` is the minion-side helper that, for each salt resource the
 minion manages, invokes the plugin's static ``grains()`` and then overlays
 the on-disk ``grains.yaml`` file (if present) on top. These tests exercise
 that overlay behavior in isolation: no real minion, no master, no loader —
@@ -63,7 +63,7 @@ def collect(plugin_static, overlay_dir, tmp_path):
 
 def test_no_overlay_file_returns_plugin_static_only(collect, plugin_static):
     """
-    When no ``grains.yaml`` overlay exists for the SR,
+    When no ``grains.yaml`` overlay exists for the salt resource,
     ``_collect_resource_grains`` must return the plugin's static dict
     unchanged — no added keys, no mutated values.
     """
@@ -108,7 +108,7 @@ def test_corrupt_overlay_file_logs_warning_and_skips(collect, overlay_dir, caplo
     """
     A malformed ``grains.yaml`` must not crash discovery. The helper
     must log a warning, skip the overlay, and return the plugin-static
-    dict unchanged so the minion can still register the SR with the
+    dict unchanged so the minion can still register the salt resource with the
     master.
     """
     with open(os.path.join(str(overlay_dir), "grains.yaml"), "w") as fp_:

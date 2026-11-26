@@ -1,7 +1,7 @@
 """
 Functional coverage for ``grains.setval`` when the cachedir is unwritable.
 
-Simulates a hardened deployment where the SR overlay directory cannot be
+Simulates a hardened deployment where the salt resource overlay directory cannot be
 written (read-only mount, missing permissions, full disk). Confirms the
 operator gets a clear error from ``grains.setval`` and that a save
 failure during ``_collect_resource_grains`` does NOT crash the minion.
@@ -75,7 +75,7 @@ def _call_setval(opts, rid, key, val):
 @pytest.fixture
 def readonly_cachedir(tmp_path):
     """
-    Context-manager fixture that chmod's the SR's overlay parent
+    Context-manager fixture that chmod's the salt resource's overlay parent
     directory to 0o555 (read + execute, no write) before yielding and
     restores 0o755 on teardown so pytest can clean the tmpdir.
     """
@@ -114,7 +114,7 @@ def functional_minion(readonly_cachedir):
 
 def test_setval_returns_clear_error_when_cachedir_readonly(functional_minion):
     """
-    ``grains.setval`` against an SR whose overlay dir is read-only must
+    ``grains.setval`` against a salt resource whose overlay dir is read-only must
     raise a typed :class:`salt.exceptions.SaltCacheError` carrying the
     overlay path. The resource framework intentionally surfaces write
     failures typed rather than following stock grains' silent
@@ -141,7 +141,7 @@ def test_minion_does_not_crash_on_overlay_save_failure(functional_minion):
     """
     A write failure during the collector / setval path must not
     terminate the minion process, bring down the resource loader, or
-    prevent subsequent ``test.ping`` dispatch against the same SR. The
+    prevent subsequent ``test.ping`` dispatch against the same salt resource. The
     minion stays healthy; only the single call reports failure.
     """
     # The setval call raises -- that's covered by the first test. Here
@@ -149,7 +149,7 @@ def test_minion_does_not_crash_on_overlay_save_failure(functional_minion):
     with contextlib.suppress(SaltCacheError):
         _call_setval(functional_minion.opts, _SR_ID, "custom", "val")
 
-    # The collector must still return the plugin static for this SR --
+    # The collector must still return the plugin static for this salt resource --
     # it reads from an overlay file that doesn't exist (write failed),
     # so the fallback path returns gdict unchanged.
     collected = functional_minion._collect_resource_grains(
