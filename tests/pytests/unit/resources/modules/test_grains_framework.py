@@ -311,23 +311,15 @@ def test_setval_does_not_refresh_pillar_or_grains(grains_module):
     assert refresh_resources.call_count == 1
 
 
-def test_virtual_false_when_no_resource_context(opts):
+def test_module_has_no_virtual_gate(opts):
     """
-    ``__virtual__()`` must return ``False`` (or a typed sentinel the
-    loader treats as unavailable) when the module is loaded outside a
-    resource dispatch — i.e. when ``__resource__`` is unset. This keeps
-    the module from leaking into stock ``grains`` namespace on the
-    minion.
+    The framework ``grains`` module lives under ``salt/resources/modules/``
+    which is probed only by :func:`salt.loader.resource_modules`; it is
+    never reachable from the managing minion's own loader. The
+    deny-by-default guarantee comes from the probed-directory list, not
+    from a ``__virtual__`` runtime check. Locking this in as a test so
+    the gate doesn't sneak back in (a gate reading ``__resource__`` at
+    loader-probe time breaks the resource loader, which packs a
+    NamedLoaderContext proxy there rather than a real dict).
     """
-    # Make sure __resource__ is explicitly absent / empty in the module's
-    # globals so __virtual__ hits its fallback branch.
-    with patch.object(grains, "__resource__", {}, create=True):
-        v = grains.__virtual__()
-    assert isinstance(v, tuple)
-    assert v[0] is False
-
-    # And with a valid resource context, it must return True.
-    with patch.object(
-        grains, "__resource__", {"id": _RID, "type": _RTYPE}, create=True
-    ):
-        assert grains.__virtual__() is True
+    assert not hasattr(grains, "__virtual__")

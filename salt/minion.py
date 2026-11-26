@@ -4606,8 +4606,8 @@ class Minion(MinionBase):
         plugin's static-return grain dict.
 
         Operators can call ``salt <rid> grains.setval key val`` against a
-        salt resource (SR); the framework ``salt/resources/modules/grains.py``
-        module persists those overrides to a per-SR YAML overlay at::
+        salt resource; the framework ``salt/resources/modules/grains.py``
+        module persists those overrides to a per-salt-resource YAML overlay at::
 
             <self.opts["cachedir"]>/resources/<rtype>/<rid>/grains.yaml
 
@@ -4617,7 +4617,7 @@ class Minion(MinionBase):
         format; this reader is intentionally forgiving:
 
         * Missing overlay file -> return ``gdict`` unchanged (no overlay
-          present is the common case for untouched SRs).
+          present is the common case for untouched salt resources).
         * Unreadable file or malformed / non-mapping YAML -> log a WARNING
           and return ``gdict`` unchanged. A single corrupt overlay must
           never crash resource registration for the rest of the minion's
@@ -4625,13 +4625,13 @@ class Minion(MinionBase):
         * Reserved keys ``resource_id`` and ``type`` are blocked at write
           time by the framework grains module, but this reader defensively
           drops them from the overlay if encountered so a hand-edited or
-          out-of-band file cannot shadow the minion-authoritative SR
+          out-of-band file cannot shadow the minion-authoritative salt resource
           identity keys.
 
         :param str rtype: Salt resource type (e.g. ``vcenter``).
         :param str rid: Salt resource id within ``rtype``.
         :param dict gdict: The plugin's static-return grain dict for this
-            SR. Not mutated; a new dict is returned.
+            salt resource. Not mutated; a new dict is returned.
         :returns: ``gdict`` merged with the overlay (overlay wins), or
             ``gdict`` unchanged when no usable overlay is present.
         :rtype: dict
