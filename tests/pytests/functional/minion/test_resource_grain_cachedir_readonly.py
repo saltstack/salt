@@ -52,7 +52,7 @@ def _build_opts(tmp_path, resource_ids):
 
 def _call_setval(opts, rid, key, val):
     """
-    Invoke :func:`salt.resources.modules.grains.setval` with the framework
+    Invoke :func:`salt.resources.modules.grains.setval` with the common
     dunders patched in. The return value or exception propagates to the
     caller so tests can assert on error shape.
     """
@@ -116,7 +116,7 @@ def test_setval_returns_clear_error_when_cachedir_readonly(functional_minion):
     """
     ``grains.setval`` against a salt resource whose overlay dir is read-only must
     raise a typed :class:`salt.exceptions.SaltCacheError` carrying the
-    overlay path. The resource framework intentionally surfaces write
+    overlay path. The resource common intentionally surfaces write
     failures typed rather than following stock grains' silent
     log-and-return-the-dict-anyway path.
     """

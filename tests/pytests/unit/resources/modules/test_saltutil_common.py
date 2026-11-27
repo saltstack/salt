@@ -1,5 +1,5 @@
 """
-Unit coverage for the framework-level ``salt.resources.modules.saltutil``.
+Unit coverage for the common ``salt.resources.modules.saltutil``.
 
 This module exposes resource-context versions of a narrow subset of
 :mod:`salt.modules.saltutil` verbs. Tests exercise the module in isolation
@@ -32,7 +32,7 @@ def resource_ctx():
 
 def test_module_has_no_virtual_gate():
     """
-    The framework ``saltutil`` module lives under
+    The common ``saltutil`` module lives under
     ``salt/resources/modules/`` which is probed only by
     :func:`salt.loader.resource_modules`; it is never reachable from
     the managing minion's own loader. Deny-by-default comes from the

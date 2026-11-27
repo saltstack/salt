@@ -1,5 +1,5 @@
 """
-Reserved-key policy coverage for the framework SR grains module.
+Reserved-key policy coverage for the common SR grains module.
 
 The ``resource_id`` and ``type`` grains identify an SR to the master's
 ``resource_grains`` bank and to the loader's dispatch logic. Allowing
@@ -25,8 +25,8 @@ _RID = "dummy-01"
 @pytest.fixture
 def grains_module(tmp_path):
     """
-    Framework grains module with ``__opts__`` / ``__resource__`` patched
-    in, same as :mod:`test_grains_framework`. Reused here so the
+    Common grains module with ``__opts__`` / ``__resource__`` patched
+    in, same as :mod:`test_grains_common`. Reused here so the
     reserved-key policy is tested against the exact same entry points
     an operator would hit.
     """

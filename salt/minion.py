@@ -1098,7 +1098,7 @@ class MinionBase:
         resolvers call it per-dispatch and iterate briefly.  The full
         ID list is never kept resident -- Salt's minion-memory-ceiling
         invariant is enforced structurally by never calling ``list()``
-        on this iterator from framework code.
+        on this iterator from common code.
 
         A type whose loader has no ``<type>.discover`` entry, or whose
         ``discover()`` raises, yields nothing (with a logged warning).
@@ -4606,7 +4606,7 @@ class Minion(MinionBase):
         plugin's static-return grain dict.
 
         Operators can call ``salt <rid> grains.setval key val`` against a
-        salt resource; the framework ``salt/resources/modules/grains.py``
+        salt resource; the common ``salt/resources/modules/grains.py``
         module persists those overrides to a per-salt-resource YAML overlay at::
 
             <self.opts["cachedir"]>/resources/<rtype>/<rid>/grains.yaml
@@ -4623,7 +4623,7 @@ class Minion(MinionBase):
           never crash resource registration for the rest of the minion's
           inventory.
         * Reserved keys ``resource_id`` and ``type`` are blocked at write
-          time by the framework grains module, but this reader defensively
+          time by the common grains module, but this reader defensively
           drops them from the overlay if encountered so a hand-edited or
           out-of-band file cannot shadow the minion-authoritative salt resource
           identity keys.
@@ -4656,7 +4656,7 @@ class Minion(MinionBase):
                 exc,
             )
             return gdict
-        # Lazy import to avoid import cycles -- the framework grains module
+        # Lazy import to avoid import cycles -- the common grains module
         # defines the authoritative RESERVED_KEYS tuple. Attribute access
         # (not ``from ... import``) so tests mocking the module attribute
         # take effect here.

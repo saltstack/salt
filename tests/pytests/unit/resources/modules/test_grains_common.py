@@ -1,5 +1,5 @@
 """
-Unit coverage for the framework-level ``salt.resources.modules.grains`` module.
+Unit coverage for the common ``salt.resources.modules.grains`` module.
 
 This module backs ``salt <rid> grains.setval key val`` against a salt resource
 (SR) by persisting an overlay YAML file at
@@ -29,7 +29,7 @@ def opts(tmp_path):
     """
     Minimal opts dict with a scratch ``cachedir`` writable by the test.
 
-    The framework grains module only reads ``opts["cachedir"]`` to compute
+    The common grains module only reads ``opts["cachedir"]`` to compute
     the overlay path, so no other keys need to be stubbed.
     """
     yield {"cachedir": str(tmp_path)}
@@ -39,7 +39,7 @@ def opts(tmp_path):
 def resource_ctx():
     """
     ``__resource__`` dunder stub (``{"id": ..., "type": ...}``) that the
-    framework grains module consults to locate the overlay file for the
+    common grains module consults to locate the overlay file for the
     currently-dispatched SR.
     """
     yield {"id": _RID, "type": _RTYPE}
@@ -48,7 +48,7 @@ def resource_ctx():
 @pytest.fixture
 def grains_module(opts, resource_ctx):
     """
-    Return the framework grains module with ``__opts__`` and
+    Return the common grains module with ``__opts__`` and
     ``__resource__`` patched in, mimicking what the resource loader
     injects at call time.
     """
@@ -293,7 +293,7 @@ def test_append_duplicate_is_noop(grains_module, tmp_path):
 def test_setval_does_not_refresh_pillar_or_grains(grains_module):
     """
     ``setval`` must fire ``saltutil.refresh_resources`` ONLY. Resource
-    registry data is not pillar data; the framework grains module
+    registry data is not pillar data; the common grains module
     must never trigger ``refresh_pillar`` or ``refresh_grains``.
     """
     refresh_pillar = MagicMock()
@@ -313,7 +313,7 @@ def test_setval_does_not_refresh_pillar_or_grains(grains_module):
 
 def test_module_has_no_virtual_gate(opts):
     """
-    The framework ``grains`` module lives under ``salt/resources/modules/``
+    The common ``grains`` module lives under ``salt/resources/modules/``
     which is probed only by :func:`salt.loader.resource_modules`; it is
     never reachable from the managing minion's own loader. The
     deny-by-default guarantee comes from the probed-directory list, not

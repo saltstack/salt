@@ -36,7 +36,7 @@ def overlay_dir(tmp_path):
     """
     Resolved path to ``<cachedir>/resources/<rtype>/<rid>/`` ready for
     the test to drop a ``grains.yaml`` into. Mirrors the layout the
-    framework grains module writes to.
+    common grains module writes to.
     """
     target = tmp_path / "resources" / _RTYPE / _RID
     target.mkdir(parents=True, exist_ok=True)
@@ -126,14 +126,14 @@ def test_overlay_uses_framework_reserved_keys_constant(collect, overlay_dir):
     """
     The overlay helper must read the authoritative reserved-key tuple
     from ``salt.resources.modules.grains.RESERVED_KEYS`` rather than
-    hard-coding literals. Monkey-patch the framework constant to add
+    hard-coding literals. Monkey-patch the common constant to add
     a sentinel key, prove the overlay helper drops it.
     """
-    import salt.resources.modules.grains as framework
+    import salt.resources.modules.grains as common
     import salt.utils.yaml
 
     sentinel_key = "sentinel_reserved_key_xyzzy"
-    extended = tuple(framework.RESERVED_KEYS) + (sentinel_key,)
+    extended = tuple(common.RESERVED_KEYS) + (sentinel_key,)
     with open(os.path.join(str(overlay_dir), "grains.yaml"), "w") as fp_:
         fp_.write(
             salt.utils.yaml.safe_dump(
@@ -141,9 +141,9 @@ def test_overlay_uses_framework_reserved_keys_constant(collect, overlay_dir):
             )
         )
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(framework, "RESERVED_KEYS", extended)
+        mp.setattr(common, "RESERVED_KEYS", extended)
         result = collect()
-    # Sentinel key dropped by the helper because the framework
+    # Sentinel key dropped by the helper because the common
     # constant was extended to include it.
     assert sentinel_key not in result
     # Non-reserved overlay keys still win.

@@ -1,7 +1,7 @@
 """
-Framework-level ``saltutil`` execution module for salt resources.
+Common ``saltutil`` execution module for salt resources.
 
-This module is a framework-level execution module shared by every salt
+This module is a common execution module shared by every salt
 resource type. The resource loader auto-exposes it to every salt resource
 so an operator can run ``salt <resource_id> saltutil.<verb>`` against any
 salt resource without each salt resource type having to re-implement the
@@ -13,7 +13,7 @@ Per-type shadowing
 
 A specific salt resource type may wholesale override this module by dropping its own
 ``salt/resources/<type>/modules/saltutil.py`` into the tree. The loader will
-prefer the per-type module when present and fall back to this framework-level
+prefer the per-type module when present and fall back to this common
 module otherwise. Do NOT subclass or import from this module from a per-type
 shadow -- treat the shadow as a full replacement.
 
