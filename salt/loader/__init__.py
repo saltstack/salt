@@ -388,7 +388,7 @@ def _resource_type_module_dirs(
     return cli_per_type + ext_per_type + entry_point_per_type + sys_per_type
 
 
-def _resource_framework_module_dirs(
+def _resource_common_module_dirs(
     opts,
     ext_type,
     tag=None,
@@ -945,7 +945,7 @@ def resource_modules(
 
     return LazyLoader(
         _resource_type_module_dirs(resource_opts, "modules", "module")
-        + _resource_framework_module_dirs(resource_opts, "modules", "module"),
+        + _resource_common_module_dirs(resource_opts, "modules", "module"),
         resource_opts,
         tag="module",
         pack=pack,

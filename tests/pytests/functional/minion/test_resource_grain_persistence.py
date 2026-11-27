@@ -53,7 +53,7 @@ def _build_opts(tmp_path, resource_ids):
 def _setval(opts, rid, key, val):
     """
     Invoke :func:`salt.resources.modules.grains.setval` against a specific
-    salt resource (``rid`` under type ``dummy``) with the framework module's dunders
+    salt resource (``rid`` under type ``dummy``) with the common module's dunders
     patched in. Returns the module's return value.
     """
     resource = {"id": rid, "type": _RTYPE}

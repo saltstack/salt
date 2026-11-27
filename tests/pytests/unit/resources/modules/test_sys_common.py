@@ -1,5 +1,5 @@
 """
-Unit coverage for the framework-level ``salt.resources.modules.sys`` module.
+Unit coverage for the common ``salt.resources.modules.sys`` module.
 
 Mirrors stock :mod:`salt.modules.sys` introspection surface in salt
 resource dispatch context. Tests exercise each verb in isolation with
@@ -26,7 +26,7 @@ def _fn(docstring):
 
 @pytest.fixture
 def resource_ctx():
-    """``__resource__`` dunder stub, same as the other framework tests."""
+    """``__resource__`` dunder stub, same as the other common tests."""
     with patch.object(
         sys_mod,
         "__resource__",
@@ -40,7 +40,7 @@ def resource_ctx():
 def salt_dunder(resource_ctx):
     """
     ``__salt__`` stub populated with a representative mix of
-    framework-style and per-type-style fully-qualified names so the
+    common-style and per-type-style fully-qualified names so the
     introspection tests have real data to walk.
     """
     fns = {
@@ -58,7 +58,7 @@ def salt_dunder(resource_ctx):
 
 def test_module_has_no_virtual_gate():
     """
-    The framework ``sys`` module lives under ``salt/resources/modules/``
+    The common ``sys`` module lives under ``salt/resources/modules/``
     which is probed only by :func:`salt.loader.resource_modules`; it is
     never reachable from the managing minion's own loader.
     """

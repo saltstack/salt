@@ -1,15 +1,15 @@
 """
-Framework-level ``sys`` execution module for salt resources.
+Common ``sys`` execution module for salt resources.
 
-This module is a framework-level execution module shared by every salt
+This module is a common execution module shared by every salt
 resource type. The resource loader auto-exposes it so an operator can
 discover what verbs are available against a specific salt resource and
 read their docstrings -- without having to know which type that resource
-is or whether a function came from the framework or a per-type override.
+is or whether a function came from the common or a per-type override.
 
 The introspection answers reflect the MERGED namespace visible to the
 current dispatch: per-type modules (``salt/resources/<type>/modules/``)
-shadow framework modules (``salt/resources/modules/``) where they
+shadow common modules (``salt/resources/modules/``) where they
 collide, and the merged view is exactly what the operator's next command
 can call.
 
@@ -23,7 +23,7 @@ Per-type shadowing
 A specific salt resource type may wholesale override this module by
 dropping its own ``salt/resources/<type>/modules/sys.py`` into the tree.
 The loader will prefer the per-type module when present and fall back to
-this framework-level module otherwise.
+this common module otherwise.
 
 Terminology
 -----------
@@ -50,7 +50,7 @@ def list_functions(*patterns):
     Return every function reachable from this salt resource's dispatch.
 
     The list is drawn from ``__salt__`` -- the loader has already merged
-    per-type modules over framework modules by the time this runs, so
+    per-type modules over common modules by the time this runs, so
     the result is exactly what the operator's next
     ``salt <resource_id> <fun>`` command can call. When one or more
     glob ``patterns`` are supplied, the list is filtered to entries

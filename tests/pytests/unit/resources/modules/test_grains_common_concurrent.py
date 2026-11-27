@@ -1,5 +1,5 @@
 """
-Concurrency coverage for the framework SR grains module.
+Concurrency coverage for the common SR grains module.
 
 The overlay file is a simple YAML blob on disk; concurrent ``setval``
 calls (two threads on the same minion dispatching against the same SR)
@@ -24,7 +24,7 @@ _RID = "dummy-01"
 @pytest.fixture
 def grains_module(tmp_path):
     """
-    Framework grains module bound to a scratch cachedir. Returned ready
+    Common grains module bound to a scratch cachedir. Returned ready
     for direct ``setval`` / ``setvals`` invocation from the test
     threads — no loader, no minion.
     """
