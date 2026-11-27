@@ -1,7 +1,7 @@
 """
-Framework-level ``grains`` execution module for salt resources.
+Common ``grains`` execution module for salt resources.
 
-This module is a framework-level execution module shared by every salt
+This module is a common execution module shared by every salt
 resource type. The resource loader auto-exposes it to every salt resource
 so an operator can run ``salt <resource_id> grains.setval key value``
 (and the other usual ``grains.*`` verbs) against any salt resource
@@ -12,7 +12,7 @@ Per-type shadowing
 
 A specific salt resource type may wholesale override this module by dropping its own
 ``salt/resources/<type>/modules/grains.py`` into the tree. The loader will
-prefer the per-type module when present and fall back to this framework-level
+prefer the per-type module when present and fall back to this common
 module otherwise. Do NOT subclass or import from this module from a per-type
 shadow -- treat the shadow as a full replacement.
 
@@ -50,7 +50,7 @@ the master; it does NOT call ``saltutil.refresh_pillar`` or
 Reserved keys
 -------------
 
-The following keys are reserved by the resource framework and MUST be rejected
+The following keys are reserved by the resource common and MUST be rejected
 at write time (any mutating function raises
 :exc:`salt.exceptions.SaltInvocationError`):
 
@@ -78,7 +78,7 @@ log = logging.getLogger(__name__)
 
 __virtualname__ = "grains"
 
-# Keys reserved by the resource framework; operators may not set or delete
+# Keys reserved by the resource common; operators may not set or delete
 # these via this module.
 RESERVED_KEYS = ("resource_id", "type")
 
@@ -171,7 +171,7 @@ def _save_overlay(opts, resource_type, resource_id, overlay):
 
     Any underlying :class:`OSError` (``EACCES`` from a read-only mount,
     ``ENOSPC`` from a full disk, ``EROFS``) is re-raised as a
-    :class:`salt.exceptions.SaltCacheError`. The resource framework is a
+    :class:`salt.exceptions.SaltCacheError`. The resource common is a
     stricter subsystem than stock grains: we surface overlay write failures
     typed so the dispatch layer can report a clean error instead of stock's
     silent log-and-return-anyway behaviour.
@@ -222,9 +222,9 @@ def _merged_view(opts, resource_type, resource_id):
 
 def _reject_reserved(key):
     """
-    Raise if ``key`` collides with a framework-reserved grain name.
+    Raise if ``key`` collides with a common-reserved grain name.
 
-    The framework reserves :data:`RESERVED_KEYS` (``resource_id`` and ``type``)
+    The common reserves :data:`RESERVED_KEYS` (``resource_id`` and ``type``)
     so the master can trust them to identify the salt resource. Operators attempting to
     set or delete a reserved key get a clear
     :exc:`salt.exceptions.SaltInvocationError`.
@@ -236,7 +236,7 @@ def _reject_reserved(key):
     if key in RESERVED_KEYS:
         raise SaltInvocationError(
             f"Grain key {key!r} is reserved by the salt resource "
-            "framework and cannot be set or deleted via grains.*"
+            "common and cannot be set or deleted via grains.*"
         )
 
 
@@ -588,7 +588,7 @@ def items(sanitize=False):
     The merged view is ``plugin_static | overlay``. When ``sanitize`` is
     ``True``, callers get the same sanitized shape that
     :func:`salt.modules.grains.items` returns (secrets/sensitive keys scrubbed
-    per the framework's sanitize policy).
+    per the common's sanitize policy).
 
     CLI Example:
 
@@ -597,7 +597,7 @@ def items(sanitize=False):
         salt my-sr-id grains.items
         salt my-sr-id grains.items sanitize=True
 
-    :param bool sanitize: When ``True`` apply the framework sanitize filter.
+    :param bool sanitize: When ``True`` apply the common sanitize filter.
     :rtype: dict
     :returns: The merged grains view.
     """
@@ -605,7 +605,7 @@ def items(sanitize=False):
     resource = __resource__  # noqa: F821
     merged = _merged_view(opts, resource["type"], resource["id"])
     if salt.utils.data.is_true(sanitize):
-        # Reuse stock grains sanitizer table so the framework view matches
+        # Reuse stock grains sanitizer table so the common view matches
         # the operator's existing sanitize expectations.
         from salt.modules.grains import _SANITIZERS
 

@@ -1,7 +1,7 @@
 """
-Framework-level ``test`` execution module for salt resources.
+Common ``test`` execution module for salt resources.
 
-This module is a framework-level execution module shared by every salt
+This module is a common execution module shared by every salt
 resource type. The resource loader auto-exposes it so an operator can run
 ``salt <resource_id> test.ping`` (and the other usual ``test.*`` verbs)
 against any salt resource without each resource type having to
@@ -18,7 +18,7 @@ Per-type shadowing
 A specific salt resource type may wholesale override this module by
 dropping its own ``salt/resources/<type>/modules/test.py`` into the tree.
 The loader will prefer the per-type module when present and fall back to
-this framework-level module otherwise. SSH-style resource types that
+this common module otherwise. SSH-style resource types that
 already ship their own ``test.py`` are unaffected.
 
 Terminology
@@ -52,7 +52,7 @@ def ping():
     ``<rtype>.ping`` is in ``__resource_funcs__``), delegate to it so
     the result reflects the actual state of the managed device. When
     the plugin has no ``ping``, return ``True`` -- the dispatch
-    reaching the framework module is itself the signal.
+    reaching the common module is itself the signal.
 
     Operators use this as a universal reachability probe in the same
     way stock ``test.ping`` is used against minions.
