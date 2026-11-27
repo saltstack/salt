@@ -1,5 +1,5 @@
 """
-Unit coverage for the framework-level ``salt.resources.modules.test`` module.
+Unit coverage for the common ``salt.resources.modules.test`` module.
 
 Mirrors stock :mod:`salt.modules.test` surface in salt resource dispatch
 context. Tests exercise each verb in isolation with ``__resource__``
@@ -33,7 +33,7 @@ def resource_ctx():
 
 def test_module_has_no_virtual_gate():
     """
-    The framework ``test`` module lives under
+    The common ``test`` module lives under
     ``salt/resources/modules/`` which is probed only by
     :func:`salt.loader.resource_modules`; it is never reachable from
     the managing minion's own loader. Deny-by-default comes from the
@@ -44,9 +44,43 @@ def test_module_has_no_virtual_gate():
 
 def test_ping_returns_true(resource_ctx):
     """
-    ``ping()`` returns the Python literal ``True``.
+    ``ping()`` returns the Python literal ``True`` when the resource
+    plugin does not expose a ``<rtype>.ping`` -- the fallback path.
     """
-    assert test_mod.ping() is True
+    with patch.object(test_mod, "__resource_funcs__", {}, create=True):
+        assert test_mod.ping() is True
+
+
+def test_ping_delegates_to_plugin_when_present(resource_ctx):
+    """
+    ``ping()`` delegates to ``__resource_funcs__["<rtype>.ping"]`` when
+    the resource plugin exposes it, returning the plugin's return value
+    verbatim. Lets operators probe the actual managed device's liveness
+    rather than just "dispatch reached the module".
+    """
+
+    def plugin_ping():
+        return "plugin-returned-this"
+
+    with patch.object(
+        test_mod,
+        "__resource_funcs__",
+        {"dummy.ping": plugin_ping},
+        create=True,
+    ):
+        result = test_mod.ping()
+    assert result == "plugin-returned-this"
+
+
+def test_ping_falls_back_when_no_resource_funcs(resource_ctx):
+    """
+    If ``__resource_funcs__`` is missing from the module globals
+    entirely (rather than being an empty dict), ``ping()`` still returns
+    ``True`` -- the probe must never raise.
+    """
+    # Patch to None to simulate "attribute not set at all"
+    with patch.object(test_mod, "__resource_funcs__", None, create=True):
+        assert test_mod.ping() is True
 
 
 def test_echo_returns_input_unchanged(resource_ctx):
