@@ -1409,9 +1409,12 @@ reconnect to the master (1000ms = 1 second).
 
 Default: ``10000``
 
-The maximum time a socket should wait. Each interval the time to wait is calculated
-by doubling the previous time. If recon_max is reached, it starts again at
-the recon_default.
+The maximum time in milliseconds a minion waits before trying to reconnect to
+the master.
+
+With the ZeroMQ transport, each interval the time to wait is calculated by
+doubling the previous time. If recon_max is reached, it starts again at the
+recon_default.
 
 Short example:
     - reconnect 1: the socket will wait 'recon_default' milliseconds
@@ -1420,6 +1423,16 @@ Short example:
     - reconnect 4: value from previous interval * 2
     - reconnect 5: value from previous interval * 2
     - reconnect x: if value >= recon_max, it starts again with recon_default
+
+.. versionchanged:: 3008.6
+
+    With the TCP transport, a minion waits :conf_minion:`tcp_reconnect_backoff`
+    seconds after its first failed connection to the master and doubles the
+    wait after each further failure in a row, up to recon_max. The wait stays
+    at recon_max until a connection succeeds, and then starts again at
+    tcp_reconnect_backoff. A recon_max smaller than tcp_reconnect_backoff
+    leaves the wait at tcp_reconnect_backoff. Other TCP connections, such as
+    the minion's connection to its local event bus, are not affected.
 
 .. code-block:: yaml
 
@@ -1432,12 +1445,21 @@ Short example:
 
 Default: ``True``
 
-Generate a random wait time on minion start. The wait time will be a random value
-between recon_default and recon_default + recon_max. Having all minions reconnect
-with the same recon_default and recon_max value kind of defeats the purpose of being
-able to change these settings. If all minions have the same values and the setup is
-quite large (several thousand minions), they will still flood the master. The desired
-behavior is to have time-frame within all minions try to reconnect.
+With the ZeroMQ transport, generate a random wait time on minion start. The wait
+time will be a random value between recon_default and recon_default + recon_max.
+Having all minions reconnect with the same recon_default and recon_max value kind
+of defeats the purpose of being able to change these settings. If all minions have
+the same values and the setup is quite large (several thousand minions), they will
+still flood the master. The desired behavior is to have time-frame within all
+minions try to reconnect.
+
+.. versionchanged:: 3008.6
+
+    With the TCP transport, each wait between failed connections to the master
+    (see :conf_minion:`recon_max`) is a random time between half the wait and
+    the full wait, so minions that lost the master at the same time do not all
+    retry at the same moment. Set recon_randomize to ``False`` to use the full
+    wait every time.
 
 .. code-block:: yaml
 
@@ -3902,6 +3924,20 @@ Default: ``1``
 
 The time in seconds to wait before attempting another connection with salt master
 when the previous connection fails while on TCP transport.
+
+.. versionchanged:: 3008.6
+
+    This is the wait after the first failed connection to the master. The
+    wait doubles after each further failure in a row, up to
+    :conf_minion:`recon_max`, and is randomized when
+    :conf_minion:`recon_randomize` is set. It starts again at
+    tcp_reconnect_backoff after a connection succeeds. Other TCP connections,
+    such as the minion's connection to its local event bus, keep a fixed wait
+    of tcp_reconnect_backoff seconds.
+
+.. code-block:: yaml
+
+    tcp_reconnect_backoff: 1
 
 .. conf_minion:: failhard
 
