@@ -21,7 +21,8 @@ boto>=2.49.0
 botocore>=1.43.24; python_version >= '3.10'
 cryptography>=46.0.7,<48.0.0; python_version < '3.10'
 cryptography>=50.0.0; python_version >= '3.10'
-cffi>=2.0.0
+cffi>=2.0.0,<2.1.0; python_version < '3.10'
+cffi>=2.0.0; python_version >= '3.10'
 cherrypy>=18.10.0
 clustershell
 dnspython
