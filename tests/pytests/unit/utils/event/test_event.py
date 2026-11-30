@@ -14,7 +14,7 @@ import salt.utils.stringutils
 from salt.exceptions import SaltDeserializationError
 from salt.utils.event import SaltEvent
 from tests.support.events import eventpublisher_process, eventsender_process
-from tests.support.mock import patch
+from tests.support.mock import AsyncMock, MagicMock, patch
 
 NO_LONG_IPC = False
 if getattr(zmq, "IPC_PATH_MAX_LEN", 103) <= 103:
@@ -508,3 +508,45 @@ def test_fire_ret_load_dict_return_still_fires_sub_events_69730(ret_load_event, 
     assert second_data["id"] == "minion"
     assert second_data["success"] is False
     assert second_data["fun"] == "state.sls"
+
+
+async def test_fire_event_async_awaits_async_pusher_70992(io_loop, sock_dir):
+    """
+    With an io_loop the pusher is the async publish server, so
+    fire_event_async has to await its publish() coroutine instead of
+    dropping it ("coroutine 'PublishServer.publish' was never awaited").
+    """
+    opts = salt.config.DEFAULT_MINION_OPTS.copy()
+    opts["sock_dir"] = str(sock_dir)
+    event = SaltEvent("minion", opts=opts, io_loop=io_loop, listen=False)
+    pusher = MagicMock()
+    pusher.publish = AsyncMock()
+    event.pusher = pusher
+    event.cpush = True
+
+    await event.fire_event_async({"foo": "bar"}, "test/70992")
+
+    pusher.publish.assert_awaited_once()
+    tag, data = event.unpack(pusher.publish.call_args[0][0])
+    assert tag == "test/70992"
+    assert data["foo"] == "bar"
+
+
+async def test_fire_event_async_sync_pusher_70992(sock_dir):
+    """
+    Without an io_loop the pusher is a SyncWrapper whose publish() runs
+    synchronously and returns nothing to await.
+    """
+    opts = salt.config.DEFAULT_MINION_OPTS.copy()
+    opts["sock_dir"] = str(sock_dir)
+    event = SaltEvent("minion", opts=opts, listen=False)
+    pusher = MagicMock()
+    pusher.publish = MagicMock(return_value=None)
+    event.pusher = pusher
+    event.cpush = True
+
+    await event.fire_event_async({"foo": "bar"}, "test/70992")
+
+    pusher.publish.assert_called_once()
+    tag, _ = event.unpack(pusher.publish.call_args[0][0])
+    assert tag == "test/70992"

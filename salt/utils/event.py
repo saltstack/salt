@@ -790,7 +790,13 @@ class SaltEvent:
         data["_stamp"] = datetime.datetime.utcnow().isoformat()
         event = self.pack(tag, data, max_size=self.opts["max_event_size"])
         msg = salt.utils.stringutils.to_bytes(event, "utf-8")
-        self.pusher.publish(msg)
+        if self._run_io_loop_sync:
+            # The pusher is a SyncWrapper, publish() runs synchronously.
+            self.pusher.publish(msg)
+        else:
+            # The pusher is the async publish server, so publish() returns a
+            # coroutine that has to be awaited or the event is never sent.
+            await self.pusher.publish(msg)
         if cb is not None:
             warn_until(
                 3008,
