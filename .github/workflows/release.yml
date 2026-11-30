@@ -189,12 +189,25 @@ jobs:
 
       - name: Apply The Release Patch
         run: |
-          git am --committer-date-is-author-date artifacts/release/salt-${{ needs.prepare-workflow.outputs.salt-version }}.patch
-          rm artifacts/release/salt-${{ needs.prepare-workflow.outputs.salt-version }}.patch
+          patch_file="artifacts/release/salt-${{ needs.prepare-workflow.outputs.salt-version }}.patch"
+          # Skip git am when the patch is already applied to HEAD. Lets the
+          # workflow re-run against a branch that was pre-populated by a
+          # prior staging/release run (e.g. promotion from salt-priv).
+          if git apply --check --reverse "$patch_file" 2>/dev/null; then
+            echo "Release patch already applied to HEAD, skipping git am"
+          else
+            git am --committer-date-is-author-date "$patch_file"
+          fi
+          rm -f "$patch_file"
 
       - name: Tag The v${{ needs.prepare-workflow.outputs.salt-version }} Release
         run: |
-          git tag -m "Release v${{ needs.prepare-workflow.outputs.salt-version }}" -as v${{ needs.prepare-workflow.outputs.salt-version }}
+          tag="v${{ needs.prepare-workflow.outputs.salt-version }}"
+          if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+            echo "Tag ${tag} already exists, skipping git tag"
+          else
+            git tag -m "Release ${tag}" -as "${tag}"
+          fi
 
       - name: Push tag
         run: |
