@@ -412,6 +412,30 @@ def test_managed_test_mode_user_group_not_present():
         assert "is not available" not in ret["comment"]
 
 
+@pytest.mark.parametrize("show_changes", [True, False])
+def test_managed_test_mode_show_changes(tmp_path, show_changes):
+    """
+    Test file managed in test mode passes show_changes to
+    file.check_managed_changes
+    """
+    filename = str(tmp_path / "managed_show_changes_test_mode")
+    diff = "a diff" if show_changes else None
+    check_managed_changes = MagicMock(return_value={"diff": diff})
+    with patch.dict(
+        filestate.__salt__,
+        {"file.check_managed_changes": check_managed_changes},
+    ), patch.dict(filestate.__opts__, {"test": True}):
+        ret = filestate.managed(
+            filename, contents="managed contents", show_changes=show_changes
+        )
+    assert check_managed_changes.call_args.kwargs["show_changes"] is show_changes
+    assert ret["result"] is None
+    if show_changes:
+        assert ret["changes"] == {"diff": "a diff"}
+    else:
+        assert ret["changes"] == {"diff": "<show_changes=False>"}
+
+
 @pytest.mark.parametrize(
     "source,check_result",
     [

@@ -5664,6 +5664,7 @@ def check_managed_changes(
     serange=None,
     verify_ssl=True,
     follow_symlinks=False,
+    show_changes=True,
     **kwargs,
 ):
     """
@@ -5684,6 +5685,12 @@ def check_managed_changes(
         of the file to which the symlink points.
 
         .. versionadded:: 3005
+
+    show_changes
+        If ``False``, the function does not build a diff of a file whose
+        checksum differs from the checksum of the source. The function sets
+        the ``diff`` entry of the result to ``None`` instead of the diff.
+        Default is ``True``.
 
     CLI Example:
 
@@ -5751,6 +5758,7 @@ def check_managed_changes(
         setype=setype,
         serange=serange,
         follow_symlinks=follow_symlinks,
+        show_changes=show_changes,
     )
     __clean_tmp(sfn)
     return changes
@@ -5773,6 +5781,7 @@ def check_file_meta(
     serange=None,
     verify_ssl=True,
     follow_symlinks=False,
+    show_changes=True,
 ):
     """
     Check for the changes in the file metadata.
@@ -5855,6 +5864,12 @@ def check_file_meta(
         of the file to which the symlink points.
 
         .. versionadded:: 3005
+
+    show_changes
+        If ``False``, the function does not build a diff of a file whose
+        checksum differs from the checksum of the source. The function sets
+        the ``diff`` entry of the result to ``None`` instead of the diff.
+        Default is ``True``.
     """
     changes = {}
     if not source_sum:
@@ -5882,7 +5897,11 @@ def check_file_meta(
                     source_hash=source_sum["hsum"],
                     verify_ssl=verify_ssl,
                 )
-            if sfn:
+            if sfn and not show_changes:
+                # The checksums show that the file differs from the source.
+                # The caller does not show the diff, so the diff is not built.
+                changes["diff"] = None
+            elif sfn:
                 try:
                     changes["diff"] = get_diff(
                         name, sfn, template=True, show_filenames=False
