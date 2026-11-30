@@ -129,7 +129,7 @@ def store(bank, key, data, cachedir, user, **kwargs):
     savefn = Path(cachedir) / base / key
     base_dir = savefn.parent
 
-    if not clean_path(cachedir, str(savefn), subdir=True):
+    if not clean_path(cachedir, str(savefn), subdir=True, realpath=False):
         raise SaltCacheError(f"key {key} is not a valid key path.")
 
     try:
@@ -181,7 +181,7 @@ def fetch(bank, key, cachedir, **kwargs):
     if bank not in ["keys", "denied_keys", "master_keys"]:
         raise SaltCacheError(f"Unrecognized bank: {bank}")
 
-    if not clean_path(cachedir, key, subdir=True):
+    if not clean_path(cachedir, key, subdir=True, realpath=False):
         raise SaltCacheError(f"key {key} is not a valid key path.")
 
     if key == ".key_cache":
@@ -195,7 +195,7 @@ def fetch(bank, key, cachedir, **kwargs):
             ]:
                 keyfile = Path(cachedir, bank, key)
 
-                if not clean_path(cachedir, str(keyfile), subdir=True):
+                if not clean_path(cachedir, str(keyfile), subdir=True, realpath=False):
                     raise SaltCacheError(f"key {key} is not a valid key path.")
 
                 if keyfile.is_file() and not keyfile.is_symlink():
@@ -207,7 +207,7 @@ def fetch(bank, key, cachedir, **kwargs):
             # with the filesystem, so return a list of 1
             pubfn_denied = os.path.join(cachedir, "minions_denied", key)
 
-            if not clean_path(cachedir, pubfn_denied, subdir=True):
+            if not clean_path(cachedir, pubfn_denied, subdir=True, realpath=False):
                 raise SaltCacheError(f"key {key} is not a valid key path.")
 
             if os.path.isfile(pubfn_denied):
@@ -219,7 +219,7 @@ def fetch(bank, key, cachedir, **kwargs):
 
             keyfile = Path(cachedir, key)
 
-            if not clean_path(cachedir, str(keyfile), subdir=True):
+            if not clean_path(cachedir, str(keyfile), subdir=True, realpath=False):
                 raise SaltCacheError(f"key {key} is not a valid key path.")
 
             if keyfile.is_file() and not keyfile.is_symlink():
@@ -256,7 +256,7 @@ def updated(bank, key, cachedir, **kwargs):
     for dir in bases:
         keyfile = Path(cachedir, dir, key)
 
-        if not clean_path(cachedir, str(keyfile), subdir=True):
+        if not clean_path(cachedir, str(keyfile), subdir=True, realpath=False):
             raise SaltCacheError(f"key {key} is not a valid key path.")
 
         if keyfile.is_file() and not keyfile.is_symlink():
@@ -306,7 +306,7 @@ def flush(bank, key=None, cachedir=None, **kwargs):
             else:
                 target = os.path.join(cachedir, base, key)
 
-                if not clean_path(cachedir, target, subdir=True):
+                if not clean_path(cachedir, target, subdir=True, realpath=False):
                     raise SaltCacheError(f"key {key} is not a valid key path.")
 
                 if not os.path.isfile(target):
@@ -358,7 +358,7 @@ def list_(bank, cachedir, **kwargs):
 
             if (
                 bank in ["keys", "denied_keys"] and not valid_id(__opts__, item)
-            ) or not clean_path(cachedir, str(keyfile), subdir=True):
+            ) or not clean_path(cachedir, str(keyfile), subdir=True, realpath=False):
                 log.error("saw invalid id %s, discarding", item)
                 continue
 
@@ -403,7 +403,9 @@ def list_all(bank, cachedir, include_data=False, **kwargs):
                             continue
                         if not valid_id(__opts__, entry.name):
                             continue
-                        if not clean_path(cachedir, entry.path, subdir=True):
+                        if not clean_path(
+                            cachedir, entry.path, subdir=True, realpath=False
+                        ):
                             continue
 
                         if include_data:
@@ -434,7 +436,9 @@ def list_all(bank, cachedir, include_data=False, **kwargs):
                             continue
                         if not valid_id(__opts__, entry.name):
                             continue
-                        if not clean_path(cachedir, entry.path, subdir=True):
+                        if not clean_path(
+                            cachedir, entry.path, subdir=True, realpath=False
+                        ):
                             continue
 
                         try:
@@ -472,7 +476,7 @@ def contains(bank, key, cachedir, **kwargs):
     for base in bases:
         keyfile = Path(cachedir, base, key)
 
-        if not clean_path(cachedir, str(keyfile), subdir=True):
+        if not clean_path(cachedir, str(keyfile), subdir=True, realpath=False):
             raise SaltCacheError(f"key {key} is not a valid key path.")
 
         if keyfile.is_file() and not keyfile.is_symlink():
