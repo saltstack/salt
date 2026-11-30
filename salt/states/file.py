@@ -3277,6 +3277,7 @@ def managed(
                     serange=serange,
                     verify_ssl=verify_ssl,
                     follow_symlinks=follow_symlinks,
+                    show_changes=show_changes,
                     **kwargs,
                 )
 

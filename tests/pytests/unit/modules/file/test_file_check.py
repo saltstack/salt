@@ -74,6 +74,76 @@ def test_check_file_meta_follow_symlinks(a_link, tfile):
     assert ret == {}
 
 
+def test_check_file_meta_show_changes(tmp_path, tfile):
+    """
+    check_file_meta builds a diff of a file whose checksum differs from the
+    checksum of the source, unless show_changes is False
+    """
+    user = getpass.getuser()
+    sfn = str(tmp_path / "file-check-test-source")
+    with salt.utils.files.fopen(sfn, "w") as fp:
+        fp.write("Hi hello! I am a different file.")
+    source_sum = {"hsum": filemod.get_hash(sfn, "sha256"), "hash_type": "sha256"}
+
+    # show_changes=True (default)
+    with patch.object(filemod, "get_diff", Mock(return_value="a diff")) as get_diff:
+        ret = filemod.check_file_meta(
+            tfile, sfn, None, source_sum, user, None, "0644", None, None
+        )
+    get_diff.assert_called_once()
+    assert ret == {"diff": "a diff"}
+
+    # show_changes=False
+    with patch.object(filemod, "get_diff", Mock(return_value="a diff")) as get_diff:
+        ret = filemod.check_file_meta(
+            tfile,
+            sfn,
+            None,
+            source_sum,
+            user,
+            None,
+            "0644",
+            None,
+            None,
+            show_changes=False,
+        )
+    get_diff.assert_not_called()
+    assert ret == {"diff": None}
+
+
+def test_check_managed_changes_show_changes(tfile):
+    """
+    check_managed_changes passes show_changes to check_file_meta
+    """
+    user = getpass.getuser()
+    check_file_meta = Mock(return_value={})
+
+    with patch.object(filemod, "check_file_meta", check_file_meta):
+        # show_changes=True (default)
+        filemod.check_managed_changes(
+            tfile, None, None, None, user, None, "0644", None, None, None, None, None
+        )
+        assert check_file_meta.call_args.kwargs["show_changes"] is True
+
+        # show_changes=False
+        filemod.check_managed_changes(
+            tfile,
+            None,
+            None,
+            None,
+            user,
+            None,
+            "0644",
+            None,
+            None,
+            None,
+            None,
+            None,
+            show_changes=False,
+        )
+        assert check_file_meta.call_args.kwargs["show_changes"] is False
+
+
 @pytest.mark.skip_on_windows(reason="os.symlink is not available on Windows")
 def test_check_managed_follow_symlinks(a_link, tfile):
     user = getpass.getuser()
