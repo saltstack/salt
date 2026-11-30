@@ -184,7 +184,7 @@ def test_file_list_existing_minions_cache_dir_50351():
     cachedir = minionfs.__opts__["cachedir"]
     files_dir = os.path.join(cachedir, "minions", "webserver", "files", "etc")
     os.makedirs(files_dir, exist_ok=True)
-    with open(os.path.join(files_dir, "some.conf"), "w") as f:
+    with salt.utils.files.fopen(os.path.join(files_dir, "some.conf"), "w") as f:
         f.write("pushed")
     load = {"saltenv": "base", "prefix": "", "cmd": "_file_list"}
     assert minionfs.file_list(load) == [os.path.join("webserver", "etc", "some.conf")]
@@ -199,7 +199,7 @@ def test_dir_list_existing_minions_cache_dir_50351():
     cachedir = minionfs.__opts__["cachedir"]
     files_dir = os.path.join(cachedir, "minions", "webserver", "files", "etc")
     os.makedirs(files_dir, exist_ok=True)
-    with open(os.path.join(files_dir, "some.conf"), "w") as f:
+    with salt.utils.files.fopen(os.path.join(files_dir, "some.conf"), "w") as f:
         f.write("pushed")
     load = {"saltenv": "base", "prefix": "", "cmd": "_dir_list"}
     assert minionfs.dir_list(load) == [os.path.join("webserver", "etc")]
