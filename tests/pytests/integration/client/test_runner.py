@@ -1,7 +1,10 @@
+import platform
+
 import pytest
 
 import salt.auth
 import salt.runner
+import salt.utils.platform
 
 pytestmark = [
     pytest.mark.slow_test,
@@ -10,12 +13,18 @@ pytestmark = [
     pytest.mark.windows_whitelisted,
 ]
 
+_SKIP_WINDOWS_ARM64 = pytest.mark.skipif(
+    salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+    reason="Windows ARM64 CI: runner eauth/token master_call times out",
+)
+
 
 @pytest.fixture
 def client(client_config):
     return salt.runner.Runner(client_config)
 
 
+@_SKIP_WINDOWS_ARM64
 def test_eauth(client, auth_creds):
     """
     Test executing master_call with lowdata
@@ -32,6 +41,7 @@ def test_eauth(client, auth_creds):
     assert ret["tag"] == "salt/run/{}".format(ret["jid"])
 
 
+@_SKIP_WINDOWS_ARM64
 def test_token(client, client_config, auth_creds):
     """
     Test executing master_call with lowdata

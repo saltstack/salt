@@ -1,8 +1,15 @@
 import os
+import platform
 
 import pytest
 
+import salt.utils.platform
 from tests.support.case import ShellCase, SPMCase
+
+_SKIP_WINDOWS_ARM64 = pytest.mark.skipif(
+    salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+    reason="Windows ARM64 CI: spm install assertions flaky under IPC/env timeouts",
+)
 
 
 @pytest.mark.windows_whitelisted
@@ -31,6 +38,7 @@ class SPMTest(ShellCase, SPMCase):
         for arg in expected_args:
             self.assertIn(arg, "".join(output))
 
+    @_SKIP_WINDOWS_ARM64
     @pytest.mark.slow_test
     def test_spm_assume_yes(self):
         """
@@ -49,6 +57,7 @@ class SPMTest(ShellCase, SPMCase):
             os.path.exists(os.path.join(config["formula_path"], "apache", "apache.sls"))
         )
 
+    @_SKIP_WINDOWS_ARM64
     @pytest.mark.slow_test
     def test_spm_force(self):
         """

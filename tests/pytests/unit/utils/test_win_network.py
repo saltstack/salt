@@ -282,9 +282,14 @@ def test_get_network_info(
         }
     }
     mock_int = MagicMock(return_value=[Interface()])
-    with patch.object(win_network, "_get_network_interfaces", mock_int), patch.object(
-        win_network, "_get_ip_base_properties", mock_ip_base
-    ), patch.object(win_network, "_get_ip_unicast_info", mock_unicast), patch.object(
+    # Force the .NET path: when pythonnet/clr_loader is unavailable (e.g.
+    # Windows ARM64), USE_WMI is True and get_interface_info() would hit live
+    # WMI instead of the mocked helpers below.
+    with patch.object(win_network, "USE_WMI", False), patch.object(
+        win_network, "_get_network_interfaces", mock_int
+    ), patch.object(win_network, "_get_ip_base_properties", mock_ip_base), patch.object(
+        win_network, "_get_ip_unicast_info", mock_unicast
+    ), patch.object(
         win_network, "_get_ip_gateway_info", mock_gateway
     ), patch.object(
         win_network, "_get_ip_dns_info", mock_dns
@@ -360,5 +365,9 @@ def test__get_base_properties_undefined_adapter():
 
 
 def test__get_network_interfaces_no_error():
+    if win_network.USE_WMI:
+        pytest.skip(
+            "pythonnet NetworkInformation unavailable; win_network using WMI fallback"
+        )
     ret = win_network._get_network_interfaces()
     assert len(ret) > 0
