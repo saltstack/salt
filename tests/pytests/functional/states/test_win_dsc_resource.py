@@ -28,7 +28,7 @@ def dsc_resource(modules, states):
     # needs the execution module (pythonnet + PWSH SDK). clr_loader has no
     # Arm64 ClrLoader.dll, so the exec module does not load on ARM64.
     try:
-        modules.dsc_resource
+        getattr(modules, "dsc_resource")
     except AttributeError:
         pytest.skip(
             "dsc_resource requires pythonnet/PowerShell SDK "

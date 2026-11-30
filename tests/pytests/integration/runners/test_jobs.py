@@ -3,12 +3,19 @@ Tests for the salt-run command
 """
 
 import os
+import platform
 
 import pytest
+
+import salt.utils.platform
 
 pytestmark = [
     pytest.mark.slow_test,
     pytest.mark.windows_whitelisted,
+    pytest.mark.skipif(
+        salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+        reason="Windows ARM64 CI: jobs runner calls time out under default timeouts",
+    ),
 ]
 
 

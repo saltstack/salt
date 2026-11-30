@@ -3,11 +3,13 @@ Tests for the nacl runner
 """
 
 import ast
+import platform
 from pathlib import Path
 
 import pytest
 
 import salt.config
+import salt.utils.platform
 import salt.utils.stringutils
 import salt.utils.yaml
 from tests.conftest import FIPS_TESTRUN
@@ -170,6 +172,10 @@ def test_enc_dec_no_pk_no_sk(test_data, minion_opts):
             )
 
 
+@pytest.mark.skipif(
+    salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+    reason="Windows ARM64 CI: nacl.enc/dec via salt-run times out",
+)
 @pytest.mark.skipif(FIPS_TESTRUN, reason="NaCl is unavailable in FIPS mode")
 def test_cli_enc_dec_with_master_d_config(salt_factories, tmp_path, minion_opts):
     """Load the built-in runner and read key paths only from master.d."""

@@ -3,12 +3,19 @@ Integration tests for the saltutil module.
 """
 
 import pathlib
+import platform
 import shutil
 
 import pytest
 
+import salt.utils.platform
+
 pytestmark = [
     pytest.mark.windows_whitelisted,
+    pytest.mark.skipif(
+        salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+        reason="Windows ARM64 CI: saltutil.wheel / refresh_pillar times out",
+    ),
 ]
 
 

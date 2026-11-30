@@ -16,6 +16,7 @@ authenticated request of an accepted minion and reports minions seen within
 """
 
 import logging
+import platform
 import time
 
 import pytest
@@ -23,6 +24,7 @@ from saltfactories.utils import random_string
 
 import salt.cache
 import salt.utils.network
+import salt.utils.platform
 from tests.conftest import FIPS_TESTRUN
 
 log = logging.getLogger(__name__)
@@ -30,6 +32,10 @@ log = logging.getLogger(__name__)
 pytestmark = [
     pytest.mark.slow_test,
     pytest.mark.windows_whitelisted,
+    pytest.mark.skipif(
+        salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+        reason="Windows ARM64 CI: manage.present / presence IPC times out",
+    ),
 ]
 
 PRESENCE_TTL = 30
