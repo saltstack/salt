@@ -1,9 +1,11 @@
 import asyncio
+import ipaddress
 import logging
 import multiprocessing
 import os
 import socket
 import time
+import urllib.parse
 
 import aiohttp
 import aiohttp.web
@@ -13,6 +15,7 @@ import salt.payload
 import salt.transport.base
 import salt.transport.frame
 import salt.utils.asynchronous
+import salt.utils.network
 import salt.utils.resource_warnings
 from salt.transport.tcp import (
     USE_LOAD_BALANCER,
@@ -23,6 +26,94 @@ from salt.transport.tcp import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _same_address(left, right):
+    """
+    Whether two host strings name the same address.
+
+    IP literals compare as addresses, so ``::1`` equals
+    ``0:0:0:0:0:0:0:1`` and a bracketed ``[fd00::5]`` equals ``fd00::5``.
+    A value that is not an IP address is not the same address.
+    """
+    try:
+        left_s = salt.utils.network.ip_bracket(left, strip=True)
+        right_s = salt.utils.network.ip_bracket(right, strip=True)
+    except ValueError:
+        return False
+    try:
+        return ipaddress.ip_address(left_s) == ipaddress.ip_address(right_s)
+    except ValueError:
+        return left_s == right_s
+
+
+def _format_host_header(name, port):
+    """
+    Format ``name:port`` for an HTTP Host header.
+
+    IPv6 literals are wrapped in brackets so the port stays unambiguous
+    (``[fd00::5]:4506``). Hostnames are used as given.
+    """
+    text = str(name).strip("[]")
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return f"{text}:{port}"
+    if addr.version == 6:
+        return f"[{addr.compressed}]:{port}"
+    return f"{addr}:{port}"
+
+
+def _master_host_header(opts, host, port):
+    """
+    Host header to send when ``host`` is the resolved IP of a configured
+    master hostname.
+
+    Websocket clients connect to ``master_ip``, so failover and DNS
+    resolution stay unchanged. A proxy that routes on the Host header
+    still needs the name from ``master``. The choice matches TLS server
+    name selection: use the configured hostname only when ``host`` is
+    that name's resolved ``master_ip``.
+
+    Returns None when aiohttp should keep its default Host. That is an
+    ipc or unix socket connection (no host or port), ``master`` unset,
+    empty, or a list, a connection target other than ``master_ip``, or a
+    ``master`` that is itself an IP address.
+    """
+    if not host or port is None or not isinstance(opts, dict):
+        return None
+    master = opts.get("master")
+    master_ip = opts.get("master_ip")
+    if not isinstance(master, str) or not master or not master_ip:
+        return None
+    if not _same_address(host, master_ip):
+        return None
+    try:
+        master_host, _port = salt.utils.network.parse_host_port(master)
+    except ValueError:
+        master_host = master
+    if not master_host:
+        return None
+    try:
+        ipaddress.ip_address(str(master_host).strip("[]"))
+    except ValueError:
+        return {"Host": _format_host_header(master_host, port)}
+    return None
+
+
+def _host_port_from_url(url):
+    """
+    Return ``(hostname, port)`` from a websocket URL.
+
+    ``None, None`` when the URL has no host, or when an unbracketed IPv6
+    address makes the URL unparsable. Callers then skip the Host override
+    and still connect.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+        return parsed.hostname, parsed.port
+    except ValueError:
+        return None, None
 
 
 def _observe_late_task(task):
@@ -166,11 +257,15 @@ class PublishClient(salt.transport.base.PublishClient):
         while ws is None and (not self._closed and not self._closing):
             try:
                 ctx = None
+                headers = None
                 if self.ssl is not None:
                     ctx = salt.transport.base.ssl_context(self.ssl, server_side=False)
                 if self.host and self.port:
                     conn = aiohttp.TCPConnector()
                     session = aiohttp.ClientSession(connector=conn)
+                    # Stay on the resolved address. A hostname master is
+                    # sent as Host so a proxy can route on the configured name.
+                    headers = _master_host_header(self.opts, self.host, self.port)
                     if self.ssl:
                         url = f"https://{self.host}:{self.port}/ws"
                     else:
@@ -184,7 +279,7 @@ class PublishClient(salt.transport.base.PublishClient):
                         url = "http://ipc.saltproject.io/ws"
                 log.debug("pub client connect %r %r", url, ctx)
                 ws = await asyncio.wait_for(
-                    session.ws_connect(url, ssl=ctx),
+                    session.ws_connect(url, ssl=ctx, headers=headers),
                     timeout if timeout is not None else 5,
                 )
                 # For SSL connections, give handshake time to complete and fail if invalid
@@ -781,6 +876,7 @@ class RequestClient(salt.transport.base.RequestClient):
             ctx = salt.transport.base.ssl_context(self.ssl, server_side=False)
 
         master_uri = self.opts.get("master_uri", "")
+        headers = None
         if master_uri.startswith("ipc://"):
             socket_path = master_uri[6:]
             connector = aiohttp.UnixConnector(path=socket_path)
@@ -789,9 +885,11 @@ class RequestClient(salt.transport.base.RequestClient):
         else:
             self.session = aiohttp.ClientSession()
             URL = self.get_master_uri(self.opts)
+            host, port = _host_port_from_url(URL)
+            headers = _master_host_header(self.opts, host, port)
 
         log.debug("Connect to %s %s", URL, ctx)
-        self.ws = await self.session.ws_connect(URL, ssl=ctx)
+        self.ws = await self.session.ws_connect(URL, ssl=ctx, headers=headers)
 
     async def send(self, load, timeout=60):
         if self.sending or self._closing:
