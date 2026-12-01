@@ -955,6 +955,101 @@ def resource_modules(
     )
 
 
+def resource_states(
+    opts,
+    resource_type,
+    functions,
+    utils=None,
+    serializers=None,
+    context=None,
+    whitelist=None,
+    loaded_base_name=None,
+    minion_mods=None,
+    file_client=None,
+):
+    """
+    Load state modules for a specific salt resource type.
+
+    The state-module counterpart to :func:`resource_modules`.  Creates an
+    isolated :class:`LazyLoader` whose opts carry ``resource_type``, and
+    whose module search path is the two-layer (per-type then common) stack:
+
+    * ``salt/resources/<resource_type>/states/`` -- per-type overrides,
+      shadowed over the common layer by LazyLoader first-seen-wins.
+    * ``salt/resources/states/`` -- common state modules shipped with Salt
+      that every salt resource type inherits automatically.
+
+    The loader is **deny-by-default**: stock ``salt/states/*`` are NOT
+    exposed here, so an SLS referencing a state module that only exists
+    stock (e.g. ``pkg.installed``) fails to compile against a salt
+    resource unless the type (or the common layer) ships its own module.
+    This matches the semantics of :func:`resource_modules` and prevents
+    a resource-scoped SLS from silently modifying the managing minion's
+    state.
+
+    ``functions`` is the resource execution-module loader returned by
+    :func:`resource_modules` -- packed as ``__salt__`` so state modules
+    running in a salt resource dispatch call the same verbs an operator
+    would invoke directly (e.g. ``__salt__['grains.setval']`` resolves
+    to the common grains execution module rather than stock
+    :mod:`salt.modules.grains`).
+
+    :param dict opts: The Salt options dictionary.  A copy is made and
+        ``resource_type`` is injected before passing to the loader.
+    :param str resource_type: The salt resource type (e.g. ``"dummy"``).
+    :param LazyLoader functions: The resource execution-module loader
+        returned by :func:`resource_modules`.  Packed as ``__salt__``.
+    :param LazyLoader utils: Optional utility loader.
+    :param LazyLoader serializers: Optional serializers loader.
+    :param dict context: Optional shared loader context.
+    :param list whitelist: Optional state-module whitelist (falls back
+        to ``opts['whitelist_state_modules']`` when ``None``).
+    :param str loaded_base_name: Module namespace prefix for this loader.
+    :param LazyLoader minion_mods: Optional managing-minion module loader
+        packed as ``__minion__`` -- escape hatch for state modules that
+        need to fall through to the managing minion explicitly.
+    :param file_client: Optional file client, passed through verbatim.
+    :rtype: LazyLoader
+    """
+    resource_opts = dict(opts)
+    resource_opts["resource_type"] = resource_type
+    if context is None:
+        context = {}
+
+    if not whitelist:
+        whitelist = resource_opts.get("whitelist_state_modules")
+
+    pack = {
+        "__salt__": functions,
+        "__wire_salt__": functions,
+        "__proxy__": {},
+        "__utils__": utils,
+        "__serializers__": serializers,
+        "__context__": context,
+        "__file_client__": file_client,
+        "__opts__": resource_opts,
+        # Empty sentinel so LazyLoader creates a NamedLoaderContext for
+        # __resource__ on every loaded state module.  The NamedLoaderContext
+        # reads from resource_ctxvar, set per-call by _thread_return before
+        # dispatching -- giving each resource job its own identity.
+        "__resource__": {},
+    }
+    if minion_mods is not None:
+        pack["__minion__"] = minion_mods
+
+    return LazyLoader(
+        _resource_type_module_dirs(resource_opts, "states", "state")
+        + _resource_common_module_dirs(resource_opts, "states", "state"),
+        resource_opts,
+        tag="states",
+        pack=pack,
+        whitelist=whitelist,
+        extra_module_dirs=utils.module_dirs if utils else None,
+        pack_self="__states__",
+        loaded_base_name=loaded_base_name,
+    )
+
+
 def returners(
     opts, functions, whitelist=None, context=None, proxy=None, loaded_base_name=None
 ):

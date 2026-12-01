@@ -1432,6 +1432,28 @@ class State:
             self.states = salt.loader.thorium(
                 self.opts, self.functions, {}
             )  # TODO: Add runners, proxy?
+        elif self.opts.get("resource_type"):
+            # Resource context: pick state modules from the resource
+            # state loader (per-type ``salt/resources/<type>/states/``
+            # shadowed over common ``salt/resources/states/``) rather
+            # than stock ``salt/states/``. State modules rendered from
+            # an SLS therefore operate on the salt resource's overlay
+            # (e.g. common ``grains.present`` writes to the salt
+            # resource's grain YAML) instead of silently modifying the
+            # managing minion's state.  ``self.functions`` is already
+            # the resource execution-module loader at this point
+            # (built above when ``resource_type`` was set), so the
+            # state modules' ``__salt__`` dispatches resource verbs.
+            self.states = salt.loader.resource_states(
+                self.opts,
+                self.opts["resource_type"],
+                self.functions,
+                utils=self.utils,
+                serializers=self.serializers,
+                context=self.state_con,
+                minion_mods=self.minion_functions,
+                file_client=salt.fileclient.ContextlessFileClient(self.file_client),
+            )
         else:
             self.states = salt.loader.states(
                 self.opts,
@@ -1536,7 +1558,9 @@ class State:
         # ``self.functions`` on loaders that don't expose the inner
         # loader (master-side compile, older salt versions).
         self._trusted_functions = (
-            getattr(self.functions, "_dunder_salt", None) or self.functions
+            getattr(self.functions, "_dunder_salt", None)
+            or self.minion_functions
+            or self.functions
         )
         if isinstance(data, dict):
             if data.get("provider", False):
