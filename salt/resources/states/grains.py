@@ -9,8 +9,8 @@ through the resource's per-id YAML overlay -- the same backing store
 
 Verbs mirror a subset of stock :mod:`salt.states.grains` so operator
 muscle memory and existing SLS documentation examples apply unchanged
-in salt resource context: ``present`` / ``absent`` / ``list_present``
-/ ``list_absent`` / ``append``.
+in salt resource context: ``exists`` / ``present`` / ``absent`` /
+``list_present`` / ``list_absent`` / ``append``.
 
 Dispatch
 --------
@@ -54,6 +54,31 @@ __virtualname__ = "grains"
 # No ``__virtual__`` gate: this module lives under
 # ``salt/resources/states/`` which is only probed by
 # :func:`salt.loader.resource_states`.
+
+
+def exists(name, delimiter=":"):
+    """
+    Assert that ``name`` is present in this salt resource's grain
+    overlay.  Does not inspect or mutate the value -- a grain set to
+    ``None`` still counts as existing.
+
+    Mirrors stock :func:`salt.states.grains.exists` for SLS parity.
+
+    :param str name: Grain key (optionally nested via ``delimiter``).
+    :param str delimiter: Nested-key delimiter; default ``":"``.
+    :rtype: dict
+    :returns: Standard state return; ``result=True`` with comment
+        ``"Grain exists"`` when the key is present, ``result=False``
+        with comment ``"Grain does not exist"`` otherwise.
+    """
+    ret = {"name": name, "result": True, "changes": {}, "comment": "Grain exists"}
+    current = __salt__["grains.get"](  # noqa: F821
+        name, default=_NOT_SET, delimiter=delimiter
+    )
+    if current is _NOT_SET:
+        ret["result"] = False
+        ret["comment"] = "Grain does not exist"
+    return ret
 
 
 def present(name, value, delimiter=":", force=False):

@@ -46,6 +46,50 @@ def _stub_salt(get_map=None, setval=None, delval=None, append=None):
 
 
 # ---------------------------------------------------------------------------
+# exists
+# ---------------------------------------------------------------------------
+
+
+def test_exists_returns_true_when_grain_present():
+    """``exists`` returns ``result=True`` + comment ``"Grain exists"``."""
+    salt_stub = _stub_salt(get_map={"owner": "alice"})
+    with patch.object(grains_state, "__salt__", salt_stub, create=True):
+        ret = grains_state.exists("owner")
+    assert ret == {
+        "name": "owner",
+        "result": True,
+        "changes": {},
+        "comment": "Grain exists",
+    }
+
+
+def test_exists_returns_true_for_none_value():
+    """
+    A grain explicitly set to ``None`` still exists -- only an absent
+    key returns ``result=False``.  Mirrors stock
+    :func:`salt.states.grains.exists`.
+    """
+    salt_stub = _stub_salt(get_map={"owner": None})
+    with patch.object(grains_state, "__salt__", salt_stub, create=True):
+        ret = grains_state.exists("owner")
+    assert ret["result"] is True
+    assert ret["comment"] == "Grain exists"
+
+
+def test_exists_returns_false_when_grain_missing():
+    """``exists`` returns ``result=False`` + stock parity comment."""
+    salt_stub = _stub_salt(get_map={})  # grains.get returns the sentinel
+    with patch.object(grains_state, "__salt__", salt_stub, create=True):
+        ret = grains_state.exists("missing-key")
+    assert ret == {
+        "name": "missing-key",
+        "result": False,
+        "changes": {},
+        "comment": "Grain does not exist",
+    }
+
+
+# ---------------------------------------------------------------------------
 # present
 # ---------------------------------------------------------------------------
 
