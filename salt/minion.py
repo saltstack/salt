@@ -116,11 +116,20 @@ try:
 except ImportError:
     HAS_RESOURCE = False
 
-try:
-    import salt.utils.win_functions
+# Deferred: only pull in salt.utils.win_functions (+ ctypes/pywin32/etc.)
+# on Windows.  ``salt.utils.win_functions`` is importable on Linux too
+# (its inner ``import win32...`` block falls through and it exports
+# ``HAS_WIN32 = False``), so previously every minion process paid the
+# module + transitive cost even though the only use-site
+# (``enable_ctrl_logoff_handler`` below) is Windows-only.
+if sys.platform == "win32":
+    try:
+        import salt.utils.win_functions
 
-    HAS_WIN_FUNCTIONS = True
-except ImportError:
+        HAS_WIN_FUNCTIONS = True
+    except ImportError:
+        HAS_WIN_FUNCTIONS = False
+else:
     HAS_WIN_FUNCTIONS = False
 
 
@@ -957,6 +966,7 @@ class MinionBase:
                 self.opts["id"],
                 self.opts["saltenv"],
                 pillarenv=self.opts.get("pillarenv"),
+                snapshot=True,
             )
             try:
                 self.opts["pillar"] = pillar.compile_pillar()
@@ -2152,7 +2162,26 @@ class MinionManager(MinionBase):
             pass
         finally:
             if not self.io_loop.is_closed():
-                self.io_loop.close()
+                try:
+                    # A background task, for example a sign-in that waits for a
+                    # master that is down, holds sockets that it only closes
+                    # while it unwinds.  That needs the loop to keep running
+                    # after the cancel, so cancel the tasks and let them finish
+                    # before the loop is closed.  Without this their sockets
+                    # stay open and the garbage collector later blocks in
+                    # zmq_ctx_term() (#70624, #70857).  ``destroy()`` may have
+                    # cancelled the tasks already (SIGTERM); those are waited
+                    # for as well.
+                    salt.utils.asynchronous.cancel_and_drain(
+                        self.io_loop, list(self._background_tasks)
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    # Best effort.  Whatever goes wrong while draining, for
+                    # example something stopping the loop, the loop must still
+                    # be closed and the minion must go on stopping.
+                    log.warning("Error draining the event loop", exc_info=True)
+                finally:
+                    self.io_loop.close()
 
     @property
     def restart(self):
@@ -2485,6 +2514,7 @@ class Minion(MinionBase):
                 self.opts["id"],
                 self.opts["saltenv"],
                 pillarenv=self.opts.get("pillarenv"),
+                snapshot=True,
             )
             self.opts["pillar"] = await async_pillar.compile_pillar()
             # Async aclose awaits the transport's send/recv exit
@@ -2655,6 +2685,11 @@ class Minion(MinionBase):
                 opts, force_refresh, proxy=proxy, context=context
             )
             opts.mutate_key("grains", new_grains)
+        if opts.get("proxy") and proxy is not None:
+            # The grains loader replaces opts["grains"]. Keep the existing
+            # proxy loader's dunder current too, without reloading the proxy
+            # module and resetting its connection globals or __context__.
+            proxy.pack["__grains__"] = opts["grains"]
         self.utils = salt.loader.utils(opts, proxy=proxy, context=context)
 
         if opts.get("multimaster", False):
@@ -3468,7 +3503,7 @@ class Minion(MinionBase):
                 minion_instance.proc_dir = get_proc_dir(opts["cachedir"], uid=uid)
 
         with salt.utils.ctx.request_context({"data": data, "opts": opts}):
-            if isinstance(data["fun"], tuple) or isinstance(data["fun"], list):
+            if isinstance(data["fun"], (tuple, list)):
                 return Minion._thread_multi_return(minion_instance, opts, data)
             else:
                 return Minion._thread_return(minion_instance, opts, data)
@@ -4877,6 +4912,7 @@ class Minion(MinionBase):
                 self.opts["saltenv"],
                 pillarenv=self.opts.get("pillarenv"),
                 clean_cache=clean_cache,
+                snapshot=True,
             )
             try:
                 new_pillar = await async_pillar.compile_pillar()
@@ -5239,7 +5275,10 @@ class Minion(MinionBase):
                     except Exception as exc:  # pylint: disable=broad-except
                         log.error("Error firing master request return event: %s", exc)
             else:
-                log.error(
+                # Benign skip: this req was issued against a different master
+                # in a multi-master / failover topology.  Normal routing
+                # behaviour, not an error condition.  See #70891.
+                log.debug(
                     "Skipping req for other master: cmd=%s master=%s id=%s",
                     data["cmd"],
                     job_master,
@@ -5322,7 +5361,9 @@ class Minion(MinionBase):
                 self.connected = False
                 log.info("Connection to master %s lost", self.opts["master"])
                 if self.opts["transport"] != "tcp":
-                    self.schedule.delete_job(name=master_event(type="alive"))
+                    self.schedule.delete_job(
+                        name=master_event(type="alive", master=self.opts["master"])
+                    )
 
                 log.info("Trying to tune in to next master from master-list")
 
@@ -5930,7 +5971,21 @@ class Minion(MinionBase):
                 self.destroy()
             finally:
                 if not self.io_loop.is_closed():
-                    self.io_loop.close()
+                    try:
+                        # Same hazard as ``MinionManager.tune_in``: a
+                        # background task (sign-in, mine send, reconnect)
+                        # that is still waiting when the loop stops only
+                        # closes its sockets while it unwinds after a
+                        # cancel, which needs more loop iterations.
+                        # Drain here so a later ``gc.collect()`` does not
+                        # block in ``zmq_ctx_term()`` (#70624, #70857).
+                        salt.utils.asynchronous.cancel_and_drain(
+                            self.io_loop, list(self._background_tasks)
+                        )
+                    except Exception:  # pylint: disable=broad-except
+                        log.warning("Error draining the event loop", exc_info=True)
+                    finally:
+                        self.io_loop.close()
 
     async def _handle_payload(self, payload):
         if payload is not None and payload["enc"] == "aes":
@@ -6950,7 +7005,19 @@ class SyndicManager(MinionBase):
             pass
         finally:
             if not self.io_loop.is_closed():
-                self.io_loop.close()
+                try:
+                    # Same hazard as ``MinionManager.tune_in``: drain
+                    # the syndic's background tasks so their sockets
+                    # close before the loop does, and a later
+                    # ``gc.collect()`` doesn't block in
+                    # ``zmq_ctx_term()`` (#70624, #70857).
+                    salt.utils.asynchronous.cancel_and_drain(
+                        self.io_loop, list(self._background_tasks)
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    log.warning("Error draining the event loop", exc_info=True)
+                finally:
+                    self.io_loop.close()
 
     async def _process_event(self, raw):
         # TODO: cleanup: Move down into event class
@@ -7289,6 +7356,7 @@ class SProxyMinion(SMinion):
             self.opts["id"],
             saltenv=self.opts["saltenv"],
             pillarenv=self.opts.get("pillarenv"),
+            snapshot=True,
         )
         try:
             new_pillar = pillar.compile_pillar()

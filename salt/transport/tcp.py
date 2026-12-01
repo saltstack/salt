@@ -30,7 +30,6 @@ import tornado.tcpclient
 import tornado.tcpserver
 import tornado.util
 
-import salt.master
 import salt.payload
 import salt.transport.base
 import salt.transport.frame
@@ -1414,6 +1413,7 @@ class Subscriber:
         # per-connection 1 MiB msgpack ``Unpacker`` buffer.
         self._read_task = None
         self.id_ = None
+        self.deltaproxy = False
         self._creator_pid = os.getpid()
 
     def close(self):
@@ -1754,7 +1754,7 @@ class PubServer(tornado.tcpserver.TCPServer):
                 cert = stream.socket.getpeercert()
 
                 # If server requires client cert but none provided, reject
-                if not cert:
+                if not cert and self.ssl.verify_mode == ssl.CERT_REQUIRED:
                     stream.close()
                     return
 
@@ -1908,11 +1908,17 @@ class PubServer(tornado.tcpserver.TCPServer):
             payload = salt.transport.frame.frame_msg(package)
         to_remove = []
         if topic_list:
+            sent_clients = set()
             for topic in topic_list:
                 sent = False
                 for client in list(self.clients):
-                    if topic == client.id_:
-                        if self._submit_write(client, payload, to_remove):
+                    # DeltaProxy children have no subscription of their own.
+                    # Forward to their controller for local target matching.
+                    if topic == client.id_ or client.deltaproxy:
+                        if client in sent_clients:
+                            sent = True
+                        elif self._submit_write(client, payload, to_remove):
+                            sent_clients.add(client)
                             sent = True
                 if not sent:
                     log.debug("Publish target %s not connected %r", topic, self.clients)

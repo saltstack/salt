@@ -62,8 +62,8 @@ known_third_party = [
 ]
 
 [tool.ruff]
-# Match the minimum Python version declared by this project.
-target-version = "py38"
+# Salt 3008 runs on the Python 3.14 that it ships.
+target-version = "py314"
 line-length = 88
 extend-exclude = ["salt/ext", "templates"]
 # Names Salt injects into modules at load time. Keep in sync with
@@ -96,168 +96,256 @@ builtins = [
     "napalm_device",
 ]
 
+[tool.ruff.per-file-target-version]
+# These files go into the salt-ssh thin and run on the Python of the target host.
+"salt/client/ssh/ssh_py_shim.py" = "py37"
+"salt/client/ssh/wrapper/pillar.py" = "py37"
+"salt/utils/systemd.py" = "py37"
+
 [tool.ruff.lint]
-# Correctness checks, alongside Salt's pylint plugins. Only new violations
-# block a PR (see tools/precommit/ruff.py). Black remains the formatter, so no
-# style rules are enabled. Type checking is a separate rollout.
-select = [
-    "F",     # pyflakes
-    "B004",  # unreliable callable check
-    "B005",  # strip() with multi-character strings
-    "B006",  # mutable argument defaults
-    "B015",  # useless comparisons
-    "B017",  # assertRaises/pytest.raises(Exception)
-    "B018",  # useless expressions
-    "B020",  # loop variable overrides the iterable
-    "B023",  # loop variables captured without binding
-    "B025",  # duplicate exception in try/except
-    "B026",  # star-arg unpacking after a keyword argument
-    "B034",  # re.sub/split/subn positional count or flags
-    "B039",  # mutable ContextVar default
-    "E711",  # comparison to None
-    "E712",  # comparison to True/False
-    "E713",  # "not x in y"
-    "E714",  # "not x is y"
-    "E721",  # type comparison with ==
-    "E722",  # bare except
-    "PLE",   # pylint errors
-    "RUF006",  # asyncio task reference dropped
-    "W605",  # invalid escape sequence
-    # Patterns that are not reported anywhere in the code base today (stage 6).
-    "S601",  # paramiko exec_command call
-    "S606",  # process started with no shell (os.exec*, os.spawn*)
-    "S704",  # Markup() with a string that is built from text
-    "S312",  # telnet
-    "G002",  # % formatting inside a logging call
-    "SIM202",  # not a != b
-    "RUF034",  # if/else with the same value in both branches
-    "RUF057",  # round() that does nothing
-    "PIE790",  # pass in a body that has a docstring
-    "E742",  # class named l, O or I
-    "E743",  # function named l, O or I
-    "PT010",  # pytest.raises() without an exception
-    "PT016",  # pytest.fail() without a message
-    "PT031",  # pytest.warns() with more than one statement
-    # Bugs that are not present in the code base today.
-    "B002",  # ++x / --x do nothing
-    "B003",  # assignment to os.environ
-    "B012",  # return/break/continue in finally
-    "B013",  # one-element tuple in except
-    "B014",  # duplicate exception in one except
-    "B016",  # raise of a literal
-    "B019",  # lru_cache on a method
-    "B021",  # f-string docstring
-    "B022",  # contextlib.suppress() without arguments
-    "B029",  # except with an empty tuple
-    "B030",  # except with a non-exception class
-    "B031",  # itertools.groupby group used twice
-    "B032",  # annotation instead of assignment
-    "B033",  # duplicate item in a set literal
-    "B035",  # static key in a dict comprehension
-    "PLW0127",  # variable assigned to itself
-    "PLW0128",  # same name twice in one assignment
-    "PLW0131",  # walrus used as a statement
-    "PLW0133",  # exception created but not raised
-    "PLW0177",  # comparison with NaN
-    "PLW0211",  # staticmethod with self/cls
-    "PLW0245",  # super without ()
-    "PLW0406",  # module imports itself
-    "PLW0604",  # global at module level
-    "PLW0642",  # self/cls reassigned
-    "PLW0711",  # "except A or B"
-    "PLW1501",  # invalid open() mode
-    "PLW1507",  # shallow copy of os.environ
-    "PLW2101",  # lock created inside with
-    "PGH003",  # blanket "type: ignore"
-    "PGH005",  # wrong mock assertion attribute
-    "LOG001",  # logging.Logger() instantiated directly
-    "LOG007",  # logging.exception(exc_info=False)
-    "LOG014",  # exc_info outside an exception handler
-    "G101",  # extra key clashes with a LogRecord attribute
-    "YTT101",  # sys.version[:3]
-    "YTT102",  # sys.version[2]
-    "YTT103",  # sys.version compared to a string
-    "YTT201",  # sys.version_info[0] == 3
-    "YTT202",  # six.PY3
-    "YTT301",  # sys.version[0]
-    "YTT302",  # sys.version compared to a string
-    "YTT303",  # sys.version[:1]
-    "RUF008",  # mutable dataclass default
-    "RUF009",  # function call in a dataclass default
-    "RUF016",  # list/str/tuple index of the wrong type
-    "RUF018",  # walrus inside assert
-    "RUF024",  # dict.fromkeys with a mutable value
-    "RUF026",  # defaultdict(default_factory=...)
-    "RUF033",  # default in __post_init__
-    "RUF060",  # "in" test on an empty collection
-    "RUF068",  # duplicate entry in __all__
-    # Bugs with a few existing violations. Only new ones block a PR.
-    "PLW0129",  # assert on a string literal
-    "PLW0120",  # else on a loop without break
-    "PLW1641",  # __eq__ without __hash__
-    "LOG002",  # getLogger(__file__)
-    "LOG004",  # logger.exception() outside an except block
-    "G010",  # logger.warn()
-    "G202",  # redundant exc_info
-    "RUF064",  # decimal number as a file mode
-    "RUF040",  # non-string assert message
-    "DTZ003",  # datetime.utcnow()
-    "DTZ004",  # datetime.utcfromtimestamp()
-    "ASYNC251",  # time.sleep() in an async function
-    "PGH004",  # blanket noqa
-    # Bugs and unsafe calls that are not present in the code base today.
-    "ASYNC210",  # blocking requests call in async function
-    "ASYNC220",  # subprocess started in async function
-    "ASYNC222",  # os.wait() in async function
-    "ASYNC230",  # open() in async function
-    "ASYNC250",  # input() in async function
-    "S313",  # cElementTree parser
-    "S315",  # expat reader
-    "S316",  # expat builder
-    "S317",  # xml.sax
-    "S319",  # pulldom
-    "S304",  # insecure cipher
-    "S305",  # insecure cipher mode
-    "S302",  # marshal.loads
-    "S501",  # certificate check turned off
-    "S502",  # insecure SSL/TLS version
-    "S503",  # insecure SSL/TLS default
-    "S505",  # weak cryptographic key
-    "S609",  # wildcard in a shell command
-    "S612",  # logging.config.listen
-    "SIM107",  # return in try/finally
-    "SIM220",  # x and not x
-    "SIM221",  # x or not x
-    "SIM223",  # x and False
-    "PIE794",  # duplicate class field
-    "PIE796",  # duplicate enum value
-    "PLC0205",  # __slots__ is a string
-    "PLC0208",  # iteration over a set literal
-    "PLC3002",  # lambda called directly
-    "PLR0133",  # comparison of two constants
-    "PLR1708",  # raise StopIteration in a generator
-    "RUF030",  # print() as assert message
-    "RUF032",  # Decimal() from a float
-    "RUF048",  # map(int, version.split())
-    "RUF101",  # redirected noqa code
-    "RUF103",  # invalid ruff suppression comment
-    # Test patterns with existing violations. Only new ones block a PR.
-    "RUF043",  # unescaped regex metacharacters in pytest match=
-    "PT030",  # pytest.warns() without match
-    "PT017",  # assert on an exception inside except
-    "PT014",  # duplicate parametrize case
-    "B011",  # assert False
+# Only new violations block a PR (see tools/precommit/ruff.py), so a rule can be
+# enabled while old code still breaks it. Black remains the formatter.
+#
+# Every stable rule is selected with "ALL" and the ones that are not enabled yet
+# are listed in "ignore" below, in groups. To enable a rule, delete it from the
+# list and add a case for it to tests/pytests/unit/test_ruff.py. Ruff is pinned in
+# .pre-commit-config.yaml, so a new Ruff release does not add rules by itself.
+select = ["ALL"]
+extend-select = [
+    # Rules of the families that are not enabled (see ignore), which nothing in the code breaks.
+    # A rule that is named here is enabled even if its family is in ignore.
+    "COM819",  # prohibited-trailing-comma
+    "D106",  # undocumented-public-nested-class
+    "D201",  # blank-line-before-function
+    "D204",  # incorrect-blank-line-after-class
+    "D206",  # docstring-tab-indentation
+    "D207",  # under-indentation
+    "D210",  # surrounding-whitespace
+    "D211",  # blank-line-before-class
+    "D215",  # overindented-section-underline
+    "D408",  # missing-section-underline-after-name
+    "D418",  # overload-with-docstring
+    "ISC002",  # multi-line-implicit-string-concatenation
+    "N811",  # constant-imported-as-non-constant
+    "N814",  # camelcase-imported-as-constant
+    "Q000",  # bad-quotes-inline-string
+    "Q001",  # bad-quotes-multiline-string
+    "Q002",  # bad-quotes-docstring
+    "Q003",  # avoidable-escaped-quote
+    "Q004",  # unnecessary-escaped-quote
+    "W191",  # tab-indentation
 ]
 ignore = [
     "F403",  # star imports
     "F405",  # names from star imports
+
+    # Not enabled on purpose. The rules of these families that nothing breaks are in
+    # extend-select above.
+    "A002",  # parameter names that shadow builtins are part of the API
+    "ARG",  # unused arguments, Salt functions have fixed signatures
+    "B008",  # calls in default arguments are how Salt sets its path defaults
+    "C901",  # complexity threshold
+    "COM",  # conflicts with the formatter (trailing commas)
+    "CPY",  # copyright header
+    "D",  # docstring style, Salt has its own docstring checks
+    "E501",  # line length, black does not wrap long strings and comments
+    "EM",  # error message in a variable
+    "ERA",  # commented-out code
+    "FBT",  # boolean positional arguments
+    "FIX",  # FIXME and TODO markers
+    "ICN001",  # import alias conventions are not part of the Salt style
+    "ISC",  # implicit string concatenation, formatter decides
+    "N",  # naming, renaming changes the public API
+    "PLR0911",  # complexity threshold
+    "PLR0912",  # complexity threshold
+    "PLR0913",  # complexity threshold
+    "PLR0915",  # complexity threshold
+    "PLR0917",  # complexity threshold
+    "PLR2004",  # magic values
+    "PT015",  # "assert False" is allowed in tests, as for B011
+    "Q",  # conflicts with the formatter (quotes)
+    "RUF001",  # typographic characters and unicode test data
+    "RUF002",  # typographic characters and unicode test data
+    "RUF003",  # typographic characters and unicode test data
+    "S101",  # assert, used throughout the tests
+    "T201",  # print and pprint
+    "T203",  # print and pprint
+    "TC001",  # moving an import into a TYPE_CHECKING block breaks code that reads the annotations at run time
+    "TC002",  # moving an import into a TYPE_CHECKING block breaks code that reads the annotations at run time
+    "TD",  # TODO format
+    "TRY003",  # long messages in exceptions
+
+    # The fix is not a habit to change: it changes the behavior, or goes against the
+    # way Salt is written.
+    "ASYNC110",  # the fix is a change of the design (an Event, to_thread)
+    "ASYNC240",  # the fix is a change of the design (an Event, to_thread)
+    "E402",  # imports after sys.path or the environment are set, and the project turned wrong-import-position off in .pylintrc
+    "G004",  # f-strings in logging are allowed (logging-fstring-interpolation is off in .pylintrc)
+    "PLR2044",  # a line with only # separates the paragraphs of a comment
+    "PLW2901",  # most of them are x = f(x) on the loop variable (line = line.strip())
+    "RUF015",  # the fix turns the IndexError of an empty sequence into a StopIteration
+    "SIM112",  # the Windows environment variables are written as Windows names them (SystemRoot, ProgramFiles)
+    "SIM115",  # temporary files and tar files that stay open longer than one block
+    "TRY004",  # a TypeError instead of the RuntimeError or ValueError that callers catch
+    "TRY301",  # a raise in a try block that the same try catches
+
+    # Report nothing without a setting, or cannot be triggered on their own.
+    # They are to be enabled together with their setting.
+    "E902",  # io-error
+    "I002",  # missing-required-import
+    "ICN002",  # banned-import-alias
+    "ICN003",  # banned-import-from
+    "RUF200",  # invalid-pyproject-toml
+    "TC007",  # unquoted-type-alias
+    "TID251",  # banned-api
+    "TID253",  # banned-module-level-imports
+    "W505",  # doc-line-too-long
+
+    # Not decided yet.
+    "ANN",  # type annotations
+    "DTZ001",  # call-datetime-without-tzinfo
+    "DTZ002",  # call-datetime-today
+    "DTZ005",  # call-datetime-now-without-tzinfo
+    "DTZ006",  # call-datetime-fromtimestamp
+    "DTZ007",  # call-datetime-strptime-without-zone
+    "DTZ011",  # call-date-today
+    "PT009",  # unittest style assertions in tests
+    "PTH100",  # os-path-abspath
+    "PTH101",  # os-chmod
+    "PTH102",  # os-mkdir
+    "PTH104",  # os-rename
+    "PTH105",  # os-replace
+    "PTH106",  # os-rmdir
+    "PTH108",  # os-unlink
+    "PTH109",  # os-getcwd
+    "PTH114",  # os-path-islink
+    "PTH117",  # os-path-isabs
+    "PTH122",  # os-path-splitext
+    "PTH123",  # builtin-open
+    "PTH202",  # os-path-getsize
+    "PTH204",  # os-path-getmtime
+    "PTH207",  # glob
+    "PTH211",  # os-symlink
+    "PYI024",  # collections.namedtuple
+    "SLF001",  # private member access, mostly in tests
+
+    # Security rules (flake8-bandit), to be decided one by one. Bandit still runs.
+    "S103",  # bad-file-permissions
+    "S104",  # hardcoded-bind-all-interfaces
+    "S105",  # hardcoded-password-string
+    "S108",  # hardcoded-temp-file
+    "S110",  # try-except-pass
+    "S112",  # try-except-continue
+    "S303",  # suspicious-insecure-hash-usage
+    "S306",  # suspicious-mktemp-usage
+    "S307",  # suspicious-eval-usage
+    "S310",  # suspicious-url-open-usage
+    "S311",  # suspicious-non-cryptographic-random-usage
+    "S314",  # suspicious-xml-element-tree-usage
+    "S318",  # suspicious-xml-mini-dom-usage
+    "S323",  # suspicious-unverified-context-usage
+    "S324",  # hashlib-insecure-hash-function
+    "S504",  # ssl-with-no-version
+    "S506",  # unsafe-yaml-load
+    "S507",  # ssh-no-host-key-verification
+    "S603",  # subprocess-without-shell-equals-true
+    "S604",  # call-with-shell-equals-true
+    "S607",  # start-process-with-partial-path
+    "S608",  # hardcoded-sql-expression
+    "S701",  # jinja2-autoescape-false
+
+    # Rules that depend on the Python version (3.14). The ones that nothing in the code
+    # breaks are enabled. These are left: four that have nothing to report on 3.14, and
+    # the ones with violations, to be decided one by one.
+    "ASYNC109",  # async-function-with-timeout
+    "B905",  # zip-without-explicit-strict
+    "B912",  # map-without-explicit-strict
+    "FA100",  # only reported for Python 3.8; nothing to report on 3.14
+    "FA102",  # future-required-type-annotation
+    "FAST001",  # does not report on the 3.14 version, and Salt does not use FastAPI
+    "I001",  # unsorted-imports
+    "PERF203",  # try-except-in-loop
+    "PTH115",  # os-readlink
+    "TC003",  # typing-only-standard-library-import
+    "TC010",  # only reported up to Python 3.13; annotations are not evaluated at once on 3.14
+    "UP007",  # non-pep604-annotation-union
+    "UP010",  # unnecessary-future-import
+    "UP013",  # convert-typed-dict-functional-to-class
+    "UP015",  # redundant-open-modes
+    "UP018",  # native-literals
+    "UP022",  # replace-stdout-stderr
+    "UP026",  # deprecated-mock-import
+    "UP030",  # format-literals
+    "UP031",  # printf-string-formatting
+    "UP032",  # f-string
+    "UP035",  # deprecated-import
+    "UP036",  # outdated-version-block
+    "UP037",  # quoted-annotation
+    "UP042",  # replace-str-enum
+    "UP047",  # non-pep695-generic-function
+
+    # To be enabled last, when the set of rules is final. It reports the noqa comments
+    # of rules that are not enabled yet, and asks to delete them.
+    "RUF100",  # unused-noqa
+
+    # Waiting for a decision or for another change:
+    "BLE001",  # pylint reports the same, to be moved with it
+    "RUF059",  # little value
+    "TRY400",  # logging.exception adds a traceback to the logs
+
+    # Only a way of writing, nothing that goes wrong without it. Not worth the
+    # change of the line.
+    "C408",  # unnecessary-collection-call
+    "FLY002",  # static-join-to-f-string
+    "PERF401",  # manual-list-comprehension
+    "PLC0415",  # import-outside-top-level
+    "PLR0402",  # manual-from-import
+    "PLR5501",  # collapsible-else-if
+    "PLW0603",  # global-statement
+    "PT006",  # pytest-parametrize-names-wrong-type
+    "PT007",  # pytest-parametrize-values-wrong-type
+    "PT019",  # pytest-fixture-param-without-value
+    "PT022",  # pytest-useless-yield-fixture
+    "PT027",  # pytest-unittest-raises-assertion
+    "PTH103",  # os-makedirs
+    "PTH107",  # os-remove
+    "PTH110",  # os-path-exists
+    "PTH111",  # os-path-expanduser
+    "PTH112",  # os-path-isdir
+    "PTH113",  # os-path-isfile
+    "PTH116",  # os-stat
+    "PTH118",  # os-path-join
+    "PTH119",  # os-path-basename
+    "PTH120",  # os-path-dirname
+    "PTH208",  # os-listdir
+    "RET504",  # unnecessary-assign
+    "RET505",  # superfluous-else-return
+    "RET506",  # superfluous-else-raise
+    "RUF005",  # collection-literal-concatenation
+    "RUF019",  # unnecessary-key-check
+    "RUF061",  # legacy-form-pytest-raises
+    "SIM102",  # collapsible-if
+    "SIM103",  # needless-bool
+    "SIM105",  # suppressible-exception
+    "SIM108",  # if-else-block-instead-of-if-exp
+    "SIM114",  # if-with-same-arms
+    "SIM117",  # multiple-with-statements
+    "SIM300",  # yoda-conditions
+    "TRY300",  # try-consider-else
+    "TRY401",  # verbose-log-message
 ]
 
 [tool.ruff.lint.per-file-ignores]
 # Unused local variables are not checked in tests for now.
 # "assert False" is allowed in tests: with "python -O" every assert in the test
 # suite is removed, so replacing this one would not protect anything.
-"tests/**" = ["F841", "B011"]
+# S602, S301 and S106 are for the code that handles data from outside. The tests run
+# commands they wrote themselves, unpickle what they pickled and use made-up passwords.
+# The directories of the tests and the scripts are not packages (INP001). The tests
+# have single quoted strings that black does not touch (Q000); the product code has none.
+"tests/**" = ["F841", "B011", "Q000", "S106", "S301", "S602", "INP001"]
+"tools/**" = ["INP001"]
+".github/**" = ["INP001"]
 
 [tool.towncrier]
     package = "salt"

@@ -21,6 +21,7 @@ import traceback
 
 import salt.grains.extra
 import salt.utils.args
+import salt.utils.beacons
 import salt.utils.data
 import salt.utils.files
 import salt.utils.json
@@ -35,9 +36,6 @@ import salt.utils.url
 import salt.utils.user
 import salt.utils.versions
 import salt.utils.vt
-import salt.utils.win_chcp
-import salt.utils.win_dacl
-import salt.utils.win_reg
 from salt._logging import LOG_LEVELS
 from salt.exceptions import (
     CommandExecutionError,
@@ -55,7 +53,13 @@ except ImportError:
 if salt.utils.platform.is_windows():
     import pywintypes
 
-    import salt.platform.win
+    # Deferred: keep salt.utils.win_chcp / win_dacl / win_reg (~230 kB
+    # combined) + their transitive imports off the Linux minion baseline.
+    # All use sites in this module are inside ``is_windows()`` branches.
+    import salt.platform.win  # noqa: PLC0415  pylint: disable=import-outside-toplevel
+    import salt.utils.win_chcp  # noqa: PLC0415  pylint: disable=import-outside-toplevel
+    import salt.utils.win_dacl  # noqa: PLC0415  pylint: disable=import-outside-toplevel
+    import salt.utils.win_reg  # noqa: PLC0415  pylint: disable=import-outside-toplevel
     from salt.utils.win_functions import escape_argument as _cmd_quote
     from salt.utils.win_runas import runas as win_runas
 
@@ -603,7 +607,8 @@ def _run(
     if output_loglevel is not None:
         # Always log the shell commands at INFO unless quiet logging is
         # requested. The command output is what will be controlled by the
-        # 'loglevel' parameter.
+        # 'loglevel' parameter. Commands run by a beacon are logged at DEBUG,
+        # beacons run on a short interval and would otherwise flood the log.
         msg = "Executing command {}{}{} {}{}in directory '{}'{}".format(
             "'" if not isinstance(cmd, list) else "",
             _log_cmd(cmd),
@@ -617,7 +622,10 @@ def _run(
                 else ""
             ),
         )
-        log.info(log_callback(msg))
+        log.log(
+            (logging.DEBUG if salt.utils.beacons.is_running_beacon() else logging.INFO),
+            log_callback(msg),
+        )
 
     if runas and salt.utils.platform.is_darwin():
         # We need to insert the user simulation into the command itself and not
