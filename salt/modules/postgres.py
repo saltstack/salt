@@ -2211,15 +2211,37 @@ def owner_to(
         salt '*' postgres.owner_to 'dbname' 'username'
     """
 
-    sqlfile = tempfile.NamedTemporaryFile()
+    # Text mode: NamedTemporaryFile defaults to binary, and write() is given str.
+    sqlfile = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8")
     sqlfile.write("begin;\n")
     sqlfile.write(f'alter database "{dbname}" owner to "{ownername}";\n')
 
+    # pg_proc.proisagg was removed in PostgreSQL 11 and replaced by prokind.
+    ver = _parsed_version(
+        user=user,
+        host=host,
+        port=port,
+        maintenance_db=dbname,
+        password=password,
+        runas=runas,
+    )
+    if ver and ver >= LooseVersion("11"):
+        func_pred = "p.prokind <> 'a'"
+        agg_pred = "p.prokind = 'a'"
+    else:
+        func_pred = "not p.proisagg"
+        agg_pred = "p.proisagg"
+
     queries = (
-        # schemas
+        # schemas. System schemas are not user objects; altering them fails
+        # for non-superusers and is the wrong thing to do anyway.
         (
             "alter schema {n} owner to {owner};",
-            "select quote_ident(schema_name) as n from information_schema.schemata;",
+            "select quote_ident(schema_name) as n from information_schema.schemata "
+            "where schema_name not in "
+            "('pg_catalog', 'information_schema', 'pg_toast') "
+            "and schema_name not like 'pg_temp_%' "
+            "and schema_name not like 'pg_toast_temp_%';",
         ),
         # tables and views
         (
@@ -2234,7 +2256,7 @@ def owner_to(
             "select p.oid::regprocedure::text as n from pg_catalog.pg_proc p "
             "join pg_catalog.pg_namespace ns on p.pronamespace=ns.oid where "
             "ns.nspname not in ('pg_catalog', 'information_schema') "
-            " and not p.proisagg;",
+            f" and {func_pred};",
         ),
         # aggregate functions
         (
@@ -2242,7 +2264,7 @@ def owner_to(
             "select p.oid::regprocedure::text as n from pg_catalog.pg_proc p "
             "join pg_catalog.pg_namespace ns on p.pronamespace=ns.oid where "
             "ns.nspname not in ('pg_catalog', 'information_schema') "
-            "and p.proisagg;",
+            f" and {agg_pred};",
         ),
         # sequences
         (
