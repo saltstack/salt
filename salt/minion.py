@@ -1103,6 +1103,7 @@ class MinionBase:
                 utils=self.utils,
                 context=context,
                 loaded_base_name=rtype_base,
+                minion_mods=self.functions,
             )
         self.resource_loaders = _new_resource_loaders
 
@@ -4863,9 +4864,9 @@ class Minion(MinionBase):
                 finally:
                     _loader_ctx.resource_ctxvar.reset(tok)
                 if isinstance(gdict, dict):
-                    resource_grains[
-                        f"{rtype}:{rid}"
-                    ] = self._overlay_resource_grain_file(rtype, rid, gdict)
+                    resource_grains[f"{rtype}:{rid}"] = (
+                        self._overlay_resource_grain_file(rtype, rid, gdict)
+                    )
         return resource_grains
 
     async def _register_resources_with_master(self):
