@@ -181,7 +181,7 @@ def redact_http_basic_auth(output):
     """
     # We can't use re.compile because re.compile(someregex).sub() doesn't
     # support flags even in Python 2.7.
-    url_re = "(https?)://.*@"
+    url_re = r"(https?)://[^\s/]*@"
     redacted = r"\1://<redacted>@"
     if sys.version_info >= (2, 7):
         # re.sub() supports flags as of 2.7, use this to do a case-insensitive
