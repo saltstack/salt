@@ -3112,7 +3112,9 @@ def _rows_for_owner_to_query(query):
         return [{"n": "public.t"}, {"n": '"app"."v"'}]
     if "information_schema.sequences" in query:
         return [{"n": "public.q"}]
-    if "p.prokind <> 'a'" in query or "not p.proisagg" in query:
+    if "p.prokind = 'p'" in query:
+        return [{"n": "public.pr()"}]
+    if "p.prokind in ('f', 'w')" in query or "not p.proisagg" in query:
         return [{"n": "public.f()"}]
     if "p.prokind = 'a'" in query or "and p.proisagg" in query:
         return [{"n": "public.sum(integer)"}]
@@ -3135,7 +3137,8 @@ def test_owner_to_writes_text_sql_and_skips_system_catalogs(
 ):
     """
     ``owner_to`` must write a text SQL script, use ``prokind`` on PostgreSQL
-    11 and newer, keep ``proisagg`` on older servers, and omit system schemas.
+    11 and newer (functions, window functions, aggregates, and procedures),
+    keep ``proisagg`` on older servers, and omit system schemas.
     """
     queries = []
 
@@ -3188,7 +3191,6 @@ def test_owner_to_writes_text_sql_and_skips_system_catalogs(
         password="secret",
         runas="postgres",
     )
-    assert len(queries) == 5
     schema_query = queries[0]
     assert "information_schema.schemata" in schema_query
     assert (
@@ -3199,11 +3201,22 @@ def test_owner_to_writes_text_sql_and_skips_system_catalogs(
     assert "schema_name not like 'pg_toast_temp_%'" in schema_query
 
     catalog_sql = "\n".join(queries)
+    procedure_sql = ""
     if expect_prokind:
-        assert "p.prokind <> 'a'" in catalog_sql
+        assert len(queries) == 6
+        assert "p.prokind in ('f', 'w')" in catalog_sql
         assert "p.prokind = 'a'" in catalog_sql
+        assert "p.prokind = 'p'" in catalog_sql
+        assert "p.prokind <> 'a'" not in catalog_sql
         assert "proisagg" not in catalog_sql
+        proc_queries = [q for q in queries if "p.prokind = 'p'" in q]
+        assert len(proc_queries) == 1
+        assert (
+            "ns.nspname not in ('pg_catalog', 'information_schema')" in proc_queries[0]
+        )
+        procedure_sql = "alter procedure public.pr() owner to newowner;\n"
     else:
+        assert len(queries) == 5
         assert "not p.proisagg" in catalog_sql
         assert "and p.proisagg" in catalog_sql
         assert "prokind" not in catalog_sql
@@ -3216,6 +3229,7 @@ def test_owner_to_writes_text_sql_and_skips_system_catalogs(
         "alter table public.t owner to newowner;\n"
         'alter table "app"."v" owner to newowner;\n'
         "alter function public.f() owner to newowner;\n"
+        f"{procedure_sql}"
         "alter aggregate public.sum(integer) owner to newowner;\n"
         "alter sequence public.q owner to newowner;\n"
         "commit;\n"
