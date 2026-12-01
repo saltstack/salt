@@ -1110,7 +1110,11 @@ class MinionBase:
 
         # single master sign in
         else:
-            if opts["random_master"]:
+            # Suppress the warning for deltaproxy sub-proxy minions: each
+            # is bound to a single master but inherits the operator's
+            # ``random_master`` setting from the parent config. Only warn
+            # for a genuinely single-master minion.
+            if opts["random_master"] and not opts.get("multimaster"):
                 log.warning(
                     "random_master is True but there is only one master specified."
                     " Ignoring."
