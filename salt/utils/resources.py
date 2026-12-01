@@ -1,12 +1,13 @@
 """
 Helpers for Salt resource minions.
 
-Resource inventory is declared on the minion via a top-level minion opt
-``resource_types`` (list of type names) plus whatever per-type opts each
-module needs (e.g. ``dummy_resource_count`` for the dummy module).  Pillar
-is **not** the source of resource inventory -- holding a 200K-resource
-grain dict in ``opts["pillar"]["resources"]`` violates the minion memory
-ceiling (see ``feedback-no-resource-data-in-pillar`` and
+Resource types are enabled on the minion either via the ``resource_types``
+minion opt (explicit list) or via a pillar subtree whose top-level key
+names the enabled types.  Per-type ``discover(opts)`` is responsible for
+producing the actual resource IDs at runtime; pillar is **not** the
+source of resource inventory -- holding a 200K-resource dict in
+``opts["pillar"]["resources"]`` violates the minion memory ceiling
+(see ``feedback-no-resource-data-in-pillar`` and
 ``feedback-minion-never-holds-full-resource-set``).
 
 Resource module ``discover(opts)`` contract::
@@ -29,22 +30,79 @@ import logging
 log = logging.getLogger(__name__)
 
 
+#: Default top-level pillar key consulted for resource-type enablement.
+#: Overridden by the ``resource_pillar_key`` minion opt.
+DEFAULT_RESOURCE_PILLAR_KEY = "resources"
+
+
+def resource_pillar_key(opts):
+    """
+    Return the top-level pillar key consulted for resource-type
+    enablement.
+
+    Configured by the minion option ``resource_pillar_key``; defaults
+    to :data:`DEFAULT_RESOURCE_PILLAR_KEY` (``"resources"``).  Empty /
+    non-string values yield the default with a warning.
+
+    The pillar subtree at this key is NOT a source of resource
+    inventory -- only the top-level KEYS are read, as the list of
+    enabled resource types.  Per-type :func:`discover` populates the
+    actual IDs at runtime.
+
+    :param dict opts: The Salt opts dict.
+    :rtype: str
+    """
+    key = opts.get("resource_pillar_key", DEFAULT_RESOURCE_PILLAR_KEY)
+    if not isinstance(key, str) or not key:
+        log.warning(
+            "resource_pillar_key must be a non-empty string; got %r -- "
+            "using default %r",
+            key,
+            DEFAULT_RESOURCE_PILLAR_KEY,
+        )
+        return DEFAULT_RESOURCE_PILLAR_KEY
+    return key
+
+
 def enabled_resource_types(opts):
     """
-    Return the list of resource types this minion is configured to load.
+    Return the list of resource types enabled on this minion.
 
-    Configured by the minion option ``resource_types`` -- a list of
-    strings.  Empty / missing / wrong-shape values yield an empty list
-    (minion manages no resources).
+    Two sources are consulted, opts first:
+
+    * ``opts["resource_types"]`` -- explicit opt-driven enablement
+      (list of type names).
+    * ``opts["pillar"][resource_pillar_key(opts)]`` -- the KEYS of the
+      pillar subtree name additional enabled types.  Pillar values
+      are **ignored** on this path: inventory is :func:`discover`'s
+      responsibility, never pillar's.
+
+    Deduplicates across the two sources; preserves opts-first ordering
+    for stable iteration.  Empty / missing / wrong-shape values on
+    either side are silently skipped so a partial / mistyped config
+    never crashes the minion's resource-loader bootstrap.
+
+    :param dict opts: The Salt opts dict.
+    :rtype: list[str]
     """
-    types = opts.get("resource_types") or []
-    if not isinstance(types, list):
+    types = []
+    opt_types = opts.get("resource_types")
+    if isinstance(opt_types, list):
+        for entry in opt_types:
+            if isinstance(entry, str) and entry and entry not in types:
+                types.append(entry)
+    elif opt_types is not None:
         log.warning(
-            "resource_types must be a list; got %r -- treating as empty",
-            type(types).__name__,
+            "resource_types must be a list; got %r -- ignoring opt and "
+            "falling back to pillar enablement",
+            type(opt_types).__name__,
         )
-        return []
-    return [t for t in types if isinstance(t, str) and t]
+    pillar_resources = (opts.get("pillar") or {}).get(resource_pillar_key(opts))
+    if isinstance(pillar_resources, dict):
+        for entry in pillar_resources:
+            if isinstance(entry, str) and entry and entry not in types:
+                types.append(entry)
+    return types
 
 
 def bare_resource_ids_from_decl(decl):
