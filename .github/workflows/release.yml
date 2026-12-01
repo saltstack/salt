@@ -181,19 +181,33 @@ jobs:
           rm -f "$patch_file"
 
       - name: Tag The v${{ needs.prepare-workflow.outputs.salt-version }} Release
+        id: tag
         run: |
           tag="v${{ needs.prepare-workflow.outputs.salt-version }}"
-          if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
-            echo "Tag ${tag} already exists, skipping git tag"
+          # Check origin, not just local — actions/checkout does a shallow
+          # clone without tags, so the local tag ref may be absent even when
+          # origin already carries it (e.g. promoted from salt-priv).
+          remote_sha=$(git ls-remote --tags origin "refs/tags/${tag}" | awk '{print $1}')
+          if [ -n "$remote_sha" ]; then
+            echo "Tag ${tag} already on origin (${remote_sha}); skipping creation + push"
+            echo "skip_tag_push=true" >> "$GITHUB_OUTPUT"
+          elif git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+            echo "Tag ${tag} already exists locally; will push to origin"
+            echo "skip_tag_push=false" >> "$GITHUB_OUTPUT"
           else
             git tag -m "Release ${tag}" -as "${tag}"
+            echo "skip_tag_push=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Push tag
         run: |
           git config user.name "GitHub Actions"
           git config user.email "github-actions@users.noreply.github.com"
-          git push origin v${{ inputs.salt-version }}
+          if [ "${{ steps.tag.outputs.skip_tag_push }}" != "true" ]; then
+            git push origin v${{ inputs.salt-version }}
+          else
+            echo "Skipping 'git push origin v${{ inputs.salt-version }}' (tag already on origin)"
+          fi
           git push
 
   publish-pypi:
