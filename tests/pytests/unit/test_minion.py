@@ -4207,6 +4207,136 @@ def test_eval_master_random_master_warning_for_real_single_master(minion_opts, c
     assert "random_master is True but there is only one master specified" in caplog.text
 
 
+def test_eval_master_failover_reauth_survives_all_dns_failure(minion_opts, caplog):
+    """
+    ``master_type=failover`` re-connect (``failed=True``) must NOT raise
+    ``SaltClientError("No master could be resolved")`` when every candidate
+    master temporarily fails the pre-loop DNS / sync-TCP check.
+
+    Rationale: ``Minion._handle_tag_master_disconnected`` catches that
+    exception with ``pass`` and then sets ``self.restart = True`` +
+    ``self.io_loop.stop()`` -- which kills the running minion daemon.
+    During a transient network partition (minion-side ``docker network
+    disconnect``, DNS flap, ``orch_restart_docker_bridge_iface_down``) the
+    FIRST re-resolve during the fault window is almost always empty, so
+    the pre-loop early-raise turns a 60-second kernel-reap into a
+    minutes-long outage while the keepalive supervisor restarts the
+    daemon.
+
+    Expected behaviour on the re-connect path: log a warning, enter the
+    retry loop, and keep re-resolving every ``acceptance_wait_time``
+    seconds until at least one candidate answers.  ``master_tries=-1``
+    (the resiliency config value) means the loop will keep going
+    indefinitely; this test exercises the first two iterations and then
+    unblocks DNS so the call returns normally.
+
+    Regression test for the ``mm-failover-fast`` cascade documented in
+    ``agents/reports/mm-failover-failover-retry-hang.md``.  Before the
+    fix the eval_master call raised ``SaltClientError`` on the first
+    iteration; after the fix it returns ``("mm-salt-master-b", channel)``
+    once DNS unblocks.
+    """
+    opts = copy.copy(minion_opts)
+    opts["master"] = ["mm-salt-master-a", "mm-salt-master-b"]
+    opts["master_type"] = "failover"
+    opts["master_shuffle"] = False  # deterministic iteration order
+    opts["random_master"] = False
+    opts["master_tries"] = -1
+    opts["acceptance_wait_time"] = 0  # don't slow the test
+    opts["acceptance_wait_time_max"] = 0
+    opts["master_alive_interval"] = 15
+    opts["retry_dns"] = 0
+    opts["transport"] = "zeromq"
+
+    # Flip a shared counter so ``resolve_dns`` fails for every master on
+    # the first pass and then succeeds on the second pass.  ``failover``
+    # calls ``resolve_dns(opts, fallback=False)`` which raises
+    # ``SaltClientError`` on failure (no 127.0.0.1 fallback).
+    dns_pass = [0]
+
+    def fake_resolve_dns(opts_arg, fallback=True):
+        # Simulate a transient outage: both masters unresolvable on
+        # the first pass (the pre-loop master_uri_list build) AND the
+        # first iteration of the connection retry loop; then recover
+        # so the second iteration succeeds.
+        dns_pass[0] += 1
+        if dns_pass[0] <= 4:  # 2 masters x 2 passes = 4 failures
+            raise SaltClientError(
+                f"DNS lookup or connection check of {opts_arg['master']!r} failed."
+            )
+        return {
+            "master_ip": "127.0.0.1",
+            "master_uri": f"tcp://127.0.0.1:{opts_arg['master_port']}",
+        }
+
+    mock_channel = MagicMock()
+    mock_channel.connect = AsyncMock(return_value=None)
+    mock_channel.auth.gen_token.return_value = b"token"
+
+    io_loop = tornado.ioloop.IOLoop()
+    minion = salt.minion.MinionBase(opts)
+    try:
+        with patch(
+            "salt.channel.client.AsyncPubChannel.factory", return_value=mock_channel
+        ), patch("salt.minion.resolve_dns", side_effect=fake_resolve_dns), patch(
+            "salt.minion.prep_ip_port", return_value={"master_port": 4506}
+        ):
+            with caplog.at_level(logging.WARNING, logger="salt.minion"):
+                master, pub_channel = io_loop.run_sync(
+                    lambda: minion.eval_master(opts, failed=True)
+                )
+    finally:
+        io_loop.close()
+
+    # Minion recovered onto one of the configured masters, not died.
+    assert master in opts["master"], f"unexpected master selection {master!r}"
+    assert pub_channel is mock_channel
+    # And the retry warning was emitted instead of the fatal early-raise.
+    assert "will keep retrying" in caplog.text
+
+
+def test_eval_master_initial_sign_in_still_raises_on_all_dns_failure(
+    minion_opts, caplog
+):
+    """
+    Counterpart to the failover re-connect test above: on the INITIAL
+    sign-in (``failed=False``) the early-raise must stay in place.
+    ``MinionManager._connect_minion`` wraps this call in its own
+    backoff-retry loop (``acceptance_wait_time`` → ``max_auth_wait``),
+    and that wrapper is the authoritative retry.  Raising here lets
+    that wrapper tick without this coroutine eating all the io_loop
+    time inside its own inner retry.
+
+    Prevents the fix for the re-connect path from accidentally
+    disabling the initial-sign-in short-circuit.
+    """
+    opts = copy.copy(minion_opts)
+    opts["master"] = ["mm-salt-master-a", "mm-salt-master-b"]
+    opts["master_type"] = "failover"
+    opts["master_shuffle"] = False
+    opts["random_master"] = False
+    opts["master_tries"] = -1
+    opts["acceptance_wait_time"] = 0
+    opts["retry_dns"] = 0
+    opts["transport"] = "zeromq"
+
+    def always_fail_dns(opts_arg, fallback=True):
+        raise SaltClientError(
+            f"DNS lookup or connection check of {opts_arg['master']!r} failed."
+        )
+
+    io_loop = tornado.ioloop.IOLoop()
+    minion = salt.minion.MinionBase(opts)
+    try:
+        with patch("salt.minion.resolve_dns", side_effect=always_fail_dns), patch(
+            "salt.minion.prep_ip_port", return_value={"master_port": 4506}
+        ):
+            with pytest.raises(SaltClientError, match="No master could be resolved"):
+                io_loop.run_sync(lambda: minion.eval_master(opts, failed=False))
+    finally:
+        io_loop.close()
+
+
 # ---------------------------------------------------------------------------
 # Graceful-stop fixup unit tests (issue #70050 audit follow-up)
 # ---------------------------------------------------------------------------
