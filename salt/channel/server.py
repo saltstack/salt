@@ -1866,6 +1866,38 @@ class PubServerChannel:
             load.get("jid", None),
             repr(load)[:40],
         )
+        # TEMPORARY: wildcard-publish diagnostic for the cluster3 pre-test
+        # stray-publish investigation.  On resource-registry topologies
+        # (cluster3) ``tgt_type=glob`` with ``tgt="*"`` fans out
+        # ``dummy_resource_count × minion_count`` per-resource jobs on
+        # every minion, saturating the per-minion job queue and
+        # permanently breaking real-minion test.ping for the rest of
+        # the suite.  Prior agent audit (agents/reports/
+        # cluster-coordination-test-hangs.md) found no wildcard publish
+        # in the resiliency test files -- the caller is somewhere in
+        # container healthcheck / compose-up sequencing / a process
+        # we have not yet identified.  This WARNING fires only on
+        # registry-enabled masters so it is a no-op on non-cluster3
+        # topologies, and prints the jid + fun + user + arg[:80] so
+        # the next CI run surfaces the caller before docker's 60 MB
+        # log rotation drops it.  Remove once the caller is identified
+        # and converted to ``-L``.
+        if (
+            isinstance(load, dict)
+            and self.opts.get("resource_index")
+            and load.get("tgt_type", "glob") in ("glob", "pcre")
+            and load.get("tgt") in ("*", ".*")
+        ):
+            log.warning(
+                "WILDCARD_PUBLISH on registry-enabled master: "
+                "jid=%s fun=%s user=%s tgt_type=%s tgt=%r arg=%s",
+                load.get("jid"),
+                load.get("fun"),
+                load.get("user"),
+                load.get("tgt_type"),
+                load.get("tgt"),
+                repr(load.get("arg", ""))[:80],
+            )
         salt.utils.metrics.counter(
             "salt.jobs.published",
             description="Jobs published from the master to minions.",
