@@ -27,9 +27,9 @@ def dsc_resource(modules, states):
     # State module loads on Windows even without pythonnet, but managed()
     # needs the execution module (pythonnet + PWSH SDK). clr_loader has no
     # Arm64 ClrLoader.dll, so the exec module does not load on ARM64.
-    try:
-        getattr(modules, "dsc_resource")
-    except AttributeError:
+    # Probe via hasattr (not a bare attribute expr / getattr-const) so Ruff
+    # B018/B009 stay clean. On ARM64, clr_loader has no ClrLoader.dll.
+    if not hasattr(modules, "dsc_resource"):
         pytest.skip(
             "dsc_resource requires pythonnet/PowerShell SDK "
             "(unavailable on this platform)"
