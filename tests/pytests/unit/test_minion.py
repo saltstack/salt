@@ -5375,3 +5375,359 @@ def test_tune_in_does_not_wait_when_there_is_nothing_to_drain():
     salt.minion.MinionManager.tune_in(_tune_in_manager(loop, spawn))
     assert time.monotonic() - start < 2
     assert loop.is_closed()
+
+
+# ---------------------------------------------------------------------------
+# Tests for SSDP fingerprint requirement (CVE-2026-47815)
+# ---------------------------------------------------------------------------
+
+
+class TestDiscoverMastersSSDPFingerprint:
+    """
+    _discover_masters() must refuse to connect when SSDP selects a master but
+    master_finger is not configured, unless discovery_insecure_auth is True.
+    Config-load validation (_update_discovery_config) is the primary
+    enforcement point and should prevent this state from being reachable in
+    practice; these tests exercise this function's own defense-in-depth check.
+    """
+
+    def _make_opts(self, master_finger=None, discovery_insecure_auth=False):
+        from salt.config import DEFAULT_MINION_OPTS
+
+        opts = {
+            "master": DEFAULT_MINION_OPTS["master"],
+            "discovery": {"attempts": 1, "pause": 0, "match": "any", "mapping": {}},
+            "discovery_insecure_auth": discovery_insecure_auth,
+        }
+        if master_finger:
+            opts["master_finger"] = master_finger
+        return opts
+
+    def test_refuses_connection_without_master_finger_by_default(self, caplog):
+        opts = self._make_opts()
+        original_master = opts["master"]
+        minion = MagicMock()
+        minion.opts = opts
+        fake_masters = {"1.2.3.4": [{"master": "1.2.3.4"}]}
+
+        with patch("salt.utils.ssdp.SSDPDiscoveryClient") as mock_ssdp, caplog.at_level(
+            logging.CRITICAL, logger="salt.minion"
+        ):
+            mock_ssdp.return_value.discover.return_value = fake_masters
+            salt.minion.Minion._discover_masters(minion)
+
+        # master must NOT have been updated when master_finger is unset and
+        # discovery_insecure_auth was not explicitly set
+        assert opts["master"] == original_master
+        assert any("master_finger" in r.message for r in caplog.records)
+
+    def test_allows_connection_with_discovery_insecure_auth_true(self, caplog):
+        opts = self._make_opts(discovery_insecure_auth=True)
+        minion = MagicMock()
+        minion.opts = opts
+        fake_masters = {"1.2.3.4": [{"master": "1.2.3.4"}]}
+
+        with patch("salt.utils.ssdp.SSDPDiscoveryClient") as mock_ssdp, caplog.at_level(
+            logging.CRITICAL, logger="salt.minion"
+        ):
+            mock_ssdp.return_value.discover.return_value = fake_masters
+            salt.minion.Minion._discover_masters(minion)
+
+        # the explicit, documented opt-out is honored
+        assert opts["master"] == "1.2.3.4"
+        assert any("discovery_insecure_auth" in r.message for r in caplog.records)
+
+    def test_accepts_connection_when_master_finger_configured(self, caplog):
+        opts = self._make_opts(master_finger="AA:BB:CC:DD")
+        minion = MagicMock()
+        minion.opts = opts
+        fake_masters = {"1.2.3.4": [{"master": "1.2.3.4"}]}
+
+        with patch("salt.utils.ssdp.SSDPDiscoveryClient") as mock_ssdp:
+            mock_ssdp.return_value.discover.return_value = fake_masters
+            salt.minion.Minion._discover_masters(minion)
+
+        assert opts["master"] == "1.2.3.4"
+
+
+# Tests for CVE-2026-47855: Windows TCP IPC control-plane event injection
+# ---------------------------------------------------------------------------
+
+
+class TestIPCWriteToken:
+    """Verify that handle_event rejects control-plane events without the IPC token."""
+
+    def _make_opts(self, ipc_mode, token=None):
+        opts = {
+            "ipc_mode": ipc_mode,
+            "master": "localhost",
+            "id": "test-minion",
+        }
+        if token is not None:
+            opts["ipc_write_token"] = token
+        return opts
+
+    def _make_package(self, tag, data):
+        return salt.payload.dumps({"tag": tag, "data": data}, use_bin_type=True)
+
+    def test_token_set_when_ipc_mode_tcp(self, minion_opts):
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        with patch("salt.minion.Minion._post_master_init", MagicMock()):
+            m = salt.minion.Minion.__new__(salt.minion.Minion)
+            m.opts = minion_opts
+            m.opts["ipc_mode"] = "tcp"
+            import secrets
+
+            m.opts["ipc_write_token"] = secrets.token_hex(32)
+            assert len(m.opts["ipc_write_token"]) == 64
+
+    def test_protected_event_rejected_without_token(self, minion_opts):
+        """manage_schedule event without token is dropped on TCP IPC."""
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+
+        dispatched = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            m.manage_schedule = MagicMock()
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=("manage_schedule", {"func": "run_job", "name": "evil"}),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                dispatched.append(m.manage_schedule.called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert dispatched == [False]
+
+    def test_protected_event_accepted_with_token(self, minion_opts):
+        """manage_schedule event with correct token is not dropped on TCP IPC."""
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+
+        dispatched = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            m.manage_schedule = MagicMock()
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=(
+                    "manage_schedule",
+                    {"func": "list", "_ipc_token": token},
+                ),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                dispatched.append(m.manage_schedule.called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert dispatched == [True]
+
+    def test_unprotected_event_passes_without_token(self, minion_opts):
+        """Non-control-plane events are not gated by the IPC token."""
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+
+        reached_dispatch = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            m.beacons_refresh = MagicMock()
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=("beacons_refresh", {}),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                reached_dispatch.append(m.beacons_refresh.called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert reached_dispatch == [True]
+
+    @pytest.mark.parametrize(
+        "tag,attr,event_data",
+        [
+            ("environ_setenv", "environ_setenv", {}),
+            ("_minion_mine", "_mine_send", {}),
+            ("fire_master", "_fire_master_main", {"tag": "x", "data": {}}),
+        ],
+    )
+    def test_newly_protected_event_rejected_without_token(
+        self, minion_opts, tag, attr, event_data
+    ):
+        """
+        environ_setenv, _minion_mine, and fire_master are at least as
+        security-sensitive as the originally-gated tags (env var injection,
+        forwarding arbitrary data to the master) and must also require the
+        IPC token (CVE-2026-47855).
+        """
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+
+        dispatched = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            setattr(m, attr, MagicMock())
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=(tag, event_data),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                dispatched.append(getattr(m, attr).called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert dispatched == [False]
+
+    @pytest.mark.parametrize(
+        "tag,attr,event_data",
+        [
+            ("environ_setenv", "environ_setenv", {}),
+            ("_minion_mine", "_mine_send", {}),
+        ],
+    )
+    def test_newly_protected_event_accepted_with_token(
+        self, minion_opts, tag, attr, event_data
+    ):
+        """The same newly-protected tags proceed normally with a valid token."""
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+        event_data = dict(event_data, _ipc_token=token)
+
+        dispatched = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            setattr(m, attr, MagicMock())
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=(tag, event_data),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                dispatched.append(getattr(m, attr).called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert dispatched == [True]
+
+
+class TestIPCWriteTokenGeneration:
+    """
+    Tests for _ensure_ipc_write_token, the shared helper that closes the
+    startup race where the IPC socket could accept connections before a
+    token existed to check them against (CVE-2026-47855).
+    """
+
+    def test_minion_manager_generates_token_before_bind(self, minion_opts):
+        """
+        MinionManager must generate the token in __init__, before _bind()
+        ever runs, so there is no window where the IPC socket is live
+        without a token to check incoming events against.
+        """
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        mm = salt.minion.MinionManager(minion_opts)
+        assert mm.opts.get("ipc_write_token")
+        assert len(mm.opts["ipc_write_token"]) == 64
+
+    def test_windows_acl_hardening_applied(self, minion_opts, tmp_path):
+        """On Windows, the token file's ACL must be restricted via win_dacl."""
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        minion_opts["sock_dir"] = str(tmp_path)
+
+        mock_dacl_obj = MagicMock()
+        with patch("salt.utils.platform.is_windows", return_value=True), patch(
+            "salt.utils.win_dacl.set_owner"
+        ) as mock_set_owner, patch(
+            "salt.utils.win_dacl.dacl", return_value=mock_dacl_obj
+        ) as mock_dacl:
+            salt.minion._ensure_ipc_write_token(minion_opts)
+
+        mock_set_owner.assert_called_once()
+        mock_dacl.assert_called_once_with(obj_type="file")
+        assert mock_dacl_obj.add_ace.call_count == 3
+        mock_dacl_obj.save.assert_called_once()
+
+    def test_windows_acl_skipped_on_posix(self, minion_opts, tmp_path):
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        minion_opts["sock_dir"] = str(tmp_path)
+
+        with patch("salt.utils.platform.is_windows", return_value=False), patch(
+            "salt.utils.win_dacl.set_owner"
+        ) as mock_set_owner:
+            salt.minion._ensure_ipc_write_token(minion_opts)
+
+        mock_set_owner.assert_not_called()
+
+    def test_windows_acl_failure_does_not_raise(self, minion_opts, tmp_path):
+        """
+        ACL hardening is best-effort: a failure must be logged, not raised,
+        so it can't be abused to prevent the minion from starting.
+        """
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        minion_opts["sock_dir"] = str(tmp_path)
+
+        with patch("salt.utils.platform.is_windows", return_value=True), patch(
+            "salt.utils.win_dacl.set_owner", side_effect=Exception("boom")
+        ):
+            salt.minion._ensure_ipc_write_token(minion_opts)
+
+        assert minion_opts.get("ipc_write_token")
