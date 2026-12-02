@@ -322,6 +322,48 @@ def test_check_resource_minions_registry_error_returns_empty(ck):
     assert result == {"minions": ["dummy-01"], "missing": []}
 
 
+def test_check_resource_minions_srn_wildcard_star(ck_with_resources):
+    """
+    ``T@dummy:*`` must expand to every registered id of this type — the wait
+    list is the actual resource set, never the literal ``*`` placeholder.
+    """
+    result = ck_with_resources._check_resource_minions("dummy:*", greedy=True)
+    assert set(result["minions"]) == {"dummy-01", "dummy-02", "dummy-03"}
+
+
+def test_check_resource_minions_srn_glob_prefix(ck_with_resources):
+    """``T@dummy:dummy-0*`` returns only registered ids that match the glob."""
+    result = ck_with_resources._check_resource_minions("dummy:dummy-0*", greedy=True)
+    assert set(result["minions"]) == {"dummy-01", "dummy-02", "dummy-03"}
+
+
+def test_check_resource_minions_srn_glob_no_match(ck_with_resources):
+    """``T@dummy:nope-*`` matches no registered id — returns empty wait list."""
+    result = ck_with_resources._check_resource_minions("dummy:nope-*", greedy=True)
+    assert result == {"minions": [], "missing": []}
+
+
+def test_check_resource_minions_srn_character_class(ck_with_resources):
+    """``T@dummy:dummy-0[12]`` matches dummy-01 / dummy-02 only."""
+    result = ck_with_resources._check_resource_minions("dummy:dummy-0[12]", greedy=True)
+    assert set(result["minions"]) == {"dummy-01", "dummy-02"}
+
+
+def test_check_resource_minions_srn_question_glob(ck_with_resources):
+    """``T@dummy:dummy-?1`` uses ``?`` single-char glob — matches dummy-01 only."""
+    result = ck_with_resources._check_resource_minions("dummy:dummy-?1", greedy=True)
+    assert set(result["minions"]) == {"dummy-01"}
+
+
+def test_check_resource_minions_srn_wildcard_empty_registry(ck):
+    """
+    ``T@dummy:*`` returns empty on an empty registry — same shape as the
+    bare-type miss, no echoing of the literal ``*``.
+    """
+    result = ck._check_resource_minions("dummy:*", greedy=True)
+    assert result == {"minions": [], "missing": []}
+
+
 # ---------------------------------------------------------------------------
 # CkMinions._augment_with_resources — wildcard glob augmentation
 # ---------------------------------------------------------------------------
