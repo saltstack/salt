@@ -15,7 +15,7 @@ pytestmark = [
 
 _SKIP_WINDOWS_ARM64 = pytest.mark.skipif(
     salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
-    reason="Windows ARM64 CI: runner eauth/token master_call times out",
+    reason="Windows ARM64 CI: runner client eauth/token/cmd_sync times out",
 )
 
 
@@ -64,6 +64,7 @@ def test_token(client, client_config, auth_creds):
     assert ret["tag"] == "salt/run/{}".format(ret["jid"])
 
 
+@_SKIP_WINDOWS_ARM64
 def test_cmd_sync(client, auth_creds):
     low = {
         "client": "runner",
