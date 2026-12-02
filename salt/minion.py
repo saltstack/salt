@@ -6230,7 +6230,11 @@ class Minion(MinionBase):
         Supported engines (everything else returns ``False`` because it
         targets minions, not resources):
 
-        * ``T@type[:id]`` — resource-type / resource-id match.
+        * ``T@type`` — bare resource-type match (any resource of this type).
+        * ``T@type:*`` / ``T@type:`` — same as the bare-type form.
+        * ``T@type:<glob>`` — ``fnmatch`` glob against the resource id
+          (any of ``*``, ``?``, ``[...]``).
+        * ``T@type:<id>`` — literal resource-id match.
         * ``G@key:value`` — per-resource grain ``subdict_match``.
         * ``P@key:regex`` — per-resource grain regex match.
         * ``L@a,b,c`` — bare-id list membership.
@@ -6240,9 +6244,16 @@ class Minion(MinionBase):
             pattern = term[2:]
             if ":" in pattern:
                 t, _, r = pattern.partition(":")
-                if not r:
-                    return rtype == t and rid in resources.get(t, [])
-                return rtype == t and rid == r and rid in resources.get(t, [])
+                if rtype != t or rid not in resources.get(t, []):
+                    return False
+                if r in ("", "*"):
+                    # Trailing colon or ``*`` -- any resource of this type.
+                    return True
+                if any(c in r for c in "*?["):
+                    import fnmatch  # noqa: PLC0415
+
+                    return fnmatch.fnmatchcase(rid, r)
+                return rid == r
             return rtype == pattern and rid in resources.get(pattern, [])
         if term.startswith("G@"):
             try:
