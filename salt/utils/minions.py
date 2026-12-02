@@ -1515,7 +1515,34 @@ class CkMinions:
             return {"minions": [], "missing": []}
 
         if resource_id is not None:
-            # Full ``<type>:<id>``: echo the resource ID back. The managing
+            # ``<type>:*`` and ``<type>:`` (empty id) degenerate to bare-type
+            # targeting -- expand to every registered id of this type so the
+            # CLI's wait list is the actual resource set rather than the
+            # literal ``*`` placeholder (which no minion could ever echo).
+            if resource_id in ("*", ""):
+                try:
+                    rids = self.registry.get_resource_ids_by_type(resource_type)
+                except Exception:  # pylint: disable=broad-except
+                    log.exception("Resource registry lookup failed for T@%s", expr)
+                    rids = []
+                return {"minions": list(rids), "missing": []}
+
+            # ``<type>:<glob>`` -- any ``*``, ``?`` or ``[...]`` outside the
+            # trivial ``*`` case: filter the registry by ``fnmatch.fnmatchcase``.
+            # Non-trivial globs on huge type sets are rare -- the registry is
+            # already an mmap so this is an O(k) scan over the type bucket.
+            if any(c in resource_id for c in "*?["):
+                import fnmatch  # noqa: PLC0415
+
+                try:
+                    rids = self.registry.get_resource_ids_by_type(resource_type)
+                except Exception:  # pylint: disable=broad-except
+                    log.exception("Resource registry lookup failed for T@%s", expr)
+                    rids = []
+                matched = [rid for rid in rids if fnmatch.fnmatchcase(rid, resource_id)]
+                return {"minions": matched, "missing": []}
+
+            # Literal ``<type>:<id>``: echo the resource ID back. The managing
             # minion will filter locally via ``resource_match.match()``. We
             # log if the composite key is not registered so operators can
             # detect typos without blocking the job (minion might not have
