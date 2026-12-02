@@ -306,7 +306,7 @@ class LoadBalancerServer(salt.utils.process.SignalHandlingProcess):
                 raise
 
 
-def _reconnect_delay(opts, attempt, to_master):
+def _reconnect_delay(opts, attempt, to_master, backoff=None):
     """
     Seconds to wait after the ``attempt``-th failed connection attempt in a
     row (counted from 1).
@@ -317,8 +317,11 @@ def _reconnect_delay(opts, attempt, to_master):
     that delay and the delay, so that minions which lost the master together
     do not retry in step. Every other connection keeps the fixed
     ``tcp_reconnect_backoff``.
+
+    ``backoff`` overrides ``tcp_reconnect_backoff`` as the starting delay.
     """
-    backoff = opts.get("tcp_reconnect_backoff", 1)
+    if backoff is None:
+        backoff = opts.get("tcp_reconnect_backoff", 1)
     if not to_master or opts.get("__role") != "minion":
         return backoff
     cap = max(backoff, opts.get("recon_max", 10000) / 1000.0)
@@ -507,7 +510,9 @@ class PublishClient(salt.transport.base.PublishClient):
                 else:
                     _connect_to = f"{self.host}:{self.port}"
                 attempt += 1
-                delay = _reconnect_delay(self.opts, attempt, to_master)
+                delay = _reconnect_delay(
+                    self.opts, attempt, to_master, backoff=self.backoff
+                )
                 log.debug(
                     "%s encountered an exception while connecting to"
                     " %s: %r, will reconnect in %.1f seconds",
@@ -3137,7 +3142,10 @@ class RequestClient(salt.transport.base.RequestClient):
                 stream = None
                 attempt += 1
                 delay = _reconnect_delay(
-                    self.opts, attempt, not getattr(self, "is_ipc", False)
+                    self.opts,
+                    attempt,
+                    not getattr(self, "is_ipc", False),
+                    backoff=self.backoff,
                 )
                 log.warning(
                     "TCP Message Client encountered an exception while connecting to"

@@ -160,6 +160,26 @@ async def test_request_client_backs_off_to_master(minion_opts, io_loop, sleeps):
         client.close()
 
 
+async def test_request_client_uses_backoff_attribute(minion_opts, io_loop, sleeps):
+    """
+    The client's backoff attribute sets the first delay, so it can be changed
+    after the client is created.
+    """
+    minion_opts.update(
+        master_uri=f"tcp://{MASTER_IP}:4506", recon_randomize=False, recon_max=60000
+    )
+    client = salt.transport.tcp.RequestClient(minion_opts, io_loop)
+    client.backoff = 3
+    try:
+        with patch.object(
+            client._tcp_client, "connect", _failing_connect(3, _stream())
+        ):
+            await client.getstream()
+        assert sleeps == [3, 6, 12]
+    finally:
+        client.close()
+
+
 async def test_request_client_ipc_keeps_fixed_interval(
     minion_opts, io_loop, sleeps, tmp_path
 ):
@@ -215,6 +235,22 @@ async def test_publish_client_backs_off_to_master(minion_opts, io_loop, sleeps):
         ):
             assert await client.getstream() is stream
         assert sleeps == [1, 2, 4, 8, 10]
+    finally:
+        client.close()
+
+
+async def test_publish_client_uses_backoff_attribute(minion_opts, io_loop, sleeps):
+    minion_opts.update(master_ip=MASTER_IP, recon_randomize=False, recon_max=60000)
+    client = _pub_client(minion_opts, io_loop, MASTER_IP)
+    client.backoff = 3
+    try:
+        with patch.object(
+            salt.transport.tcp.TCPClientKeepAlive,
+            "connect",
+            _failing_connect(3, _stream()),
+        ):
+            await client.getstream()
+        assert sleeps == [3, 6, 12]
     finally:
         client.close()
 
