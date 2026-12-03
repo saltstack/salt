@@ -191,6 +191,66 @@ def test_state_sls_against_salt_resource_writes_overlay(functional_minion, tmp_p
     assert parsed.get("owner") == "carol", parsed
 
 
+def test_state_single_stock_test_verb_reachable(functional_minion):
+    """
+    Bug 1 regression guard: dispatching a stock state verb
+    (``test.succeed_without_changes``) against a resource target
+    must succeed.  The overlay fallback in ``resource_states()``
+    makes stock ``salt/states/test.py`` reachable even though no
+    per-type or common ``test.py`` ships in the resource states tree.
+    """
+    loader = functional_minion.resource_loaders[_RTYPE]
+
+    ret = _dispatch(
+        loader,
+        "state.single",
+        "test.succeed_without_changes",
+        "hello-resource",
+    )
+
+    assert isinstance(ret, dict), ret
+    outcomes = list(ret.values())
+    assert outcomes, ret
+    # The whole point of this test: Result is True, not "'test.*' is
+    # not available" (the pre-fix failure mode from the scratch note).
+    assert all(
+        isinstance(entry, dict) and entry.get("result") is True for entry in outcomes
+    ), ret
+
+
+def test_state_sls_jinja_sees_resource_grains(functional_minion):
+    """
+    Bug 2 regression guard: Jinja in an SLS dispatched against a
+    resource target must see the resource's grains, not the managing
+    minion's.  The dummy resource's ``grains()`` populates
+    ``dummy_grain_1`` and ``resource_id``; the managing minion has
+    neither.  This SLS asserts both are visible through
+    ``{{ grains.get(...) }}``.
+    """
+    sls_dir = pathlib.Path(functional_minion.opts["file_roots"]["base"][0])
+    sls_dir.mkdir(parents=True, exist_ok=True)
+    # Jinja renders the grains lookup into the state's name.  Post-fix:
+    # name == "one::dummy-01".  Pre-fix: name == "MISSING::MISSING".
+    (sls_dir / "jinja_grain_probe.sls").write_text(
+        "render-with-resource-grains:\n"
+        "  test.succeed_without_changes:\n"
+        "    - name: \"{{ grains.get('dummy_grain_1', 'MISSING') }}::"
+        "{{ grains.get('resource_id', 'MISSING') }}\"\n"
+    )
+
+    loader = functional_minion.resource_loaders[_RTYPE]
+    ret = _dispatch(loader, "state.sls", "jinja_grain_probe")
+
+    assert isinstance(ret, dict), ret
+    outcomes = list(ret.values())
+    assert outcomes, ret
+    entry = outcomes[0]
+    assert isinstance(entry, dict), entry
+    assert entry.get("result") is True, entry
+    # Resource grains reached the Jinja renderer.
+    assert entry["name"] == f"one::{_RID}", entry
+
+
 def test_state_sls_test_mode_leaves_overlay_absent(functional_minion, tmp_path):
     """
     ``state.sls ... test=True`` must plan the grain change (result=None)

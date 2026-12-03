@@ -119,6 +119,66 @@ def test_run_state_injects_resource_type_into_opts(
     assert "resource_type" not in state_mod.__opts__
 
 
+def test_run_state_merges_resource_grains_into_opts(
+    resource_ctx, opts_ctx, salt_ctx, minion_ctx
+):
+    """
+    Bug 2 fix: ``_run_state`` merges the resource type's ``grains()``
+    output (sourced from ``__resource_funcs__``) into the opts copy's
+    ``grains`` key before invoking the stock state entry.  The state
+    engine's render pipeline (Jinja, module virtualnames, pillar
+    refresh) therefore sees resource-scoped grains rather than the
+    managing minion's.
+    """
+    captured = {}
+    real_rebind = state_mod._rebind_module
+
+    def _spy_rebind(source, injected):
+        ns = real_rebind(source, injected)
+        captured["ns"] = ns
+        ns["apply_"] = lambda *a, **kw: None
+        return ns
+
+    # __resource_funcs__ stub providing dummy.grains().
+    rfuncs = {
+        "dummy.grains": lambda: {"dummy_grain_1": "one", "resource_id": "dummy-01"}
+    }
+    with patch.object(
+        state_mod, "__resource_funcs__", rfuncs, create=True
+    ), patch.object(state_mod, "_rebind_module", _spy_rebind):
+        state_mod._run_state("apply_")
+
+    merged = captured["ns"]["__opts__"]["grains"]
+    assert merged.get("dummy_grain_1") == "one"
+    assert merged.get("resource_id") == "dummy-01"
+
+
+def test_run_state_no_grains_merge_when_resource_funcs_missing(
+    resource_ctx, opts_ctx, salt_ctx, minion_ctx
+):
+    """
+    Absent ``__resource_funcs__`` (or no ``<rtype>.grains`` key), the
+    merge is a no-op -- ``opts["grains"]`` passes through unchanged.
+    """
+    captured = {}
+    real_rebind = state_mod._rebind_module
+
+    def _spy_rebind(source, injected):
+        ns = real_rebind(source, injected)
+        captured["ns"] = ns
+        ns["apply_"] = lambda *a, **kw: None
+        return ns
+
+    # __resource_funcs__ exists but doesn't carry dummy.grains.
+    with patch.object(state_mod, "__resource_funcs__", {}, create=True), patch.object(
+        state_mod, "_rebind_module", _spy_rebind
+    ):
+        state_mod._run_state("apply_")
+
+    merged = captured["ns"]["__opts__"].get("grains") or {}
+    assert "dummy_grain_1" not in merged
+
+
 def test_run_state_reuses_managing_minion_pillar(
     resource_ctx, opts_ctx, salt_ctx, minion_ctx
 ):
