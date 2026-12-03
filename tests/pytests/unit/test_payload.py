@@ -326,7 +326,7 @@ def test_loads_accepts_message_within_limit():
 
     small_payload = salt.utils.msgpack.dumps({"key": "value"})
     result = salt.payload.loads(small_payload, max_size=len(small_payload))
-    assert result == {b"key": b"value"} or result == {"key": "value"}
+    assert result in ({b"key": b"value"}, {"key": "value"})
 
 
 def test_loads_no_limit_when_max_size_zero():

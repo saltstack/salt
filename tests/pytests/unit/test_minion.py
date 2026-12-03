@@ -5648,7 +5648,9 @@ class TestIPCWriteToken:
             m.opts = minion_opts
             m.ready = True
             m.deltaproxy_objs = {}
-            setattr(m, attr, MagicMock())
+            # ``_mine_send`` is ``async def`` on 3008.x and awaited from
+            # handle_event; the sync ``environ_setenv`` is called directly.
+            setattr(m, attr, AsyncMock() if attr == "_mine_send" else MagicMock())
 
             with patch.object(
                 salt.utils.event.SaltEvent,
