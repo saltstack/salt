@@ -23,7 +23,10 @@ def _install_salt_extension(shell):
         assert script_path.exists()
         try:
             ret = shell.run(
-                str(script_path), "install", "salt-analytics-framework==0.1.0"
+                str(script_path),
+                "install",
+                "--no-deps",
+                "salt-analytics-framework==0.1.0",
             )
             assert ret.returncode == 0
             log.info(ret)
