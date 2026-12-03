@@ -1884,9 +1884,12 @@ class PubServerChannel:
         # and converted to ``-L``.
         if (
             isinstance(load, dict)
-            and self.opts.get("resource_index")
-            and load.get("tgt_type", "glob") in ("glob", "pcre")
-            and load.get("tgt") in ("*", ".*")
+            and (
+                self.opts.get("cluster_id")
+                or self.opts.get("resource_registry_put_many_yield")
+            )
+            and load.get("tgt_type", "glob") in ("glob", "pcre", "compound")
+            and str(load.get("tgt", "")).strip() in ("*", ".*")
         ):
             log.warning(
                 "WILDCARD_PUBLISH on registry-enabled master: "
