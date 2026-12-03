@@ -184,6 +184,35 @@ def _run_state(entry, *args, **kwargs):
     opts = copy.deepcopy(dict(__opts__))  # noqa: F821
     opts["resource_type"] = rtype
 
+    # Propagate resource grains into opts["grains"] so the state
+    # engine's render pipeline (Jinja, module virtualnames, pillar
+    # refresh) sees resource-scoped grains rather than the managing
+    # minion's.  salt.minion._thread_return already does this at the
+    # transport layer for live dispatches; the duplicate merge here
+    # covers direct-loader call sites that bypass _thread_return
+    # (test harnesses, resource engines, SMinion-based SDK callers).
+    #
+    # Source the grains by calling the resource type's own grains()
+    # function via ``__resource_funcs__`` rather than reading
+    # ``__grains__`` from the loader pack -- the pack only carries
+    # resource grains after ``_thread_return`` has run.  Direct
+    # dispatch skips that pack update, so we re-derive here.
+    resource_funcs = globals().get("__resource_funcs__")
+    grains_fn = f"{rtype}.grains"
+    resource_grains = None
+    if resource_funcs is not None and grains_fn in resource_funcs:
+        try:
+            resource_grains = resource_funcs[grains_fn]()
+        except Exception as exc:  # pylint: disable=broad-except
+            log.warning(
+                "Failed to collect grains for salt resource %s:%s: %s",
+                rtype,
+                rid,
+                exc,
+            )
+    if isinstance(resource_grains, dict):
+        opts["grains"] = {**(opts.get("grains") or {}), **resource_grains}
+
     # Stock ``salt.modules.state.*`` entry points call minion-level
     # helpers through ``__salt__`` (config.option, saltutil.refresh_*,
     # event.fire_master, etc.) -- NOT resource verbs.  Inject the
