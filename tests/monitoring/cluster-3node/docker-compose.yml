@@ -25,12 +25,34 @@
 #   directory.  Verifiers running against a worktree override
 #   ``SALT_SRC`` to that worktree's root.
 
+# Cap json-file container logs at 60 MB per container (20 MB x 3
+# rotated files).  cluster-peer forward-pusher reconnect traceback
+# storms (tornado on-read Errno 22) can produce 300+ MB per master
+# log in a single CI run (verified in resiliency-cluster5-43824366115);
+# unbounded json.log fills /var/lib/docker and ENOSPCs the GHA
+# runner's own _diag/Worker log before Collect Logs on Failure can
+# fire.  Rotation caps the damage without masking the underlying bug.
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 x-master-common: &master-common
   build:
     context: ${SALT_SRC:-../../..}
     dockerfile: tests/monitoring/cluster-3node/Dockerfile.salt
   image: cluster-3node-salt:latest
   entrypoint: ["/usr/bin/tini", "--"]
+  logging: *default-logging
+  # Kernel capabilities for the resiliency suite's fault injectors
+  # (tc/iptables, clock skew, prlimit, scheduler priority).  Safe
+  # for stress-test / monitoring reuse.
+  cap_add:
+    - NET_ADMIN
+    - SYS_TIME
+    - SYS_RESOURCE
+    - SYS_NICE
   volumes:
     - ${SALT_SRC:-../../..}/salt:/app/salt
     - ./srv/salt:/srv/salt
@@ -54,7 +76,7 @@ services:
       - cluster-pki:/etc/salt/cluster-pki
       - master-1-cache:/var/cache/salt/master
       - /etc/localtime:/etc/localtime:ro
-    command: ["/usr/local/bin/salt-master", "-l", "debug"]
+    command: ["/usr/local/bin/salt-master", "-l", "info"]
 
   salt-master-2:
     <<: *master-common
@@ -72,7 +94,7 @@ services:
       - cluster-pki:/etc/salt/cluster-pki
       - master-2-cache:/var/cache/salt/master
       - /etc/localtime:/etc/localtime:ro
-    command: ["/usr/local/bin/salt-master", "-l", "debug"]
+    command: ["/usr/local/bin/salt-master", "-l", "info"]
 
   salt-master-3:
     <<: *master-common
@@ -90,12 +112,13 @@ services:
       - cluster-pki:/etc/salt/cluster-pki
       - master-3-cache:/var/cache/salt/master
       - /etc/localtime:/etc/localtime:ro
-    command: ["/usr/local/bin/salt-master", "-l", "debug"]
+    command: ["/usr/local/bin/salt-master", "-l", "info"]
 
   salt-haproxy:
     image: haproxy:2.8
     container_name: c3-salt-haproxy
     hostname: salt-haproxy
+    logging: *default-logging
     depends_on:
       - salt-master-1
       - salt-master-2
@@ -117,17 +140,8 @@ services:
   # One-shot: restart policy is "no" and the container exits as soon as
   # ``ring-setup.sh`` returns.  ``docker compose up -d`` still returns
   # after this exits successfully.
-  # The ring runners must publish events through master-1's live
-  # process (``/var/run/salt/master/master_event_pull.ipc``) and write
-  # job trackers under master-1's cache dir.  A sidecar that only
-  # bind-mounts master-1.conf runs the runners in its own local state,
-  # so ``cluster.ring_create`` "succeeds" in the sidecar but never
-  # reaches the running master.  Instead of trying to share master-1's
-  # cache + run dirs (race-prone), we exec the ring-setup script
-  # INSIDE master-1 via the host's docker socket.  The sidecar only
-  # needs the ``docker`` CLI + the socket mount.
-  c3-ring-setup:
-    image: docker:27-cli
+  c3-ring-setup-disabled:
+    <<: *master-common
     container_name: c3-ring-setup
     hostname: c3-ring-setup
     depends_on:
@@ -136,12 +150,14 @@ services:
       - salt-master-3
       - salt-haproxy
     restart: "no"
-    networks:
-      - salt-net
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${SALT_SRC:-../../..}/salt:/app/salt
+      - ./srv/salt:/srv/salt
+      - ./master-1.conf:/etc/salt/master
       - ./ring-setup.sh:/usr/local/bin/ring-setup.sh:ro
-    entrypoint: ["/bin/sh"]
+      - cluster-pki:/etc/salt/cluster-pki
+      - /etc/localtime:/etc/localtime:ro
+    entrypoint: ["/bin/bash"]
     command: ["/usr/local/bin/ring-setup.sh"]
 
   salt-minion-1:
@@ -149,17 +165,85 @@ services:
     container_name: c3-salt-minion-1
     hostname: salt-minion-1
     depends_on:
-      c3-ring-setup:
+      c3-ring-setup-disabled:
         condition: service_completed_successfully
     networks:
       salt-net:
         ipv4_address: 10.77.1.21
     volumes:
       - ${SALT_SRC:-../../..}/salt:/app/salt
-      - ./minion.conf:/etc/salt/minion
+      - ./minion-1.conf:/etc/salt/minion
       - minion-1-cache:/var/cache/salt/minion
       - /etc/localtime:/etc/localtime:ro
-    command: ["/usr/local/bin/salt-minion", "-l", "debug"]
+    command: ["/usr/local/bin/salt-minion", "-l", "info"]
+
+  salt-minion-2:
+    <<: *master-common
+    container_name: c3-salt-minion-2
+    hostname: salt-minion-2
+    depends_on:
+      c3-ring-setup-disabled:
+        condition: service_completed_successfully
+    networks:
+      salt-net:
+        ipv4_address: 10.77.1.22
+    volumes:
+      - ${SALT_SRC:-../../..}/salt:/app/salt
+      - ./minion-2.conf:/etc/salt/minion
+      - minion-2-cache:/var/cache/salt/minion
+      - /etc/localtime:/etc/localtime:ro
+    command: ["/usr/local/bin/salt-minion", "-l", "info"]
+
+  salt-minion-3:
+    <<: *master-common
+    container_name: c3-salt-minion-3
+    hostname: salt-minion-3
+    depends_on:
+      c3-ring-setup-disabled:
+        condition: service_completed_successfully
+    networks:
+      salt-net:
+        ipv4_address: 10.77.1.23
+    volumes:
+      - ${SALT_SRC:-../../..}/salt:/app/salt
+      - ./minion-3.conf:/etc/salt/minion
+      - minion-3-cache:/var/cache/salt/minion
+      - /etc/localtime:/etc/localtime:ro
+    command: ["/usr/local/bin/salt-minion", "-l", "info"]
+
+  salt-minion-4:
+    <<: *master-common
+    container_name: c3-salt-minion-4
+    hostname: salt-minion-4
+    depends_on:
+      c3-ring-setup-disabled:
+        condition: service_completed_successfully
+    networks:
+      salt-net:
+        ipv4_address: 10.77.1.24
+    volumes:
+      - ${SALT_SRC:-../../..}/salt:/app/salt
+      - ./minion-4.conf:/etc/salt/minion
+      - minion-4-cache:/var/cache/salt/minion
+      - /etc/localtime:/etc/localtime:ro
+    command: ["/usr/local/bin/salt-minion", "-l", "info"]
+
+  salt-minion-5:
+    <<: *master-common
+    container_name: c3-salt-minion-5
+    hostname: salt-minion-5
+    depends_on:
+      c3-ring-setup-disabled:
+        condition: service_completed_successfully
+    networks:
+      salt-net:
+        ipv4_address: 10.77.1.25
+    volumes:
+      - ${SALT_SRC:-../../..}/salt:/app/salt
+      - ./minion-5.conf:/etc/salt/minion
+      - minion-5-cache:/var/cache/salt/minion
+      - /etc/localtime:/etc/localtime:ro
+    command: ["/usr/local/bin/salt-minion", "-l", "info"]
 
 networks:
   salt-net:
@@ -174,3 +258,7 @@ volumes:
   master-2-cache:
   master-3-cache:
   minion-1-cache:
+  minion-2-cache:
+  minion-3-cache:
+  minion-4-cache:
+  minion-5-cache:

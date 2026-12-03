@@ -1435,9 +1435,46 @@ class MinionBase:
                     opts["master_uri_list"].append(resolve_dns(opts)["master_uri"])
 
             if not opts["master_uri_list"]:
-                msg = "No master could be resolved"
-                log.error(msg)
-                raise SaltClientError(msg)
+                # On the re-connect path (``failed=True``), the handle_event
+                # ``__master_disconnected`` wiring translates any
+                # ``SaltClientError`` raised here into
+                # ``self.restart = True; self.io_loop.stop()`` (see
+                # ``Minion._handle_tag_master_disconnected`` in this file),
+                # which kills the running daemon.  That is the right policy
+                # for the initial sign-in, where ``MinionManager._connect_minion``
+                # wraps the call in its own backoff-retry loop, but the
+                # wrong policy for a mid-run failover: the fault that
+                # tripped the disconnect (network partition, DNS flap,
+                # minion-side ``docker network disconnect``) almost always
+                # starts out with every candidate master unreachable, so
+                # the FIRST re-resolve during the fault window is expected
+                # to turn up empty.  Exiting the daemon on that first
+                # empty resolve dumps the minion onto the supervisor's
+                # ``random_reauth_delay`` + process-restart path, which
+                # can leave a minion down for minutes while tests churn
+                # masters past it.
+                #
+                # The connection loop below already handles the
+                # per-iteration DNS failure (``SaltClientError`` on
+                # ``resolve_dns`` → ``continue``) and will wait
+                # ``acceptance_wait_time`` between passes, so letting it
+                # run with an empty ``master_uri_list`` and a populated
+                # ``local_masters`` is safe: each iteration will re-resolve
+                # every candidate and connect as soon as one answers.
+                # Only abort on the initial sign-in (``failed=False``);
+                # there the caller's retry wrapper is the authoritative
+                # backoff.
+                if not failed:
+                    msg = "No master could be resolved"
+                    log.error(msg)
+                    raise SaltClientError(msg)
+                log.warning(
+                    "Could not resolve any master in %s during failover "
+                    "re-connect; the connection loop will keep retrying "
+                    "every %ss until one answers.",
+                    opts["local_masters"],
+                    opts["acceptance_wait_time"],
+                )
 
             pub_channel = None
             while True:

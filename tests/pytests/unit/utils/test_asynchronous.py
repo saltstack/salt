@@ -676,3 +676,96 @@ def test_cancel_and_drain_leaves_unusable_loops_alone():
     loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
     loop.close()
     asynchronous.cancel_and_drain(loop, [])
+
+
+def test_task_is_cancelling_returns_false_when_attribute_missing():
+    """
+    Unit test for the Python-3.10 compatibility guard in
+    ``_task_is_cancelling``.  ``asyncio.Task.cancelling()`` is Python 3.11+;
+    on 3.10 accessing ``.cancelling()`` raises ``AttributeError``.  The
+    helper must swallow that and return ``False`` so the drain treats the
+    task as "not asked to cancel" instead of crashing.
+    """
+
+    class _FakeTaskNoCancelling:
+        def done(self):
+            return False
+
+    assert asynchronous._task_is_cancelling(_FakeTaskNoCancelling()) is False
+
+
+def test_cancel_and_drain_tolerates_missing_task_cancelling(monkeypatch):
+    """
+    Regression for cluster5 resiliency CI 46219120576.
+
+    ``asyncio.Task.cancelling()`` is Python 3.11+.  Salt 3008.x still lists
+    Python 3.10 as supported (``pyproject.toml`` classifiers) and the
+    cluster5 resiliency containers run ``python:3.10-slim``.  Before the
+    guard in ``_task_is_cancelling`` the drain crashed with
+    ``AttributeError: '_asyncio.Task' object has no attribute 'cancelling'``
+    on every clean minion SIGTERM shutdown, which propagated out of
+    ``cancel_and_drain`` -- the roots were cancelled but never awaited, so
+    their REQ sockets stayed open and the subsequent fd/zmq_ctx_term cleanup
+    hazard that the drain was introduced to fix came back.
+
+    ``asyncio.Task`` is a C-implemented immutable type that disallows
+    deleting or shadowing ``cancelling`` on the class.  Simulate the 3.10
+    shape by wrapping ``asyncio.all_tasks`` so every real Task returned to
+    ``_wait_for_unwinding_tasks`` looks like a 3.10 task -- the only
+    behaviour difference needed is that ``.cancelling()`` raises
+    ``AttributeError``.  Also assert the raw drain (``roots`` only) still
+    awaits its root task's cleanup.
+    """
+    loop = asyncio.new_event_loop()
+    cleaned = []
+
+    async def worker():
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(0)
+            cleaned.append(True)
+
+    task = loop.create_task(worker())
+    loop.run_until_complete(asyncio.sleep(0))
+
+    class _Task3_10Proxy:
+        """Delegate everything to the real Task except ``cancelling()``."""
+
+        __slots__ = ("_wrapped",)
+
+        def __init__(self, wrapped):
+            object.__setattr__(self, "_wrapped", wrapped)
+
+        def __getattr__(self, name):
+            if name == "cancelling":
+                raise AttributeError(
+                    "'_asyncio.Task' object has no attribute 'cancelling'"
+                )
+            return getattr(self._wrapped, name)
+
+        def __hash__(self):
+            return hash(self._wrapped)
+
+        def __eq__(self, other):
+            if isinstance(other, _Task3_10Proxy):
+                return self._wrapped is other._wrapped
+            return self._wrapped is other
+
+    real_all_tasks = asyncio.all_tasks
+
+    def _all_tasks_3_10(loop=None):
+        return {_Task3_10Proxy(t) for t in real_all_tasks(loop)}
+
+    monkeypatch.setattr(asyncio, "all_tasks", _all_tasks_3_10)
+
+    try:
+        asynchronous.cancel_and_drain(loop, [task])
+    finally:
+        loop.close()
+
+    assert cleaned == [True], (
+        "cancel_and_drain must still await root tasks when "
+        "Task.cancelling is absent (Python 3.10 compatibility)"
+    )
+    assert task.cancelled()
