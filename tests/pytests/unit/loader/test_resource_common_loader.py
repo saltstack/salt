@@ -50,9 +50,7 @@ def common_only_env(tmp_path):
     for d in (opts["cachedir"], opts["pki_dir"], opts["sock_dir"]):
         os.makedirs(d, exist_ok=True)
 
-    common_path = os.path.join(
-        str(extmods), "resources", "modules", "grains.py"
-    )
+    common_path = os.path.join(str(extmods), "resources", "modules", "grains.py")
     _write_module(
         common_path,
         "def __virtual__():\n"
@@ -83,9 +81,7 @@ def common_and_override_env(tmp_path):
     for d in (opts["cachedir"], opts["pki_dir"], opts["sock_dir"]):
         os.makedirs(d, exist_ok=True)
 
-    common_path = os.path.join(
-        str(extmods), "resources", "modules", "grains.py"
-    )
+    common_path = os.path.join(str(extmods), "resources", "modules", "grains.py")
     _write_module(
         common_path,
         "def __virtual__():\n"
@@ -117,9 +113,7 @@ def test_common_grains_available_when_no_per_type_override(common_only_env):
     opts, common_path = common_only_env
     # Verify _resource_common_module_dirs resolves the common
     # directory from extension_modules.
-    framework_dirs = salt.loader._resource_common_module_dirs(
-        opts, "modules", "module"
-    )
+    framework_dirs = salt.loader._resource_common_module_dirs(opts, "modules", "module")
     assert any(
         d == os.path.join(opts["extension_modules"], "resources", "modules")
         for d in framework_dirs
@@ -211,3 +205,102 @@ def test_common_modules_receive_resource_pack(common_only_env):
     assert packed["has_resource"] is True
     assert packed["has_salt"] is True
     assert packed["has_context"] is True
+
+
+# ---------------------------------------------------------------------------
+# resource_states() overlay (Bug 1 fix)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def state_overlay_env(tmp_path):
+    """
+    Loader environment with a per-type resource state override that
+    shadows a stock state module name.  Used to prove the three-layer
+    overlay (per-type > common > stock) in resource_states().
+    """
+    extmods = tmp_path / "extmods"
+    extmods.mkdir()
+    opts = salt.config.minion_config(None)
+    opts["root_dir"] = str(tmp_path)
+    opts["cachedir"] = str(tmp_path / "cache")
+    opts["pki_dir"] = str(tmp_path / "pki")
+    opts["sock_dir"] = str(tmp_path / "run")
+    opts["extension_modules"] = str(extmods)
+    opts["file_client"] = "local"
+    for d in (opts["cachedir"], opts["pki_dir"], opts["sock_dir"]):
+        os.makedirs(d, exist_ok=True)
+
+    # Per-type state override for a stock name ("test") -- when the
+    # overlay is working, the per-type version wins for this rtype.
+    per_type_state = os.path.join(
+        str(extmods), "resources", "statetest", "states", "test.py"
+    )
+    _write_module(
+        per_type_state,
+        "def succeed_without_changes(name, **kwargs):\n"
+        "    return {\n"
+        "        'name': name,\n"
+        "        'result': True,\n"
+        "        'changes': {'from': 'per_type'},\n"
+        "        'comment': 'per-type override'\n"
+        "    }\n",
+    )
+    yield opts
+
+
+def test_resource_states_overlays_stock_state_modules(state_overlay_env):
+    """
+    Bug 1 fix: by default, ``resource_states`` falls through to stock
+    ``salt/states/*`` for state names the per-type and common layers
+    do not define.  Confirms ``test.succeed_without_changes`` -- a
+    stock state the mops scratch note calls out as the minimal repro
+    -- is discoverable under a resource-scoped loader.
+    """
+    opts = state_overlay_env
+    utils = salt.loader.utils(opts)
+    rfuncs = salt.loader.resource(opts, utils=utils)
+    rmodules = salt.loader.resource_modules(
+        opts, "unseen_type", resource_funcs=rfuncs, utils=utils
+    )
+    states = salt.loader.resource_states(opts, "unseen_type", rmodules)
+    assert "test.succeed_without_changes" in states
+
+
+def test_resource_states_per_type_override_wins_over_stock(state_overlay_env):
+    """
+    When a per-type ``salt/resources/<type>/states/test.py`` exists,
+    it shadows the stock ``salt/states/test.py`` in the overlay --
+    first-seen-wins at the module level.
+    """
+    opts = state_overlay_env
+    utils = salt.loader.utils(opts)
+    rfuncs = salt.loader.resource(opts, utils=utils)
+    rmodules = salt.loader.resource_modules(
+        opts, "statetest", resource_funcs=rfuncs, utils=utils
+    )
+    states = salt.loader.resource_states(opts, "statetest", rmodules)
+    # Per-type function shows up; stock test.succeed_without_changes
+    # is shadowed and absent from this loader.
+    assert "test.succeed_without_changes" in states
+    ret = states["test.succeed_without_changes"]("hello")
+    assert ret["changes"] == {"from": "per_type"}
+
+
+def test_resource_states_strict_opt_denies_stock_fallback(state_overlay_env):
+    """
+    ``resource_states_strict: True`` reverts to the pre-overlay
+    deny-by-default: stock state modules are hidden, so an SLS
+    referencing ``test.succeed_without_changes`` would fail to
+    compile under this loader.
+    """
+    opts = state_overlay_env
+    opts["resource_states_strict"] = True
+    utils = salt.loader.utils(opts)
+    rfuncs = salt.loader.resource(opts, utils=utils)
+    rmodules = salt.loader.resource_modules(
+        opts, "unseen_type", resource_funcs=rfuncs, utils=utils
+    )
+    states = salt.loader.resource_states(opts, "unseen_type", rmodules)
+    # No per-type or common state for a stock name -> absent.
+    assert "test.succeed_without_changes" not in states

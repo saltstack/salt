@@ -972,20 +972,30 @@ def resource_states(
 
     The state-module counterpart to :func:`resource_modules`.  Creates an
     isolated :class:`LazyLoader` whose opts carry ``resource_type``, and
-    whose module search path is the two-layer (per-type then common) stack:
+    whose module search path is an **overlay** across three layers,
+    first-seen-wins:
 
     * ``salt/resources/<resource_type>/states/`` -- per-type overrides,
-      shadowed over the common layer by LazyLoader first-seen-wins.
-    * ``salt/resources/states/`` -- common state modules shipped with Salt
-      that every salt resource type inherits automatically.
+      highest priority.
+    * ``salt/resources/states/`` -- common state modules shipped with
+      Salt that every salt resource type inherits automatically.
+    * ``salt/states/*`` -- stock Salt state modules.  Only reached for
+      state names the two layers above do not define, so an SLS can
+      still reference ``file.managed``, ``cmd.run``, etc. under a
+      resource target.
 
-    The loader is **deny-by-default**: stock ``salt/states/*`` are NOT
-    exposed here, so an SLS referencing a state module that only exists
-    stock (e.g. ``pkg.installed``) fails to compile against a salt
-    resource unless the type (or the common layer) ships its own module.
-    This matches the semantics of :func:`resource_modules` and prevents
-    a resource-scoped SLS from silently modifying the managing minion's
-    state.
+    This mirrors the overlay semantics of :func:`resource_modules` for
+    execution modules.  Any ``whitelist_state_modules`` opt the
+    operator configured on the managing minion still applies -- the
+    overlay only controls what modules are discoverable; the whitelist
+    gates which ones a resource-scoped SLS is allowed to declare.
+
+    Setting ``opts['resource_states_strict'] = True`` reverts this to
+    deny-by-default: only the first two (resource-scoped) layers are
+    probed, matching the pre-2026-12-02 behaviour.  Use when a
+    resource type must never dispatch stock state modules under its
+    target (e.g. a type whose grains overlap with managing-minion
+    grains in ways that would make stock ``grains.present`` ambiguous).
 
     ``functions`` is the resource execution-module loader returned by
     :func:`resource_modules` -- packed as ``__salt__`` so state modules
@@ -1037,9 +1047,16 @@ def resource_states(
     if minion_mods is not None:
         pack["__minion__"] = minion_mods
 
+    module_dirs = _resource_type_module_dirs(
+        resource_opts, "states", "state"
+    ) + _resource_common_module_dirs(resource_opts, "states", "state")
+    # Overlay fallback to stock state modules unless the operator has
+    # opted into strict deny-by-default.  See docstring above.
+    if not resource_opts.get("resource_states_strict"):
+        module_dirs += _module_dirs(resource_opts, "states")
+
     return LazyLoader(
-        _resource_type_module_dirs(resource_opts, "states", "state")
-        + _resource_common_module_dirs(resource_opts, "states", "state"),
+        module_dirs,
         resource_opts,
         tag="states",
         pack=pack,
