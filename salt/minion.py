@@ -3662,9 +3662,25 @@ class Minion(MinionBase):
                     _loader_ctx.resource_ctxvar.set(resource_target)
                     grains_fn = f"{resource_type}.grains"
                     if grains_fn in minion_instance.resource_funcs:
-                        functions_to_use.pack["__grains__"] = (
-                            minion_instance.resource_funcs[grains_fn]()
-                        )
+                        resource_grains = minion_instance.resource_funcs[grains_fn]()
+                        functions_to_use.pack["__grains__"] = resource_grains
+                        # Also propagate resource grains into opts["grains"]
+                        # so downstream consumers that read grains from opts
+                        # rather than the loader-packed ``__grains__`` dunder
+                        # (state engine render pipeline, Jinja, pillar refresh,
+                        # module virtualname gates) see resource-scoped
+                        # grains rather than the managing minion's.  Local
+                        # rebind -- the minion's own ``self.opts["grains"]``
+                        # is untouched; downstream code in this branch reads
+                        # the local ``opts`` name.
+                        if isinstance(resource_grains, dict):
+                            opts = {
+                                **opts,
+                                "grains": {
+                                    **(opts.get("grains") or {}),
+                                    **resource_grains,
+                                },
+                            }
             elif (
                 function_name in cls._MERGE_RESOURCE_FUNS
                 and data.get("resource_targets")
