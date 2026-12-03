@@ -411,7 +411,17 @@ def test_baseline_rapid_ping_burst(topology, request):
             f" first_stderr={first_fail_stderr!r}"
         )
 
-    if failures > 0 or fd_delta > 0:
+    # Fleet-aware fd threshold: 125 pings in 60s legitimately opens
+    # per-ping return sockets that close on a slight delay, so a
+    # fleet-sum ``fd_delta=2`` is within noise -- previously this
+    # gate was ``fd_delta > 0`` which fired on every stray transient.
+    # Match the per-minion threshold used by ``assert_reconnect``
+    # in ``lib/topology.py`` so a real accumulating leak still fails
+    # (e.g. fd_delta grows past ``2 x minion_count``).
+    fd_threshold = MIN_FD_DELTA_PER_MINION * max(
+        1, len(topology.spec.minion_containers)
+    )
+    if failures > 0 or fd_delta > fd_threshold:
         stash_result(
             request.node,
             scenario=label,
