@@ -12,10 +12,7 @@ import time
 
 import pytest
 
-from tests.pytests.integration.resources.conftest import (
-    DUMMY_RESOURCES,
-    MINION_ID,
-)
+from tests.pytests.integration.resources.conftest import DUMMY_RESOURCES, MINION_ID
 
 pytestmark = [pytest.mark.slow_test, pytest.mark.timeout(240)]
 
@@ -101,9 +98,7 @@ def test_setval_then_grain_target_matches_only_that_sr(
     """
     target = DUMMY_RESOURCES[0]  # dummy-01
     salt_master = clean_overlay  # fixture yields the master factory
-    ret = salt_cli.run(
-        "grains.setval", "marker", "yes", minion_tgt=target, _timeout=60
-    )
+    ret = salt_cli.run("grains.setval", "marker", "yes", minion_tgt=target, _timeout=60)
     assert ret.returncode == 0, ret
 
     # Wait for the master's resource_grains bank to see the overlay
@@ -147,9 +142,7 @@ def test_destructive_setval_removes_match(salt_minion, salt_cli, clean_overlay):
     salt_master = clean_overlay  # fixture yields the master factory
 
     # Seed: set the overlay and confirm it lands in the master's bank.
-    ret = salt_cli.run(
-        "grains.setval", "marker", "yes", minion_tgt=target, _timeout=60
-    )
+    ret = salt_cli.run("grains.setval", "marker", "yes", minion_tgt=target, _timeout=60)
     assert ret.returncode == 0, ret
     assert _poll_for_grain(
         salt_master, f"dummy:{target}", "marker", "yes", timeout=30
@@ -239,16 +232,16 @@ def test_setval_scalar_types_targetable(salt_minion, salt_cli, clean_overlay):
         )
         assert ret.returncode == 0, (target, key, ret)
         data = ret.data if isinstance(ret.data, dict) else {}
-        assert target in data, (
-            f"-G {key}:{cli_val} did not match {target!r}: {list(data)}"
-        )
+        assert (
+            target in data
+        ), f"-G {key}:{cli_val} did not match {target!r}: {list(data)}"
         # Other dummy SRs must not match: each key is scoped to its own SR.
         for rid in DUMMY_RESOURCES:
             if rid == target:
                 continue
-            assert rid not in data, (
-                f"Unexpected {rid!r} in -G {key}:{cli_val}: {list(data)}"
-            )
-        assert MINION_ID not in data, (
-            f"Managing minion unexpectedly matched -G {key}:{cli_val}"
-        )
+            assert (
+                rid not in data
+            ), f"Unexpected {rid!r} in -G {key}:{cli_val}: {list(data)}"
+        assert (
+            MINION_ID not in data
+        ), f"Managing minion unexpectedly matched -G {key}:{cli_val}"

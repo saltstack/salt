@@ -75,9 +75,7 @@ def test_rejection_does_not_create_overlay_file(grains_module, tmp_path):
     /grains.yaml`` absent from disk. The rejection path is pre-write;
     no partial state leaks.
     """
-    overlay_path = os.path.join(
-        str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml"
-    )
+    overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
     assert not os.path.exists(overlay_path)
     for key in grains_module.RESERVED_KEYS:
         with pytest.raises(SaltInvocationError):
@@ -116,9 +114,7 @@ def test_setvals_mixed_payload_no_partial_write(grains_module):
     # any disk write.
     assert not os.path.exists(overlay_path)
     # And the OK key is NOT discoverable via a load either.
-    loaded = grains_module._load_overlay(
-        grains_module.__opts__, _RTYPE, _RID
-    )
+    loaded = grains_module._load_overlay(grains_module.__opts__, _RTYPE, _RID)
     assert loaded == {}
 
 

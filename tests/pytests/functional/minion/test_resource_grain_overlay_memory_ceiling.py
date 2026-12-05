@@ -149,15 +149,12 @@ def test_chunked_rendering_bounds_peak_memory(synth_minion):
 
     # --- Test A: 10 chunks of 100 ---
     chunk_rids_list = [
-        rids[start : start + _CHUNK_SIZE]
-        for start in range(0, _SR_COUNT, _CHUNK_SIZE)
+        rids[start : start + _CHUNK_SIZE] for start in range(0, _SR_COUNT, _CHUNK_SIZE)
     ]
     per_iteration_peaks = []
     for chunk_rids in chunk_rids_list:
         peak, out = _measure_peak(
-            lambda r=chunk_rids: minion._collect_resource_grains(
-                resources={_RTYPE: r}
-            )
+            lambda r=chunk_rids: minion._collect_resource_grains(resources={_RTYPE: r})
         )
         # Sanity: the chunk actually rendered.
         assert len(out) == len(chunk_rids), (len(out), len(chunk_rids))
@@ -184,9 +181,7 @@ def test_chunked_rendering_bounds_peak_memory(synth_minion):
 
     # --- Test B: 1 call of 1000 ---
     single_peak, out = _measure_peak(
-        lambda r=list(rids): minion._collect_resource_grains(
-            resources={_RTYPE: r}
-        )
+        lambda r=list(rids): minion._collect_resource_grains(resources={_RTYPE: r})
     )
     assert len(out) == _SR_COUNT, len(out)
     del out

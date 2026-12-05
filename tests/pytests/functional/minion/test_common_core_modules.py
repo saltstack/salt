@@ -60,9 +60,7 @@ def _build_opts(tmp_path, resource_ids):
     opts["file_roots"] = {"base": [str(tmp_path / "srv" / "salt")]}
     opts["pillar_roots"] = {"base": [str(tmp_path / "srv" / "pillar")]}
     opts["resource_types"] = [_RTYPE]
-    opts["pillar"] = {
-        "resources": {_RTYPE: {"resource_ids": list(resource_ids)}}
-    }
+    opts["pillar"] = {"resources": {_RTYPE: {"resource_ids": list(resource_ids)}}}
     opts.setdefault("grains", {})
     return opts
 

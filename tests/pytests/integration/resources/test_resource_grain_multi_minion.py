@@ -120,12 +120,15 @@ def test_setval_on_minion1_sr_does_not_affect_minion2_sr(
     for rid in list(DUMMY_RESOURCES) + list(DUMMY_RESOURCES_2):
         if rid == m1_target:
             continue
-        assert rid not in data, (
-            f"Unexpected {rid!r} in -G marker:m1 response: {list(data)}"
-        )
-    assert MINION_ID not in data and MINION_ID_2 not in data, (
-        f"Managing minion in -G marker:m1 response: {list(data)}"
-    )
+        assert (
+            rid not in data
+        ), f"Unexpected {rid!r} in -G marker:m1 response: {list(data)}"
+    assert (
+        MINION_ID not in data
+    ), f"Managing minion in -G marker:m1 response: {list(data)}"
+    assert (
+        MINION_ID_2 not in data
+    ), f"Managing minion 2 in -G marker:m1 response: {list(data)}"
 
     # -G 'marker:m2' must hit only dummy-04.
     ret = salt_cli.run("-G", "test.ping", minion_tgt="marker:m2", _timeout=60)
@@ -136,12 +139,15 @@ def test_setval_on_minion1_sr_does_not_affect_minion2_sr(
     for rid in list(DUMMY_RESOURCES) + list(DUMMY_RESOURCES_2):
         if rid == m2_target:
             continue
-        assert rid not in data, (
-            f"Unexpected {rid!r} in -G marker:m2 response: {list(data)}"
-        )
-    assert MINION_ID not in data and MINION_ID_2 not in data, (
-        f"Managing minion in -G marker:m2 response: {list(data)}"
-    )
+        assert (
+            rid not in data
+        ), f"Unexpected {rid!r} in -G marker:m2 response: {list(data)}"
+    assert (
+        MINION_ID not in data
+    ), f"Managing minion in -G marker:m2 response: {list(data)}"
+    assert (
+        MINION_ID_2 not in data
+    ), f"Managing minion 2 in -G marker:m2 response: {list(data)}"
 
 
 def test_grain_target_hits_only_setval_target(
@@ -156,9 +162,7 @@ def test_grain_target_hits_only_setval_target(
     salt_master = clean_multi_minion_overlays  # fixture yields the master factory
     target = DUMMY_RESOURCES_2[0]  # dummy-04
 
-    ret = salt_cli.run(
-        "grains.setval", "color", "blue", minion_tgt=target, _timeout=60
-    )
+    ret = salt_cli.run("grains.setval", "color", "blue", minion_tgt=target, _timeout=60)
     assert ret.returncode == 0, ret
 
     assert _poll_for_grain(
@@ -176,20 +180,20 @@ def test_grain_target_hits_only_setval_target(
     for rid in list(DUMMY_RESOURCES) + list(DUMMY_RESOURCES_2):
         if rid == target:
             continue
-        assert rid not in data, (
-            f"Unexpected {rid!r} in -G color:blue response: {list(data)}"
-        )
+        assert (
+            rid not in data
+        ), f"Unexpected {rid!r} in -G color:blue response: {list(data)}"
 
     # Neither managing minion must appear — the ``color`` key is purely
     # a per-SR overlay.
-    assert MINION_ID not in data, (
-        f"Managing minion {MINION_ID!r} unexpectedly matched -G color:blue"
-    )
-    assert MINION_ID_2 not in data, (
-        f"Managing minion {MINION_ID_2!r} unexpectedly matched -G color:blue"
-    )
+    assert (
+        MINION_ID not in data
+    ), f"Managing minion {MINION_ID!r} unexpectedly matched -G color:blue"
+    assert (
+        MINION_ID_2 not in data
+    ), f"Managing minion {MINION_ID_2!r} unexpectedly matched -G color:blue"
 
     # Tight shape: exactly one entry.
-    assert set(data.keys()) == {target}, (
-        f"Expected only {{{target!r}}}, got: {set(data.keys())}"
-    )
+    assert set(data.keys()) == {
+        target
+    }, f"Expected only {{{target!r}}}, got: {set(data.keys())}"

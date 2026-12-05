@@ -63,7 +63,9 @@ def _setval(opts, rtype, rid, key, val):
     tok = salt.loader.context.resource_ctxvar.set(resource)
     try:
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(grains_module, "__opts__", opts, create=True))
+            stack.enter_context(
+                patch.object(grains_module, "__opts__", opts, create=True)
+            )
             stack.enter_context(
                 patch.object(grains_module, "__resource__", resource, create=True)
             )
