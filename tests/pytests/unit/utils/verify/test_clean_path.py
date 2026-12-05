@@ -7,6 +7,7 @@ import os
 
 import pytest
 
+import salt.exceptions
 import salt.utils.verify
 from tests.support.mock import patch
 
@@ -115,3 +116,26 @@ def test_clean_traverse_in_path_c(tmp_path):
     assert salt.utils.verify.clean_path(
         path_a, path_b, subdir=True
     ) == os.path.normpath(path_b)
+
+
+@pytest.mark.skip_on_windows(reason="Symlinks are not reliable on Windows")
+def test_clean_join_symlinked_subdir_realpath_false(tmp_path):
+    """
+    A symlinked directory under the root (e.g. pki_dir/minions) is accepted
+    when realpath=False, but traversal in the final component is still rejected.
+    """
+    root = tmp_path / "pki"
+    root.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    (root / "minions").symlink_to(external)
+
+    expected = str(root / "minions" / "minion1")
+    assert salt.utils.verify.clean_join(
+        str(root), "minions", "minion1", realpath=False
+    ) == expected
+    # Default behavior still resolves links and rejects the escape
+    with pytest.raises(salt.exceptions.SaltValidationError):
+        salt.utils.verify.clean_join(str(root), "minions", "minion1")
+    with pytest.raises(salt.exceptions.SaltValidationError):
+        salt.utils.verify.clean_join(str(root), "minions", "../x", realpath=False)

@@ -100,7 +100,9 @@ class VirtKey:
             )
             return False
 
-        pubfn = salt.utils.verify.clean_join(self.opts["pki_dir"], "minions", self.id)
+        pubfn = salt.utils.verify.clean_join(
+            self.opts["pki_dir"], "minions", self.id, realpath=False
+        )
         with salt.utils.files.fopen(pubfn, "w+") as fp_:
             fp_.write(pub)
         self.void()

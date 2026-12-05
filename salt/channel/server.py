@@ -774,7 +774,9 @@ class ReqServerChannel:
             else:
                 pki_dir = self.opts.get("pki_dir", "")
             try:
-                pub_path = salt.utils.verify.clean_join(pki_dir, "minions", id_)
+                pub_path = salt.utils.verify.clean_join(
+                    pki_dir, "minions", id_, realpath=False
+                )
             except salt.exceptions.SaltValidationError:
                 log.warning("Invalid minion id: %s", id_)
                 return False
