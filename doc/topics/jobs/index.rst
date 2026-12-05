@@ -118,7 +118,7 @@ Scheduling can be enabled by multiple methods:
     running on the minion the functions specify execution functions.
 
 A scheduled run has no output on the minion unless the config is set to info level
-or higher. Refer to :conf_minion:`minion-logging-settings`.
+or higher. Refer to :ref:`minion-logging-settings`.
 
 States are executed on the minion, as all states are. You can pass positional
 arguments and provide a YAML dict of named arguments.
