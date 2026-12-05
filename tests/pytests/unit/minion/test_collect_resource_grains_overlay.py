@@ -54,9 +54,7 @@ def collect(plugin_static, overlay_dir, tmp_path):
     minion.opts = {"cachedir": str(tmp_path)}
 
     def _invoke():
-        return minion._overlay_resource_grain_file(
-            _RTYPE, _RID, dict(plugin_static)
-        )
+        return minion._overlay_resource_grain_file(_RTYPE, _RID, dict(plugin_static))
 
     yield _invoke
 

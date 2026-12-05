@@ -60,12 +60,16 @@ def setval(key, val, destructive=False):
             "{{}}:{{}}={{}}\\n".format(resource["type"], resource["id"], val)
         )
     return {{resource["id"]: {{key: val}}}}
-'''.format(sentinel_basename=_SENTINEL_BASENAME)
+'''.format(
+    sentinel_basename=_SENTINEL_BASENAME
+)
 
 
 def _sentinel_path(salt_minion):
     """Absolute path of the override sentinel on the minion's cachedir."""
-    return pathlib.Path(salt_minion.config["cachedir"]) / "resources" / _SENTINEL_BASENAME
+    return (
+        pathlib.Path(salt_minion.config["cachedir"]) / "resources" / _SENTINEL_BASENAME
+    )
 
 
 def _framework_overlay_path(salt_minion, rtype, rid):
@@ -132,9 +136,7 @@ def per_type_grains_override(salt_master, salt_minion):
             # test or framework may have created.
             _remove_if_exists(sentinel)
             for rid in ("dummy-01", "dummy-02", "dummy-03"):
-                _remove_if_exists(
-                    _framework_overlay_path(salt_minion, "dummy", rid)
-                )
+                _remove_if_exists(_framework_overlay_path(salt_minion, "dummy", rid))
 
 
 def test_per_type_grains_override_wins_over_framework(

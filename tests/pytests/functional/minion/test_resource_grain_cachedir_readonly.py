@@ -43,9 +43,7 @@ def _build_opts(tmp_path, resource_ids):
     opts["file_client"] = "local"
     opts["file_roots"] = {"base": [str(tmp_path / "srv" / "salt")]}
     opts["pillar_roots"] = {"base": [str(tmp_path / "srv" / "pillar")]}
-    opts["pillar"] = {
-        "resources": {_RTYPE: {"resource_ids": list(resource_ids)}}
-    }
+    opts["pillar"] = {"resources": {_RTYPE: {"resource_ids": list(resource_ids)}}}
     opts.setdefault("grains", {})
     return opts
 
@@ -60,7 +58,9 @@ def _call_setval(opts, rid, key, val):
     tok = salt.loader.context.resource_ctxvar.set(resource)
     try:
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(grains_module, "__opts__", opts, create=True))
+            stack.enter_context(
+                patch.object(grains_module, "__opts__", opts, create=True)
+            )
             stack.enter_context(
                 patch.object(grains_module, "__resource__", resource, create=True)
             )
@@ -152,9 +152,7 @@ def test_minion_does_not_crash_on_overlay_save_failure(functional_minion):
     # The collector must still return the plugin static for this salt resource --
     # it reads from an overlay file that doesn't exist (write failed),
     # so the fallback path returns gdict unchanged.
-    collected = functional_minion._collect_resource_grains(
-        resources={_RTYPE: [_SR_ID]}
-    )
+    collected = functional_minion._collect_resource_grains(resources={_RTYPE: [_SR_ID]})
     key = f"{_RTYPE}:{_SR_ID}"
     assert key in collected, collected
     gd = collected[key]

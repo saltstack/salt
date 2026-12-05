@@ -66,9 +66,7 @@ def test_setval_creates_overlay_file(grains_module, tmp_path):
     ``<cachedir>/resources/<rtype>/<rid>/grains.yaml`` and the file's
     parsed contents must contain the written key/value.
     """
-    overlay_path = os.path.join(
-        str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml"
-    )
+    overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
     assert not os.path.exists(overlay_path)
     result = grains_module.setval("owner", "alice")
     assert result == {"owner": "alice"}
@@ -191,9 +189,7 @@ def test_items_merges_overlay_over_plugin_static(grains_module):
     the shape the minion's ``_collect_resource_grains`` produces at
     discovery time.
     """
-    with patch.object(
-        grains_module, "__grains__", {"a": 1, "b": 2}, create=True
-    ):
+    with patch.object(grains_module, "__grains__", {"a": 1, "b": 2}, create=True):
         grains_module.setvals({"b": "overridden", "c": 3})
         merged = grains_module.items()
     assert merged == {"a": 1, "b": "overridden", "c": 3}
@@ -223,9 +219,7 @@ def test_corrupt_overlay_yaml_raises_saltcacheerror_on_load(grains_module, tmp_p
     dict — the operator must be able to distinguish "nothing set" from
     "corrupt state".
     """
-    overlay_path = os.path.join(
-        str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml"
-    )
+    overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
     os.makedirs(os.path.dirname(overlay_path), exist_ok=True)
     with open(overlay_path, "w") as fp_:
         fp_.write(":\n  invalid")
@@ -243,9 +237,7 @@ def test_delval_non_destructive_return_shape(grains_module, tmp_path):
     grains_module.setval("foo", "x")
     result = grains_module.delval("foo")
     assert result == {"foo": None}
-    overlay_path = os.path.join(
-        str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml"
-    )
+    overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
     with open(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     # Key stays in overlay with None sentinel (non-destructive).
@@ -261,9 +253,7 @@ def test_delval_destructive_return_shape(grains_module, tmp_path):
     grains_module.setval("foo", "x")
     result = grains_module.delval("foo", destructive=True)
     assert result == {}
-    overlay_path = os.path.join(
-        str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml"
-    )
+    overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
     with open(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     # Overlay YAML no longer contains the key at all.
@@ -281,9 +271,7 @@ def test_append_duplicate_is_noop(grains_module, tmp_path):
     assert first == {"roles": ["web"]}
     second = grains_module.append("roles", "web")
     assert second == {"roles": ["web"]}
-    overlay_path = os.path.join(
-        str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml"
-    )
+    overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
     with open(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     assert parsed == {"roles": ["web"]}

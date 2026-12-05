@@ -137,11 +137,11 @@ def doc(*names):
         names = tuple(sorted(__salt__))  # noqa: F821
     for name in names:
         if name in __salt__:  # noqa: F821
-            out[name] = (__salt__[name].__doc__ or "")  # noqa: F821
+            out[name] = __salt__[name].__doc__ or ""  # noqa: F821
             continue
         # Bare module: include every function under it.
         prefix = name + "."
         for fqn in sorted(__salt__):  # noqa: F821
             if fqn.startswith(prefix):
-                out[fqn] = (__salt__[fqn].__doc__ or "")  # noqa: F821
+                out[fqn] = __salt__[fqn].__doc__ or ""  # noqa: F821
     return out
