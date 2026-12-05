@@ -27,6 +27,37 @@ The TLS transport supports full encryption and verification using both server
 and client certificates. See :doc:`ssl` for more details.
 
 
+.. _tcp-reconnecting:
+
+Reconnecting
+============
+
+When a minion cannot connect to its master, or the TLS handshake fails, it
+waits :conf_minion:`tcp_reconnect_backoff` seconds (1 by default) and tries
+again. Each further failure in a row doubles the wait, up to
+:conf_minion:`recon_max` milliseconds (10 seconds by default). With
+:conf_minion:`recon_randomize` (on by default), each wait is a random time
+between half the wait and the full wait, so minions that lost the master at
+the same time do not reconnect at the same moment. The wait starts again at
+tcp_reconnect_backoff after a connection succeeds.
+
+.. code-block:: yaml
+
+   tcp_reconnect_backoff: 1
+   recon_max: 60000
+   recon_randomize: True
+
+With these settings a minion waits up to 1, 2, 4, 8, 16 and 32 seconds after
+its first six failures in a row, and up to 60 seconds after every failure
+that follows.
+
+.. versionchanged:: 3008.6
+
+    Earlier releases waited tcp_reconnect_backoff seconds between every
+    attempt, and retried at once when the master closed the publish connection
+    right after the TLS handshake.
+
+
 Wire Protocol
 =============
 This implementation over TCP focuses on flexibility over absolute efficiency.
