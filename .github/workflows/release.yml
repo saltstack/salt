@@ -119,8 +119,6 @@ jobs:
     steps:
       - name: Clone The Salt Repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ssh-key: ${{ secrets.GHA_SSH_KEY }}
 
       - name: Set up Python 3.14
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -171,23 +169,50 @@ jobs:
 
       - name: Apply The Release Patch
         run: |
-          git am --committer-date-is-author-date artifacts/release/salt-${{ needs.prepare-workflow.outputs.salt-version }}.patch
-          rm artifacts/release/salt-${{ needs.prepare-workflow.outputs.salt-version }}.patch
+          patch_file="artifacts/release/salt-${{ needs.prepare-workflow.outputs.salt-version }}.patch"
+          # Skip git am when the patch is already applied to HEAD. Lets the
+          # workflow re-run against a branch that was pre-populated by a
+          # prior staging/release run (e.g. promotion from salt-priv).
+          if git apply --check --reverse "$patch_file" 2>/dev/null; then
+            echo "Release patch already applied to HEAD, skipping git am"
+          else
+            git am --committer-date-is-author-date "$patch_file"
+          fi
+          rm -f "$patch_file"
 
       - name: Tag The v${{ needs.prepare-workflow.outputs.salt-version }} Release
+        id: tag
         run: |
-          git tag -m "Release v${{ needs.prepare-workflow.outputs.salt-version }}" -as v${{ needs.prepare-workflow.outputs.salt-version }}
+          tag="v${{ needs.prepare-workflow.outputs.salt-version }}"
+          # Check origin, not just local — actions/checkout does a shallow
+          # clone without tags, so the local tag ref may be absent even when
+          # origin already carries it (e.g. promoted from salt-priv).
+          remote_sha=$(git ls-remote --tags origin "refs/tags/${tag}" | awk '{print $1}')
+          if [ -n "$remote_sha" ]; then
+            echo "Tag ${tag} already on origin (${remote_sha}); skipping creation + push"
+            echo "skip_tag_push=true" >> "$GITHUB_OUTPUT"
+          elif git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+            echo "Tag ${tag} already exists locally; will push to origin"
+            echo "skip_tag_push=false" >> "$GITHUB_OUTPUT"
+          else
+            git tag -m "Release ${tag}" -as "${tag}"
+            echo "skip_tag_push=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Push tag
         run: |
           git config user.name "GitHub Actions"
           git config user.email "github-actions@users.noreply.github.com"
-          git push origin v${{ inputs.salt-version }}
+          if [ "${{ steps.tag.outputs.skip_tag_push }}" != "true" ]; then
+            git push origin v${{ inputs.salt-version }}
+          else
+            echo "Skipping 'git push origin v${{ inputs.salt-version }}' (tag already on origin)"
+          fi
           git push
 
   publish-pypi:
     name: Publish to PyPi
-    if: ${{ always() && ! failure() && ! cancelled() && github.event.repository.fork != true && !contains(inputs.salt-version, '-') }}
+    if: ${{ always() && ! failure() && ! cancelled() && github.event.repository.fork != true && github.repository == 'saltstack/salt' && !contains(inputs.salt-version, '-') }}
     needs:
       - prepare-workflow
       - release
@@ -285,6 +310,10 @@ jobs:
     name: Set the ${{ github.workflow }} Pipeline Exit Status
     if: ${{ !cancelled() && always() }}
     runs-on: ubuntu-22.04
+    permissions:
+      actions: read  # im-open/workflow-conclusion needs this to list jobs; without it the action falls back to its fallback-conclusion and this job spuriously fails when any needed job was legitimately skipped (e.g. publish-pypi on salt-priv).
+      contents: write
+      pull-requests: write
     needs:
       - check-requirements
       - prepare-workflow

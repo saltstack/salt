@@ -468,6 +468,14 @@ class BaseSaltAPIHandler(salt.ext.tornado.web.RequestHandler):  # pylint: disabl
                 return True
         return False
 
+    def _verify_events_auth(self):
+        """
+        Boolean whether the request is auth'd for the event stream
+        """
+        if not self.token:
+            return False
+        return salt.netapi.check_events_access(self.application.opts, self.token)
+
     def prepare(self):
         """
         Run before get/posts etc. Pre-flight checks:
@@ -1619,7 +1627,7 @@ class EventsSaltAPIHandler(SaltAPIHandler):  # pylint: disable=W0223
             data: {"tag": "20140112010149808995", "data": {"fun_args": [], "jid": "20140112010149808995", "return": true, "retcode": 0, "success": true, "cmd": "_return", "_stamp": "2014-01-12_01:01:49.819316", "fun": "test.ping", "id": "jerry"}}
         """
         # if you aren't authenticated, redirect to login
-        if not self._verify_auth():
+        if not self._verify_events_auth():
             self.redirect("/login")
             return
         # set the streaming headers
@@ -1632,7 +1640,7 @@ class EventsSaltAPIHandler(SaltAPIHandler):  # pylint: disable=W0223
 
         while True:
             try:
-                if not self._verify_auth():
+                if not self._verify_events_auth():
                     log.debug("Token is no longer valid")
                     break
 

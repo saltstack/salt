@@ -1524,7 +1524,12 @@ def install(
         Only download the packages, do not install.
 
     skip_verify
-        Skip the GPG verification check (e.g., ``--no-gpg-checks``)
+        Skip the GPG verification check. For packages installed from a
+        configured repository this passes ``--no-gpg-checks``. For packages
+        installed via the ``sources`` parameter, the RPM signature is
+        checked directly (equivalent to ``rpm -K -v``). A package with no
+        signature at all, or one signed by a key that isn't trusted on the
+        minion, fails this check.
 
     version
         Can be either a version number, or the combination of a comparison
@@ -1642,6 +1647,7 @@ def install(
                 '"version" parameter will be ignored for multiple package targets'
             )
 
+    errors = []
     if pkg_type == "repository":
         targets = []
         for param, version_num in pkg_params.items():
@@ -1668,6 +1674,19 @@ def install(
                 # to do, but we can break software the depends on the
                 # old behaviour.
                 targets.append(advisory_id)
+    elif pkg_type == "file":
+        targets = pkg_params
+        if not skip_verify:
+            verify_result = __salt__["lowpkg.verify_signature"](*targets, root=root)
+            failed = [t for t in targets if not verify_result.get(t)]
+            if failed:
+                errors.extend(
+                    "The package {} does not have a valid GPG signature "
+                    "and skip_verify is not enabled. Set 'skip_verify' to "
+                    "True to install it anyway.".format(t)
+                    for t in failed
+                )
+                targets = [t for t in targets if t not in failed]
     else:
         targets = pkg_params
 
@@ -1702,8 +1721,6 @@ def install(
         cmd_install.extend(fromrepoopt)
     if no_recommends:
         cmd_install.append("--no-recommends")
-
-    errors = []
 
     # If the type is 'advisory', we manually add the 'patch:'
     # prefix. This kind of package will not appear in pkg_list in this

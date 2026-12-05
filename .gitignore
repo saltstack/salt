@@ -17,6 +17,7 @@ MANIFEST
 Pipfile.lock
 .mypy_cache/*
 .cursor
+.cursorrules
 
 # virtualenv
 # - ignores directories of a virtualenv when you create it right on

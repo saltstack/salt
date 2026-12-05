@@ -139,10 +139,13 @@ def which(exe=None):
             res = readlink(path)
 
             # if the link points to a relative target, then convert it to an
-            # absolute path relative to the original path
+            # absolute path relative to the original path.
+            # Use os.path.join (not salt.utils.path.join) so that legitimate
+            # ".." components in symlink targets are resolved correctly rather
+            # than being stripped by the CVE-2026-47799 traversal guard.
             if not os.path.isabs(res):
                 directory, _ = os.path.split(path)
-                res = join(directory, res)
+                res = os.path.normpath(os.path.join(directory, res))
             path = res
         return path
 
@@ -284,7 +287,16 @@ def join(*parts, **kwargs):
     if not parts:
         ret = root
     else:
-        stripped = [p.lstrip(os.sep) for p in parts]
+        stripped = []
+        for p in parts:
+            # Strip leading path separators (prevents absolute-path override).
+            # Also strip leading '..' components to prevent directory traversal
+            # beyond the root — mirrors the lstrip(os.sep) treatment above.
+            p = p.lstrip(os.sep)
+            comps = p.replace("\\", "/").split("/")
+            while comps and comps[0] == "..":
+                comps.pop(0)
+            stripped.append("/".join(comps) if comps else ".")
         ret = pathlib.join(root, *salt.utils.data.decode(stripped))
     return pathlib.normpath(ret)
 

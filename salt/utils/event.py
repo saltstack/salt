@@ -852,6 +852,16 @@ class SaltEvent:
                 return False
 
         data["_stamp"] = datetime.datetime.utcnow().isoformat()
+        if not self.opts.get("ipc_write_token") and self.opts.get("ipc_mode") == "tcp":
+            token_path = os.path.join(self.opts.get("sock_dir", ""), "ipc_write_token")
+            if os.path.isfile(token_path):
+                try:
+                    with salt.utils.files.fopen(token_path) as fp_:
+                        self.opts["ipc_write_token"] = fp_.read().strip()
+                except OSError:
+                    pass
+        if self.opts.get("ipc_write_token"):
+            data["_ipc_token"] = self.opts["ipc_write_token"]
 
         tagend = TAGEND
         # Since the pack / unpack logic here is for local events only,

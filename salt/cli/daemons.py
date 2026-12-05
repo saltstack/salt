@@ -158,6 +158,7 @@ class Master(
                     permissive=self.config["permissive_pki_access"],
                     root_dir=self.config["root_dir"],
                     pki_dir=self.config["pki_dir"],
+                    token_dir=self.config["token_dir"],
                 )
                 # Clear out syndics from cachedir
                 for syndic_file in os.listdir(self.config["syndic_dir"]):

@@ -3,6 +3,7 @@
 """
 
 import random
+import shlex
 import string
 import textwrap
 
@@ -239,6 +240,74 @@ def test_checksum_root():
     ):
         rpm_lowpkg.checksum("file1.rpm", root="/")
         assert _called_with_root(mock)
+
+
+# 'verify_signature' function tests: 3
+
+
+def test_verify_signature_unsigned():
+    """
+    An RPM with no GPG signature at all reports "digests OK" and retcode 0
+    from ``rpm -K -v``, but must still be treated as unverified.
+    """
+    file_exists = MagicMock(return_value=True)
+    cmd_run_all = MagicMock(
+        return_value={
+            "retcode": 0,
+            "stdout": "file1.rpm:\n    Header SHA256 digest: OK\n",
+        }
+    )
+    with patch.dict(
+        rpm_lowpkg.__salt__,
+        {"file.file_exists": file_exists, "cmd.run_all": cmd_run_all},
+    ):
+        assert rpm_lowpkg.verify_signature("file1.rpm") == {"file1.rpm": False}
+
+
+def test_verify_signature_untrusted_key():
+    """
+    An RPM signed with a key that isn't imported/trusted fails via retcode,
+    even though the output mentions a signature.
+    """
+    file_exists = MagicMock(return_value=True)
+    cmd_run_all = MagicMock(
+        return_value={
+            "retcode": 1,
+            "stdout": (
+                "file1.rpm:\n"
+                "    Header V4 RSA/SHA256 Signature, key ID 13de907b: NOKEY\n"
+                "    Header SHA256 digest: OK\n"
+            ),
+        }
+    )
+    with patch.dict(
+        rpm_lowpkg.__salt__,
+        {"file.file_exists": file_exists, "cmd.run_all": cmd_run_all},
+    ):
+        assert rpm_lowpkg.verify_signature("file1.rpm") == {"file1.rpm": False}
+
+
+def test_verify_signature_trusted():
+    """
+    An RPM with a valid, trusted signature passes.
+    """
+    file_exists = MagicMock(return_value=True)
+    cmd_run_all = MagicMock(
+        return_value={
+            "retcode": 0,
+            "stdout": (
+                "file1.rpm:\n"
+                "    Header V4 RSA/SHA256 Signature, key ID 350d275d: OK\n"
+                "    Header SHA256 digest: OK\n"
+            ),
+        }
+    )
+    with patch.dict(
+        rpm_lowpkg.__salt__,
+        {"file.file_exists": file_exists, "cmd.run_all": cmd_run_all},
+    ):
+        assert rpm_lowpkg.verify_signature("file1.rpm") == {"file1.rpm": True}
+        assert cmd_run_all.call_args.kwargs["env"] == {"LC_ALL": "C", "LANG": "C"}
 
 
 @pytest.mark.skipif(not HAS_RPM, reason="python rpm module not available")
@@ -789,3 +858,65 @@ def test_info():
     with patch.dict(rpm_lowpkg.__salt__, dunder_salt):
         result = rpm_lowpkg.info("bash")
         assert result == expected, result
+
+
+# ---------------------------------------------------------------------------
+# Tests for diff command-injection fix (#CVE rpm-lowpkg-cmd-inject)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "package_path,path",
+    [
+        # Injection in path via subshell
+        ("/tmp/legit.rpm", "$(id>/tmp/salt_pwned)"),
+        # Injection in package_path
+        ("/tmp/legit.rpm; id>/tmp/pwned", "/etc/passwd"),
+        # Pipe injection
+        ("/tmp/legit.rpm | cat /etc/shadow", "/etc/passwd"),
+        # Backtick injection
+        ("`id`", "/etc/passwd"),
+    ],
+)
+def test_diff_payloads_are_shell_quoted(package_path, path):
+    """
+    diff() must pass both arguments through shlex.quote so that shell
+    metacharacters are not interpreted by the shell.  We verify that the
+    command string passed to cmd.shell contains the quoted versions and
+    does NOT contain bare metacharacters outside of quotes.
+    """
+    captured = {}
+
+    def fake_shell(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return ""
+
+    with patch.dict(rpm_lowpkg.__salt__, {"cmd.shell": fake_shell}), patch(
+        "salt.utils.path.which", return_value=True
+    ):
+        rpm_lowpkg.diff(package_path, path)
+
+    cmd = captured.get("cmd", "")
+    # Verify both arguments were shell-quoted (shlex.quote form must be present)
+    assert (
+        shlex.quote(package_path) in cmd
+    ), f"package_path not properly shell-quoted in: {cmd!r}"
+    assert shlex.quote(path) in cmd, f"path not properly shell-quoted in: {cmd!r}"
+
+
+def test_diff_legitimate_call_passes_correct_args():
+    """shlex.quote must not mangle a legitimate RPM path and file path."""
+    captured = {}
+
+    def fake_shell(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return ""
+
+    with patch.dict(rpm_lowpkg.__salt__, {"cmd.shell": fake_shell}), patch(
+        "salt.utils.path.which", return_value=True
+    ):
+        rpm_lowpkg.diff("/path/to/apache2-2.4.rpm", "/etc/httpd/conf/httpd.conf")
+
+    cmd = captured["cmd"]
+    assert "/path/to/apache2-2.4.rpm" in cmd
+    assert "/etc/httpd/conf/httpd.conf" in cmd
