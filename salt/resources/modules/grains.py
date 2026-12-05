@@ -487,9 +487,7 @@ def append(key, val, convert=False, delimiter=":"):
                     return {key: new_list}
                 new_list.append(val)
             else:
-                raise SaltInvocationError(
-                    f"The key {key} is not a valid list"
-                )
+                raise SaltInvocationError(f"The key {key} is not a valid list")
         parent[leaf_key] = new_list
         _save_overlay(opts, rtype, rid, overlay)
     _refresh_resources()
@@ -636,6 +634,4 @@ def has_value(key):
     resource = __resource__  # noqa: F821
     merged = _merged_view(opts, resource["type"], resource["id"])
     sentinel = object()
-    return (
-        salt.utils.data.traverse_dict_and_list(merged, key, sentinel) is not sentinel
-    )
+    return salt.utils.data.traverse_dict_and_list(merged, key, sentinel) is not sentinel
