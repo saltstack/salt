@@ -244,6 +244,74 @@ def test_resolve_resource_targets_T_with_trailing_colon(minion_with_resources):
     assert ids == {"dummy-01", "dummy-02", "dummy-03"}
 
 
+def test_resolve_resource_targets_T_wildcard_star(minion_with_resources):
+    """
+    T@dummy:* matches every managed resource of this type. Previously treated
+    as a literal id ``*`` and expanded to zero resources, silently dropping
+    the dispatch.
+    """
+    load = {
+        "tgt": "T@dummy:*",
+        "tgt_type": "compound",
+        "fun": "test.ping",
+        "arg": [],
+    }
+    targets = minion_with_resources._resolve_resource_targets(load)
+    ids = {t["id"] for t in targets}
+    assert ids == {"dummy-01", "dummy-02", "dummy-03"}
+
+
+def test_resolve_resource_targets_T_glob_prefix(minion_with_resources):
+    """T@dummy:dummy-0* matches every managed id starting with dummy-0."""
+    load = {
+        "tgt": "T@dummy:dummy-0*",
+        "tgt_type": "compound",
+        "fun": "test.ping",
+        "arg": [],
+    }
+    targets = minion_with_resources._resolve_resource_targets(load)
+    ids = {t["id"] for t in targets}
+    assert ids == {"dummy-01", "dummy-02", "dummy-03"}
+
+
+def test_resolve_resource_targets_T_glob_character_class(minion_with_resources):
+    """T@dummy:dummy-0[12] matches dummy-01 and dummy-02 only."""
+    load = {
+        "tgt": "T@dummy:dummy-0[12]",
+        "tgt_type": "compound",
+        "fun": "test.ping",
+        "arg": [],
+    }
+    targets = minion_with_resources._resolve_resource_targets(load)
+    ids = {t["id"] for t in targets}
+    assert ids == {"dummy-01", "dummy-02"}
+
+
+def test_resolve_resource_targets_T_glob_no_match(minion_with_resources):
+    """T@dummy:nope-* returns no resources — glob matches nothing."""
+    load = {
+        "tgt": "T@dummy:nope-*",
+        "tgt_type": "compound",
+        "fun": "test.ping",
+        "arg": [],
+    }
+    targets = minion_with_resources._resolve_resource_targets(load)
+    assert targets == []
+
+
+def test_resolve_resource_targets_T_glob_question(minion_with_resources):
+    """T@dummy:dummy-0? uses ``?`` single-char glob — matches all three."""
+    load = {
+        "tgt": "T@dummy:dummy-0?",
+        "tgt_type": "compound",
+        "fun": "test.ping",
+        "arg": [],
+    }
+    targets = minion_with_resources._resolve_resource_targets(load)
+    ids = {t["id"] for t in targets}
+    assert ids == {"dummy-01", "dummy-02", "dummy-03"}
+
+
 # ---------------------------------------------------------------------------
 # gen_modules() atomic resource_loaders assignment (Race 2 fix)
 # ---------------------------------------------------------------------------

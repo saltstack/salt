@@ -71,6 +71,7 @@ import salt.utils.state
 import salt.utils.stringutils
 import salt.utils.tracing
 import salt.utils.user
+import salt.utils.yaml
 import salt.utils.zeromq
 from salt._compat import ipaddress
 from salt.config import DEFAULT_MINION_OPTS
@@ -1102,6 +1103,7 @@ class MinionBase:
                 utils=self.utils,
                 context=context,
                 loaded_base_name=rtype_base,
+                minion_mods=self.functions,
             )
         self.resource_loaders = _new_resource_loaders
 
@@ -1173,7 +1175,7 @@ class MinionBase:
         resolvers call it per-dispatch and iterate briefly.  The full
         ID list is never kept resident -- Salt's minion-memory-ceiling
         invariant is enforced structurally by never calling ``list()``
-        on this iterator from framework code.
+        on this iterator from common code.
 
         A type whose loader has no ``<type>.discover`` entry, or whose
         ``discover()`` raises, yields nothing (with a logged warning).
@@ -3801,9 +3803,25 @@ class Minion(MinionBase):
                     _loader_ctx.resource_ctxvar.set(resource_target)
                     grains_fn = f"{resource_type}.grains"
                     if grains_fn in minion_instance.resource_funcs:
-                        functions_to_use.pack["__grains__"] = (
-                            minion_instance.resource_funcs[grains_fn]()
-                        )
+                        resource_grains = minion_instance.resource_funcs[grains_fn]()
+                        functions_to_use.pack["__grains__"] = resource_grains
+                        # Also propagate resource grains into opts["grains"]
+                        # so downstream consumers that read grains from opts
+                        # rather than the loader-packed ``__grains__`` dunder
+                        # (state engine render pipeline, Jinja, pillar refresh,
+                        # module virtualname gates) see resource-scoped
+                        # grains rather than the managing minion's.  Local
+                        # rebind -- the minion's own ``self.opts["grains"]``
+                        # is untouched; downstream code in this branch reads
+                        # the local ``opts`` name.
+                        if isinstance(resource_grains, dict):
+                            opts = {
+                                **opts,
+                                "grains": {
+                                    **(opts.get("grains") or {}),
+                                    **resource_grains,
+                                },
+                            }
             elif (
                 function_name in cls._MERGE_RESOURCE_FUNS
                 and data.get("resource_targets")
@@ -4740,6 +4758,73 @@ class Minion(MinionBase):
             include_startup_grains=include_grains,
         )
 
+    def _overlay_resource_grain_file(self, rtype, rid, gdict):
+        """
+        Overlay the per-salt-resource operator-set grain file on top of a
+        plugin's static-return grain dict.
+
+        Operators can call ``salt <rid> grains.setval key val`` against a
+        salt resource; the common ``salt/resources/modules/grains.py``
+        module persists those overrides to a per-salt-resource YAML overlay at::
+
+            <self.opts["cachedir"]>/resources/<rtype>/<rid>/grains.yaml
+
+        This reader loads that YAML (if present) and returns
+        ``gdict | overlay`` -- operator-set keys win over the plugin's static
+        return. The write path is the single source of truth for the file
+        format; this reader is intentionally forgiving:
+
+        * Missing overlay file -> return ``gdict`` unchanged (no overlay
+          present is the common case for untouched salt resources).
+        * Unreadable file or malformed / non-mapping YAML -> log a WARNING
+          and return ``gdict`` unchanged. A single corrupt overlay must
+          never crash resource registration for the rest of the minion's
+          inventory.
+        * Reserved keys ``resource_id`` and ``type`` are blocked at write
+          time by the common grains module, but this reader defensively
+          drops them from the overlay if encountered so a hand-edited or
+          out-of-band file cannot shadow the minion-authoritative salt resource
+          identity keys.
+
+        :param str rtype: Salt resource type (e.g. ``vcenter``).
+        :param str rid: Salt resource id within ``rtype``.
+        :param dict gdict: The plugin's static-return grain dict for this
+            salt resource. Not mutated; a new dict is returned.
+        :returns: ``gdict`` merged with the overlay (overlay wins), or
+            ``gdict`` unchanged when no usable overlay is present.
+        :rtype: dict
+        """
+        overlay_path = os.path.join(
+            self.opts["cachedir"], "resources", rtype, rid, "grains.yaml"
+        )
+        if not os.path.isfile(overlay_path):
+            return gdict
+        try:
+            with salt.utils.files.fopen(overlay_path) as fp_:
+                overlay = salt.utils.yaml.safe_load(fp_)
+            if not isinstance(overlay, dict):
+                raise ValueError(
+                    f"overlay root is {type(overlay).__name__}, expected mapping"
+                )
+        except Exception as exc:  # pylint: disable=broad-except
+            log.warning(
+                "Ignoring unreadable/malformed resource grain overlay for %s:%s: %s",
+                rtype,
+                rid,
+                exc,
+            )
+            return gdict
+        # Lazy import to avoid import cycles -- the common grains module
+        # defines the authoritative RESERVED_KEYS tuple. Attribute access
+        # (not ``from ... import``) so tests mocking the module attribute
+        # take effect here.
+        import salt.resources.modules.grains as _framework_grains  # noqa: PLC0415
+
+        overlay_copy = dict(overlay)
+        for reserved in _framework_grains.RESERVED_KEYS:
+            overlay_copy.pop(reserved, None)
+        return gdict | overlay_copy
+
     def _collect_resource_grains(self, resources=None):
         """
         Render per-resource grain dicts for the given resource set.
@@ -4751,11 +4836,16 @@ class Minion(MinionBase):
         each type's ``discover()`` in turn; it is up to the caller to
         bound the working set (target resolution calls per-type).
 
-        Returns a mapping keyed by composite SRN ``"<type>:<id>"`` ->
+        Returns a mapping keyed by composite ``"<type>:<id>"`` ->
         grain dict, suitable for shipping to the master.  Resource types
         without a ``grains`` callable are skipped silently; per-resource
         grain failures are logged and skipped so a single broken
         resource never blocks the siblings.
+
+        Operator-set grains written via ``salt/resources/modules/grains.py``
+        are overlaid on top of each plugin's static return (operator wins)
+        via :meth:`_overlay_resource_grain_file` before the dict is shipped
+        to the master.
 
         :rtype: dict[str, dict]
         """
@@ -4790,7 +4880,9 @@ class Minion(MinionBase):
                 finally:
                     _loader_ctx.resource_ctxvar.reset(tok)
                 if isinstance(gdict, dict):
-                    resource_grains[f"{rtype}:{rid}"] = gdict
+                    resource_grains[f"{rtype}:{rid}"] = (
+                        self._overlay_resource_grain_file(rtype, rid, gdict)
+                    )
         return resource_grains
 
     async def _register_resources_with_master(self):
@@ -6333,7 +6425,11 @@ class Minion(MinionBase):
         Supported engines (everything else returns ``False`` because it
         targets minions, not resources):
 
-        * ``T@type[:id]`` — resource-type / resource-id match.
+        * ``T@type`` — bare resource-type match (any resource of this type).
+        * ``T@type:*`` / ``T@type:`` — same as the bare-type form.
+        * ``T@type:<glob>`` — ``fnmatch`` glob against the resource id
+          (any of ``*``, ``?``, ``[...]``).
+        * ``T@type:<id>`` — literal resource-id match.
         * ``G@key:value`` — per-resource grain ``subdict_match``.
         * ``P@key:regex`` — per-resource grain regex match.
         * ``L@a,b,c`` — bare-id list membership.
@@ -6343,9 +6439,16 @@ class Minion(MinionBase):
             pattern = term[2:]
             if ":" in pattern:
                 t, _, r = pattern.partition(":")
-                if not r:
-                    return rtype == t and rid in resources.get(t, [])
-                return rtype == t and rid == r and rid in resources.get(t, [])
+                if rtype != t or rid not in resources.get(t, []):
+                    return False
+                if r in ("", "*"):
+                    # Trailing colon or ``*`` -- any resource of this type.
+                    return True
+                if any(c in r for c in "*?["):
+                    import fnmatch  # noqa: PLC0415
+
+                    return fnmatch.fnmatchcase(rid, r)
+                return rid == r
             return rtype == pattern and rid in resources.get(pattern, [])
         if term.startswith("G@"):
             try:
@@ -7599,6 +7702,7 @@ for _attr in (
     "_resolve_resource_targets",
     "_is_pure_resource_target",
     "_collect_resource_grains",
+    "_overlay_resource_grain_file",
 ):
     setattr(MinionBase, _attr, getattr(Minion, _attr))
 del _attr

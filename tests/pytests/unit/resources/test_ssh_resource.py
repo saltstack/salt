@@ -371,36 +371,17 @@ class TestInitAndHostCfg:
         ids=["hosts-None", "hosts-string"],
     )
     def test_init_malformed_hosts_subkey_defaults_to_empty(self, opts):
-        """``init(opts)`` with a dict ``ssh:`` but a malformed ``hosts:``
-        subkey (``None`` / scalar) must not raise.
-
-        Currently fails: ``init`` only guards the outer ``ssh`` isinstance
-        check and lets ``hosts = None`` propagate until ``list(hosts)``
-        at the end of the function.  The companion ``discover`` *does*
-        guard the inner shape (see
-        ``TestDiscoverContract.test_discover_malformed_opts_yields_empty``).
-
-        Marked xfail(strict=True) so this flips to a regression test the
-        moment ``init`` grows the matching ``isinstance(hosts, dict)``
-        guard.
+        """
+        ``init(opts)`` with a dict ``ssh:`` but a malformed ``hosts:``
+        subkey (``None`` / scalar) must not raise.  ``init`` normalises
+        the inner shape to an empty dict so ``list(hosts)`` at the end
+        of the function is safe -- matching discover()'s guard.
         """
         import salt.resources.ssh as mod
 
         ctx = self._init_with_opts(mod, opts)
         assert ctx[mod.CONTEXT_KEY]["initialized"] is True
         assert ctx[mod.CONTEXT_KEY]["hosts"] == {}
-
-    # Re-decorate above with xfail -- kept separate so collection still finds
-    # the test even if xfail machinery changes.
-    test_init_malformed_hosts_subkey_defaults_to_empty = pytest.mark.xfail(
-        reason=(
-            "init() lacks isinstance(hosts, dict) guard; raises TypeError on "
-            "list(None) at end of function. discover() has the guard; init() "
-            "does not. Low-impact defect -- operators would have to type "
-            "`hosts:` with no value (or a scalar) under `ssh:`."
-        ),
-        strict=True,
-    )(test_init_malformed_hosts_subkey_defaults_to_empty)
 
 
 class TestVirtual:

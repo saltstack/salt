@@ -248,14 +248,15 @@ def nodegroup_comp(nodegroup, nodegroups, skip=None, first_call=True):
 _RESOURCE_INDEX_BANK = "resource_index"
 _RESOURCE_INDEX_KEY = "index"
 
-# Persisted resource index schema: v2 uses composite SRN keys in ``by_id``
-# (``"<type>:<id>"``) so the same bare ``id`` may exist under multiple types.
+# Persisted resource index schema: v2 uses composite ``"<type>:<id>"`` keys
+# in ``by_id`` so the same bare ``id`` may exist under multiple types.
 RESOURCE_INDEX_SCHEMA_VERSION = 2
 
 
 def resource_index_srn_key(resource_type, resource_id):
     """
-    Canonical cache / ``by_id`` key for a Salt resource (SRN without ``T@``).
+    Canonical cache / ``by_id`` composite key for a salt resource (the
+    ``<type>:<id>`` form, without the ``T@`` prefix).
 
     :param str resource_type: Resource type (e.g. ``"ssh"``).
     :param str resource_id: Bare resource id (e.g. ``"web-01"``).
@@ -892,7 +893,7 @@ class CkMinions:
         (populated by the master's ``_register_resources`` handler from the
         minion-side ``Minion._collect_resource_grains``). We walk the bank
         in-place rather than going through :meth:`_check_cache_minions`,
-        because the SRN composite key (``"<type>:<id>"``) needs to be split
+        because the composite ``"<type>:<id>"`` key needs to be split
         back to a bare resource ID for the response wait-set.
 
         :meth:`_check_cache_minions` may return ``result["minions"]`` as
@@ -1477,8 +1478,8 @@ class CkMinions:
         """
         Return the IDs that match the ``T@`` pattern ``expr``.
 
-        ``expr`` is either a bare resource type (``dummy``) or a full SRN
-        (``dummy:dummy-01``).
+        ``expr`` is either a bare resource type (``dummy``) or a full
+        ``<type>:<id>`` composite resource key (``dummy:dummy-01``).
 
         Normally (and historically) the returned IDs are **resource IDs**:
         the CLI uses this list to know which return IDs to expect, and
@@ -1499,8 +1500,9 @@ class CkMinions:
         minions receive it via broadcast and filter locally with
         ``resource_match.match()``.
 
-        Backed by :class:`ResourceRegistry`: full-SRN lookups are O(1) on
-        the mmap primary; bare-type lookups are O(k) on the derived
+        Backed by :class:`ResourceRegistry`: full ``<type>:<id>`` lookups
+        are O(1) on the mmap primary; bare-type lookups are O(k) on the
+        derived
         ``by_type`` view. Reads during compaction are consistent because
         the registry detects atomic swaps via inode (see
         :data:`STALENESS_CHECK_INTERVAL`).
@@ -1513,10 +1515,38 @@ class CkMinions:
             return {"minions": [], "missing": []}
 
         if resource_id is not None:
-            # Full SRN: echo the resource ID back. The managing minion will
-            # filter locally via ``resource_match.match()``. We log if the
-            # SRN is not registered so operators can detect typos without
-            # blocking the job (minion might not have registered yet).
+            # ``<type>:*`` and ``<type>:`` (empty id) degenerate to bare-type
+            # targeting -- expand to every registered id of this type so the
+            # CLI's wait list is the actual resource set rather than the
+            # literal ``*`` placeholder (which no minion could ever echo).
+            if resource_id in ("*", ""):
+                try:
+                    rids = self.registry.get_resource_ids_by_type(resource_type)
+                except Exception:  # pylint: disable=broad-except
+                    log.exception("Resource registry lookup failed for T@%s", expr)
+                    rids = []
+                return {"minions": list(rids), "missing": []}
+
+            # ``<type>:<glob>`` -- any ``*``, ``?`` or ``[...]`` outside the
+            # trivial ``*`` case: filter the registry by ``fnmatch.fnmatchcase``.
+            # Non-trivial globs on huge type sets are rare -- the registry is
+            # already an mmap so this is an O(k) scan over the type bucket.
+            if any(c in resource_id for c in "*?["):
+                import fnmatch  # noqa: PLC0415
+
+                try:
+                    rids = self.registry.get_resource_ids_by_type(resource_type)
+                except Exception:  # pylint: disable=broad-except
+                    log.exception("Resource registry lookup failed for T@%s", expr)
+                    rids = []
+                matched = [rid for rid in rids if fnmatch.fnmatchcase(rid, resource_id)]
+                return {"minions": matched, "missing": []}
+
+            # Literal ``<type>:<id>``: echo the resource ID back. The managing
+            # minion will filter locally via ``resource_match.match()``. We
+            # log if the composite key is not registered so operators can
+            # detect typos without blocking the job (minion might not have
+            # registered yet).
             #
             # For both merge-mode and non-merge functions the wait list
             # is the resource id: merge-mode now emits one per-resource
