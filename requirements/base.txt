@@ -12,7 +12,9 @@ attrs>=26.1.0; python_version >= '3.10'
 # release dropped the eMudhra/emSign root CA after its intermediates were
 # found to have critically weak EC private keys.
 certifi>=2026.10.23
-cffi>=2.0.0
+# cffi 2.1.0+ drops Python 3.9; keep the last 3.9-compatible release there.
+cffi>=2.0.0,<2.1.0; python_version < '3.10'
+cffi>=2.0.0; python_version >= '3.10'
 charset-normalizer>=3.4.7; python_version >= '3.10'
 # cheroot 8.5.2 fails to build with modern setuptools due to setuptools_scm_git_archive dependency
 cheroot>=11.1.2
@@ -49,8 +51,11 @@ jmespath>=1.1.0
 looseversion
 lxml>=6.1.1; sys_platform == 'win32'
 MarkupSafe>=3.0.3
+# more-itertools 11.2.1+ drops Python 3.10; keep the last 3.10-compatible
+# release there and let py>=3.11 float forward.
 more-itertools>=10.8.0,<11.0.0; python_version < '3.10'
-more-itertools>=11.1.0; python_version >= '3.10'
+more-itertools>=11.1.0,<11.2.1; python_version >= '3.10' and python_version < '3.11'
+more-itertools>=11.1.0; python_version >= '3.11'
 # msgpack 1.2.1 drops Python 3.9; keep the last 3.9-compatible release there.
 msgpack>=1.1.2,<1.2.1 ; python_version < '3.10'
 msgpack>=1.2.3 ; python_version >= '3.10'
@@ -83,8 +88,11 @@ passlib
 psutil<6.0.0; python_version <= '3.9'
 psutil>=5.0.0; python_version >= '3.10'
 pyasn1>=0.6.4
+# pycparser 3.12+ drops Python 3.10; keep the last 3.10-compatible release
+# there and let py>=3.11 float forward.
 pycparser>=2.23,<3.0; python_version < '3.10'
-pycparser>=3.0; python_version >= '3.10'
+pycparser>=3.0,<3.12; python_version >= '3.10' and python_version < '3.11'
+pycparser>=3.0; python_version >= '3.11'
 # pymssql 2.3.12+ dropped win32 (32-bit Windows) wheels; 3008.x still
 # builds a Windows x86 onedir so keep the pin at the last release that
 # ships cp3X-win32 wheels.
