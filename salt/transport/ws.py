@@ -840,7 +840,16 @@ class RequestClient(salt.transport.base.RequestClient):
         if self._closing:
             return
         self._closing = True
-        self.close_task = asyncio.create_task(self._close())
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Sync callers such as ReqChannel/SyncWrapper close this transport
+            # after the owning loop has stopped.  create_task() would raise and
+            # leave the websocket and ClientSession open until GC, so drain the
+            # cleanup here while the loop is still usable.
+            self.io_loop.run_until_complete(self._close())
+        else:
+            self.close_task = asyncio.create_task(self._close())
 
     def get_master_uri(self, opts):
         if "master_uri" in opts:
