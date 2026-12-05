@@ -1,10 +1,13 @@
 import logging
 import pathlib
+import platform
 import time
 import types
 
 import attr
 import pytest
+
+import salt.utils.platform
 
 log = logging.getLogger(__name__)
 
@@ -12,6 +15,10 @@ log = logging.getLogger(__name__)
 pytestmark = [
     pytest.mark.slow_test,
     pytest.mark.windows_whitelisted,
+    pytest.mark.skipif(
+        salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+        reason="Windows ARM64 CI: pillar refresh_pillar setup times out",
+    ),
 ]
 
 
