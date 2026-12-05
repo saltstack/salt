@@ -54,7 +54,7 @@ from salt.exceptions import (
 try:
     import cryptography.exceptions
     from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa, x25519
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -65,33 +65,83 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
+# RSA padding modes.
 OAEP = "OAEP"
 PKCS1v15 = "PKCS1v15"
+PSS = "PSS"
 
+# Hash identifiers shared across RSA padding + signature algorithms.
 SHA1 = "SHA1"
 SHA224 = "SHA224"
+SHA256 = "SHA256"
+SHA384 = "SHA384"
+SHA512 = "SHA512"
 
+# RSA composite algorithm identifiers (``<padding>-<hash>``).
 OAEP_SHA1 = f"{OAEP}-{SHA1}"
 OAEP_SHA224 = f"{OAEP}-{SHA224}"
+OAEP_SHA256 = f"{OAEP}-{SHA256}"
+OAEP_SHA384 = f"{OAEP}-{SHA384}"
+OAEP_SHA512 = f"{OAEP}-{SHA512}"
 
 PKCS1v15_SHA1 = f"{PKCS1v15}-{SHA1}"
 PKCS1v15_SHA224 = f"{PKCS1v15}-{SHA224}"
+PKCS1v15_SHA256 = f"{PKCS1v15}-{SHA256}"
+PKCS1v15_SHA384 = f"{PKCS1v15}-{SHA384}"
+PKCS1v15_SHA512 = f"{PKCS1v15}-{SHA512}"
+
+PSS_SHA256 = f"{PSS}-{SHA256}"
+PSS_SHA384 = f"{PSS}-{SHA384}"
+PSS_SHA512 = f"{PSS}-{SHA512}"
+
+# Ed25519 is a self-contained (curve + hash) construction; the hash slot is a
+# placeholder so the parser's ``<alg>-<hash>`` split still works.
+ED25519 = "Ed25519"
+ED25519_NONE = f"{ED25519}-NONE"
+
+# Ephemeral X25519 key-agreement for AES session-key establishment. The two
+# peers each contribute an ephemeral X25519 pub; the AES key is derived via
+# HKDF over the shared secret + both long-term identity pubs as context.
+# Opt-in via ``encryption_algorithm = "X25519-HKDF-SHA256"``.
+X25519_HKDF_SHA256 = "X25519-HKDF-SHA256"
+
+# Long-term identity key families that may be written to disk / sent on the
+# wire. ``rsa`` is the 3008.x stable default. ``ed25519`` is opt-in and
+# requires both master and minion be configured for it.
+KEY_TYPE_RSA = "rsa"
+KEY_TYPE_ED25519 = "ed25519"
+VALID_KEY_TYPES = (KEY_TYPE_RSA, KEY_TYPE_ED25519)
 
 
 VALID_HASHES = (
     SHA1,
     SHA224,
+    SHA256,
+    SHA384,
+    SHA512,
+    "NONE",  # Ed25519 sentinel; the hash is baked into the signature alg.
 )
 
-VALID_PADDING_FOR_SIGNING = (PKCS1v15,)
+VALID_PADDING_FOR_SIGNING = (PKCS1v15, PSS, ED25519)
 VALID_PADDING_FOR_ENCRYPTION = (OAEP,)
 VALID_ENCRYPTION_ALGORITHMS = (
     OAEP_SHA1,
     OAEP_SHA224,
+    OAEP_SHA256,
+    OAEP_SHA384,
+    OAEP_SHA512,
+    X25519_HKDF_SHA256,
 )
 VALID_SIGNING_ALGORITHMS = (
     PKCS1v15_SHA1,
     PKCS1v15_SHA224,
+    PKCS1v15_SHA256,
+    PKCS1v15_SHA384,
+    PKCS1v15_SHA512,
+    PSS_SHA256,
+    PSS_SHA384,
+    PSS_SHA512,
+    ED25519_NONE,
 )
 
 
@@ -199,26 +249,49 @@ def _write_public(keydir, keyname, key):
         f.write(pem)
 
 
-def gen_keys(keysize, passphrase=None, e=65537):
+def _generate_private_key(key_type, keysize, e=65537):
     """
-    Generate a RSA public keypair for use with salt
+    Produce a cryptography-library private key of the requested family.
 
-    :param int keysize: The number of bits in the key
-    :param str passphrase: The passphrase which should be used to encrypt the private key
+    ``keysize`` / ``e`` are ignored for Ed25519. RSA stays the default so the
+    legacy ``gen_keys(keysize, ...)`` positional signature keeps working.
+    """
+    if key_type == KEY_TYPE_RSA:
+        return rsa.generate_private_key(e, keysize)
+    if key_type == KEY_TYPE_ED25519:
+        return ed25519.Ed25519PrivateKey.generate()
+    raise UnsupportedAlgorithm(f"Unsupported key_type: {key_type}")
+
+
+def gen_keys(keysize, passphrase=None, e=65537, key_type=KEY_TYPE_RSA):
+    """
+    Generate a long-term identity keypair for use with salt.
+
+    :param int keysize: Number of RSA bits (ignored for Ed25519)
+    :param str passphrase: Private-key encryption passphrase
+    :param int e: RSA public exponent (ignored for Ed25519)
+    :param str key_type: Key family -- "rsa" (default, 3008.x stable) or
+        "ed25519" (opt-in). Must match on master and minion.
 
     :rtype: tuple(str, str)
-    :return: Private and public key strings as tuple
+    :return: Private and public key PEM strings.
     """
-    gen = rsa.generate_private_key(e, keysize)
+    if key_type not in VALID_KEY_TYPES:
+        raise UnsupportedAlgorithm(f"Unsupported key_type: {key_type}")
+    gen = _generate_private_key(key_type, keysize, e)
 
     if passphrase:
         enc = serialization.BestAvailableEncryption(passphrase.encode())
         _format = serialization.PrivateFormat.TraditionalOpenSSL
-        if fips_enabled():
+        if fips_enabled() or key_type == KEY_TYPE_ED25519:
+            # Ed25519 private keys cannot be serialized as TraditionalOpenSSL
+            # PEM (that format is RSA-specific); PKCS8 is the only option.
             _format = serialization.PrivateFormat.PKCS8
     else:
         enc = serialization.NoEncryption()
         _format = serialization.PrivateFormat.TraditionalOpenSSL
+        if key_type == KEY_TYPE_ED25519:
+            _format = serialization.PrivateFormat.PKCS8
     priv_pem = gen.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=_format,
@@ -237,7 +310,9 @@ def gen_keys(keysize, passphrase=None, e=65537):
     )
 
 
-def write_keys(keydir, keyname, keysize, user=None, passphrase=None, e=65537):
+def write_keys(
+    keydir, keyname, keysize, user=None, passphrase=None, e=65537, key_type=KEY_TYPE_RSA
+):
     """
     Generate and write a RSA public keypair for use with salt
 
@@ -254,7 +329,9 @@ def write_keys(keydir, keyname, keysize, user=None, passphrase=None, e=65537):
     priv = f"{base}.pem"
     pub = f"{base}.pub"
 
-    gen = rsa.generate_private_key(e, keysize)
+    if key_type not in VALID_KEY_TYPES:
+        raise UnsupportedAlgorithm(f"Unsupported key_type: {key_type}")
+    gen = _generate_private_key(key_type, keysize, e)
 
     if os.path.isfile(priv):
         # Between first checking and the generation another process has made
@@ -303,12 +380,23 @@ class BaseKey:
         _pad, _hash = algorithm.split("-", 1)
         if _pad not in VALID_PADDING_FOR_SIGNING:
             raise UnsupportedAlgorithm(f"Invalid padding algorithm: {_pad}")
+        # Ed25519 does not use a padding mode -- the padding "slot" exists only
+        # so the uniform ``<alg>-<hash>`` identifier format survives the
+        # dispatch. Callers must gate on ``_pad == ED25519`` before building a
+        # padding instance.
+        if _pad == ED25519:
+            return None
         return getattr(padding, _pad)
 
     @staticmethod
     def parse_padding_for_encryption(algorithm):
         if algorithm not in VALID_ENCRYPTION_ALGORITHMS:
             raise UnsupportedAlgorithm(f"Invalid encryption algorithm: {algorithm}")
+        # X25519 is key-agreement, not an encryption padding. Callers must
+        # route X25519_HKDF_SHA256 to ``derive_session_key`` before reaching
+        # the padding-dispatch helpers.
+        if algorithm == X25519_HKDF_SHA256:
+            return None
         _pad, _hash = algorithm.split("-", 1)
         if _pad not in VALID_PADDING_FOR_ENCRYPTION:
             raise UnsupportedAlgorithm(f"Invalid padding algorithm: {_pad}")
@@ -321,6 +409,8 @@ class BaseKey:
         _pad, _hash = algorithm.split("-", 1)
         if _hash not in VALID_HASHES:
             raise Exception("Invalid hashing algorithm")
+        if _hash == "NONE":
+            return None
         return getattr(hashes, _hash)
 
     @staticmethod
@@ -329,10 +419,32 @@ class BaseKey:
         # reject SHA1-based RSA OAEP/PKCS1v15 at the library layer the way
         # older versions did. Enforce FIPS policy at salt's boundary so the
         # FIPS-mode contract is honored regardless of the upstream stack.
-        if SHA1 in algorithm and fips_enabled():
+        if f"-{SHA1}" in f"-{algorithm}" and fips_enabled():
             raise UnsupportedAlgorithm(
                 f"Algorithm {algorithm} uses SHA1 which is not allowed in FIPS mode"
             )
+
+    @staticmethod
+    def _build_signing_padding(algorithm):
+        """
+        Return a built ``padding`` instance for the given signing algorithm, or
+        ``None`` for Ed25519 (which bypasses padding).
+
+        PSS requires an ``mgf`` + ``salt_length``; PKCS1v15 takes no args. Keep
+        the construction co-located so the sign/verify call sites stay small.
+        """
+        _pad, _hash = algorithm.split("-", 1)
+        if _pad == ED25519:
+            return None
+        if _pad == PKCS1v15:
+            return padding.PKCS1v15()
+        if _pad == PSS:
+            _hash_cls = getattr(hashes, _hash)
+            return padding.PSS(
+                mgf=padding.MGF1(_hash_cls()),
+                salt_length=padding.PSS.MAX_LENGTH,
+            )
+        raise UnsupportedAlgorithm(f"Unknown signing padding: {_pad}")
 
 
 class PrivateKey(BaseKey):
@@ -344,18 +456,35 @@ class PrivateKey(BaseKey):
             password = None
         try:
             self.key = serialization.load_pem_private_key(key_bytes, password=password)
-        except ValueError:
-            raise InvalidKeyError("Encountered bad RSA private key")
+        except ValueError as exc:
+            raise InvalidKeyError("Encountered bad private key") from exc
         except cryptography.exceptions.UnsupportedAlgorithm:
             raise InvalidKeyError("Unsupported key algorithm")
-        # Lazy cache of the libcrypto-backed X9.31 signer.  ``self.key`` is
-        # immutable after __init__ so the derived signer can be reused for the
-        # lifetime of this instance.  When PrivateKey instances are reused via
-        # the get_rsa_key path-level cache this eliminates repeated PEM
-        # serialization + libcrypto BIO/RSA allocation on every encrypt().
+        # Lazy cache of the libcrypto-backed X9.31 signer. Only materialized
+        # for RSA keys -- Ed25519 goes through cryptography's native sign()
+        # and has no X9.31 analog.
         self._signer = None
 
+    @property
+    def key_type(self):
+        if isinstance(self.key, rsa.RSAPrivateKey):
+            return KEY_TYPE_RSA
+        if isinstance(self.key, ed25519.Ed25519PrivateKey):
+            return KEY_TYPE_ED25519
+        if isinstance(self.key, x25519.X25519PrivateKey):
+            return "x25519"  # ephemeral only -- not a long-term identity type
+        raise InvalidKeyError(f"Unsupported private key class: {type(self.key)}")
+
     def encrypt(self, data):
+        # ``encrypt`` on PrivateKey is Salt's legacy libcrypto-backed X9.31
+        # "sign as encrypt" primitive, used for the auth-reply digest signature
+        # path. Ed25519 does not have an equivalent; callers that need to sign
+        # under an Ed25519 identity must use ``sign(data, ED25519_NONE)``.
+        if self.key_type != KEY_TYPE_RSA:
+            raise UnsupportedAlgorithm(
+                "PrivateKey.encrypt (X9.31 sign) requires an RSA key; "
+                f"got key_type={self.key_type}. Use sign() for non-RSA keys."
+            )
         if self._signer is None:
             pem = self.key.private_bytes(
                 encoding=serialization.Encoding.PEM,
@@ -366,20 +495,44 @@ class PrivateKey(BaseKey):
         return self._signer.sign(data)
 
     def sign(self, data, algorithm=PKCS1v15_SHA1):
-        _padding = self.parse_padding_for_signing(algorithm)
-        _hash = self.parse_hash(algorithm)
+        if algorithm not in VALID_SIGNING_ALGORITHMS:
+            raise UnsupportedAlgorithm(f"Invalid signing algorithm: {algorithm}")
         self._enforce_fips(algorithm)
+        bdata = salt.utils.stringutils.to_bytes(data)
         try:
-            return self.key.sign(
-                salt.utils.stringutils.to_bytes(data), _padding(), _hash()
-            )
+            if algorithm == ED25519_NONE:
+                if self.key_type != KEY_TYPE_ED25519:
+                    raise UnsupportedAlgorithm(
+                        f"Signing with {algorithm} requires an Ed25519 key"
+                    )
+                return self.key.sign(bdata)
+            # RSA path (PKCS1v15 or PSS).
+            if self.key_type != KEY_TYPE_RSA:
+                raise UnsupportedAlgorithm(
+                    f"Signing with {algorithm} requires an RSA key"
+                )
+            _pad = self._build_signing_padding(algorithm)
+            _hash = self.parse_hash(algorithm)
+            return self.key.sign(bdata, _pad, _hash())
         except cryptography.exceptions.UnsupportedAlgorithm:
             raise UnsupportedAlgorithm(f"Unsupported algorithm: {algorithm}")
 
     def decrypt(self, data, algorithm=OAEP_SHA1):
+        if algorithm not in VALID_ENCRYPTION_ALGORITHMS:
+            raise UnsupportedAlgorithm(f"Invalid encryption algorithm: {algorithm}")
+        self._enforce_fips(algorithm)
+        if algorithm == X25519_HKDF_SHA256:
+            # X25519 session-key delivery is key-agreement; it never goes
+            # through PrivateKey.decrypt. Callers must use derive_session_key.
+            raise UnsupportedAlgorithm(
+                "X25519-HKDF-SHA256 uses derive_session_key, not decrypt"
+            )
+        if self.key_type != KEY_TYPE_RSA:
+            raise UnsupportedAlgorithm(
+                f"Decryption with {algorithm} requires an RSA key"
+            )
         _padding = self.parse_padding_for_encryption(algorithm)
         _hash = self.parse_hash(algorithm)
-        self._enforce_fips(algorithm)
         try:
             return self.key.decrypt(
                 data,
@@ -422,21 +575,37 @@ class PublicKey(BaseKey):
         log.debug("Loading public key")
         try:
             self.key = serialization.load_pem_public_key(key_bytes)
-        except ValueError:
-            raise InvalidKeyError("Encountered bad RSA public key")
+        except ValueError as exc:
+            raise InvalidKeyError("Encountered bad public key") from exc
         except cryptography.exceptions.UnsupportedAlgorithm:
             raise InvalidKeyError("Unsupported key algorithm")
-        # Lazy cache of the libcrypto-backed X9.31 verifier.  ``self.key`` is
-        # immutable after __init__ so the derived verifier can be reused for
-        # the lifetime of this instance.  When PublicKey instances are reused
-        # via the from_file() path-level cache this eliminates repeated PEM
-        # serialization + libcrypto BIO/RSA allocation on every decrypt().
+        # Lazy cache of the libcrypto-backed X9.31 verifier (RSA only).
         self._verifier = None
 
+    @property
+    def key_type(self):
+        if isinstance(self.key, rsa.RSAPublicKey):
+            return KEY_TYPE_RSA
+        if isinstance(self.key, ed25519.Ed25519PublicKey):
+            return KEY_TYPE_ED25519
+        if isinstance(self.key, x25519.X25519PublicKey):
+            return "x25519"
+        raise InvalidKeyError(f"Unsupported public key class: {type(self.key)}")
+
     def encrypt(self, data, algorithm=OAEP_SHA1):
+        if algorithm not in VALID_ENCRYPTION_ALGORITHMS:
+            raise UnsupportedAlgorithm(f"Invalid encryption algorithm: {algorithm}")
+        self._enforce_fips(algorithm)
+        if algorithm == X25519_HKDF_SHA256:
+            raise UnsupportedAlgorithm(
+                "X25519-HKDF-SHA256 uses derive_session_key, not encrypt"
+            )
+        if self.key_type != KEY_TYPE_RSA:
+            raise UnsupportedAlgorithm(
+                f"Encryption with {algorithm} requires an RSA key"
+            )
         _padding = self.parse_padding_for_encryption(algorithm)
         _hash = self.parse_hash(algorithm)
-        self._enforce_fips(algorithm)
         if isinstance(data, bytes):
             bdata = data
         else:
@@ -454,20 +623,26 @@ class PublicKey(BaseKey):
             raise UnsupportedAlgorithm(f"Unsupported algorithm: {algorithm}")
 
     def _verify(self, data, signature, algorithm):
-        _padding = self.parse_padding_for_signing(algorithm)
-        _hash = self.parse_hash(algorithm)
-        if SHA1 in algorithm and fips_enabled():
-            # Verification with a SHA1-based algorithm is not allowed in FIPS
-            # mode. Return False rather than raise -- matches cryptography's
-            # historical "silent False" contract for unsupported algorithms.
+        if algorithm not in VALID_SIGNING_ALGORITHMS:
             return False
+        if f"-{SHA1}" in f"-{algorithm}" and fips_enabled():
+            # SHA1-based verification is not allowed in FIPS mode. Return
+            # False (not raise) to match cryptography's historical "silent
+            # False" contract for unsupported algorithms.
+            return False
+        bsig = salt.utils.stringutils.to_bytes(signature)
+        bdata = salt.utils.stringutils.to_bytes(data)
         try:
-            self.key.verify(
-                salt.utils.stringutils.to_bytes(signature),
-                salt.utils.stringutils.to_bytes(data),
-                _padding(),
-                _hash(),
-            )
+            if algorithm == ED25519_NONE:
+                if self.key_type != KEY_TYPE_ED25519:
+                    return False
+                self.key.verify(bsig, bdata)
+                return True
+            if self.key_type != KEY_TYPE_RSA:
+                return False
+            _pad = self._build_signing_padding(algorithm)
+            _hash = self.parse_hash(algorithm)
+            self.key.verify(bsig, bdata, _pad, _hash())
         except cryptography.exceptions.InvalidSignature:
             return False
         except cryptography.exceptions.UnsupportedAlgorithm:
@@ -633,6 +808,56 @@ def verify_signature(pubkey_path, message, signature, algorithm=PKCS1v15_SHA1):
     """
     log.debug("Loading public key")
     return PublicKey.from_file(pubkey_path).verify(message, signature, algorithm)
+
+
+#: HKDF "info" string binding derived AES session keys to the Salt auth
+#: context. Changing this value invalidates all in-flight X25519 sessions.
+_X25519_HKDF_INFO = b"salt-auth v1 X25519-HKDF-SHA256 session-key"
+
+
+def generate_ephemeral_x25519():
+    """
+    Produce a fresh X25519 keypair for one-shot session-key establishment.
+
+    Returns ``(private_key, public_bytes)`` where ``public_bytes`` is the
+    32-byte raw-encoded public key suitable for transport in an auth payload.
+    The caller is responsible for discarding ``private_key`` as soon as the
+    shared secret has been derived.
+    """
+    priv = x25519.X25519PrivateKey.generate()
+    pub_bytes = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return priv, pub_bytes
+
+
+def derive_x25519_session_key(local_priv, peer_pub_bytes, context_bytes, length=32):
+    """
+    Return an AES key derived from an X25519 shared secret via HKDF-SHA256.
+
+    :param local_priv: ``X25519PrivateKey`` held by this peer (ephemeral).
+    :param bytes peer_pub_bytes: 32-byte raw peer public key.
+    :param bytes context_bytes: Additional context mixed into the HKDF salt --
+        typically ``both long-term identity pubs || minion_id || nonce`` so
+        the session key is bound to the identities and the specific auth
+        exchange. Prevents unknown-key-share (UKS) and replay attacks.
+    :param int length: Output key length in bytes (default 32 = AES-256).
+    :return: Derived key bytes.
+    """
+    if not isinstance(local_priv, x25519.X25519PrivateKey):
+        raise UnsupportedAlgorithm(
+            "derive_x25519_session_key requires an X25519 private key"
+        )
+    peer_pub = x25519.X25519PublicKey.from_public_bytes(peer_pub_bytes)
+    shared = local_priv.exchange(peer_pub)
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=length,
+        salt=None,
+        info=_X25519_HKDF_INFO + b"\x00" + context_bytes,
+    )
+    return hkdf.derive(shared)
 
 
 def pwdata_decrypt(rsa_key, pwdata):
