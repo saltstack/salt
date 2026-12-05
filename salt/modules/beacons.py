@@ -764,8 +764,8 @@ def reset(**kwargs):
                         ret["comment"] = "Beacon configuration reset."
                     else:
                         ret["result"] = False
-                        if ret is not None:
-                            ret["comment"] = event_ret["comment"]
+                        if event_ret is not None:
+                            ret["comment"] = event_ret.get("comment", "")
                         else:
                             ret["comment"] = (
                                 "Did not receive the beacon reset event before the"

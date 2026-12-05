@@ -2,6 +2,7 @@ import copy
 import logging
 import os
 import random
+import re
 
 import salt.client.ssh
 import salt.config
@@ -10,6 +11,47 @@ import salt.utils.args
 from salt.exceptions import SaltClientError
 
 log = logging.getLogger(__name__)
+
+_SSH_ALLOWED_OPTIONS = frozenset(
+    {
+        "stricthostkeychecking",
+        "userknownhostsfile",
+        "connecttimeout",
+        "serveraliveinterval",
+        "serveralivecountmax",
+        "ciphers",
+        "macs",
+        "kexalgorithms",
+        "hostkeyalgorithms",
+        "port",
+        "loglevel",
+    }
+)
+
+
+def _is_safe_ssh_option(item):
+    """
+    ssh_options carries raw "-o Key=Value" OpenSSH option strings passed
+    through to the shelled-out ssh/scp command line unescaped. A denylist
+    for one dangerous option name is inherently incomplete (CVE-2026-47811 -
+    LocalCommand, Match exec, IdentityFile, and ProxyJump were all still
+    exploitable); allowlist known-safe option names instead. This also
+    rejects "Match ..." blocks outright, since they have no "=".
+
+    Additionally reject any item containing whitespace or control
+    characters. Downstream ``salt.client.ssh.shell.Shell._ssh_opts``
+    emits each accepted item as ``-o {item}`` and re-tokenizes the
+    joined command with ``shlex.split``; embedded whitespace (space,
+    tab, newline, CR) in an otherwise-allowlisted item smuggles a
+    second ``-o`` directive past this check. A legitimate
+    ``Key=Value`` token contains no whitespace.
+    """
+    if "=" not in item:
+        return False
+    if re.search(r"[\s\x00-\x1f]", item):
+        return False
+    key = item.split("=", 1)[0].strip().lower()
+    return key in _SSH_ALLOWED_OPTIONS
 
 
 class SSHClient:
@@ -96,7 +138,19 @@ class SSHClient:
             if kind is bool or kind is int:
                 sane_kwargs[name] = val
             elif kind is str:
-                if val.find("ProxyCommand") != -1:
+                if name == "ssh_remote_port_forwards":
+                    # No safe subset of remote port-forward specs exists -
+                    # any spec can tunnel into arbitrary internal
+                    # infrastructure. Reject entirely via this (netapi/eauth)
+                    # path; a locally-invoked salt-ssh CLI never calls
+                    # sanitize_kwargs, so this only restricts remote callers
+                    # (CVE-2026-47811).
+                    log.warning(
+                        "Filter unsafe value for kwarg %s: not settable via the API",
+                        name,
+                    )
+                    continue
+                if "proxycommand" in val.lower():
                     log.warning("Filter unsafe value for kwarg %s", name)
                     continue
                 sane_kwargs[name] = val
@@ -104,7 +158,11 @@ class SSHClient:
                 sane_val = []
                 for item in val:
                     # This assumes the values are strings
-                    if item.find("ProxyCommand") != -1:
+                    if name == "ssh_options":
+                        if not _is_safe_ssh_option(item):
+                            log.warning("Filter unsafe value for kwarg %s", name)
+                            continue
+                    elif "proxycommand" in item.lower():
                         log.warning("Filter unsafe value for kwarg %s", name)
                         continue
                     sane_val.append(item)

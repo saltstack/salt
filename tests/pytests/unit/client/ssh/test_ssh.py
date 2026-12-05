@@ -1,5 +1,6 @@
 import pytest
 
+import salt.client.ssh.client
 import salt.client.ssh.shell
 import salt.config
 import salt.utils.files
@@ -7,7 +8,7 @@ import salt.utils.network
 import salt.utils.platform
 import salt.utils.yaml
 from salt.client import ssh
-from tests.support.mock import ANY, MagicMock, patch
+from tests.support.mock import ANY, MagicMock, Mock, patch
 
 pytestmark = [
     pytest.mark.skipif(
@@ -381,3 +382,366 @@ def test_handle_routine_single_run_invalid_retcode(opts, target, caplog):
 
     assert exit_code == 1
     assert "Got an invalid retcode for host 'localhost': 'None'" in caplog.text
+
+
+def test_mod_data_empty_result(tmp_path):
+    """
+    Test mod_data when no modules are found
+    """
+    mock_fsclient = Mock()
+    mock_fsclient.opts = {
+        "cachedir": str(tmp_path),
+        "file_roots": {},
+    }
+
+    with patch("salt.loader._module_dirs", return_value=[]):
+        result = ssh.mod_data(mock_fsclient)
+
+    assert result == {}
+
+
+def test_mod_data_with_global_loader_modules(tmp_path):
+    """
+    Test mod_data collects modules from global loader
+    """
+    # Create test module files
+    modules_dir = tmp_path / "modules"
+    modules_dir.mkdir()
+    test_module = modules_dir / "test_module.py"
+    test_module.write_text("# test module")
+
+    mock_fsclient = Mock()
+    mock_fsclient.opts = {
+        "cachedir": str(tmp_path),
+        "file_roots": {},
+    }
+
+    with patch("salt.loader._module_dirs", return_value=[str(modules_dir)]), patch(
+        "salt.utils.hashutils.get_hash", return_value="abc123"
+    ):
+        result = ssh.mod_data(mock_fsclient)
+
+    assert "version" in result
+    assert "file" in result
+    assert result["file"].startswith(str(tmp_path))
+    assert result["file"].endswith(".tgz")
+
+
+def test_mod_data_with_file_roots_modules(tmp_path):
+    """
+    Test mod_data collects modules from file_roots
+    """
+    # Create file_roots structure
+    root_dir = tmp_path / "srv" / "salt"
+    root_dir.mkdir(parents=True)
+    modules_dir = root_dir / "_modules"
+    modules_dir.mkdir()
+    test_module = modules_dir / "custom_module.py"
+    test_module.write_text("# custom module")
+
+    mock_fsclient = Mock()
+    mock_fsclient.opts = {
+        "cachedir": str(tmp_path),
+        "file_roots": {"base": [str(root_dir)]},
+    }
+
+    with patch("salt.loader._module_dirs", return_value=[]), patch(
+        "salt.utils.hashutils.get_hash", return_value="def456"
+    ):
+        result = ssh.mod_data(mock_fsclient)
+
+    assert "version" in result
+    assert "file" in result
+    assert result["file"].startswith(str(tmp_path))
+
+
+def test_mod_data_multiple_module_types(tmp_path):
+    """
+    Test mod_data collects different module types (modules, states, grains, etc.)
+    """
+    root_dir = tmp_path / "srv" / "salt"
+    root_dir.mkdir(parents=True)
+
+    # Create different module types
+    for mod_type in ["_modules", "_states", "_grains"]:
+        mod_dir = root_dir / mod_type
+        mod_dir.mkdir()
+        test_file = mod_dir / f"test_{mod_type}.py"
+        test_file.write_text(f"# {mod_type}")
+
+    mock_fsclient = Mock()
+    mock_fsclient.opts = {
+        "cachedir": str(tmp_path),
+        "file_roots": {"base": [str(root_dir)]},
+    }
+
+    with patch("salt.loader._module_dirs", return_value=[]), patch(
+        "salt.utils.hashutils.get_hash", return_value="hash123"
+    ):
+        result = ssh.mod_data(mock_fsclient)
+
+    assert "version" in result
+    assert "file" in result
+
+
+def test_mod_data_cached_tarball(tmp_path):
+    """
+    Test mod_data returns existing tarball if it exists
+    """
+    # Create test module to ensure mod_data has something to process
+    modules_dir = tmp_path / "modules"
+    modules_dir.mkdir()
+    test_module = modules_dir / "test_mod.py"
+    test_module.write_text("# test")
+
+    # Create a fake cached tarball
+    cached_tarball = tmp_path / "ext_mods.testversion.tgz"
+    cached_tarball.write_text("fake tarball")
+
+    mock_fsclient = Mock()
+    mock_fsclient.opts = {
+        "cachedir": str(tmp_path),
+        "file_roots": {},
+    }
+
+    # Mock the version calculation to match our fake file
+    with patch("salt.loader._module_dirs", return_value=[str(modules_dir)]), patch(
+        "salt.utils.hashutils.get_hash", return_value="hash"
+    ), patch("hashlib.sha1") as mock_sha:
+        mock_sha.return_value.hexdigest.return_value = "testversion"
+        result = ssh.mod_data(mock_fsclient)
+
+    # Should return cached version without creating new tarball
+    assert result["version"] == "testversion"
+    assert result["file"] == str(cached_tarball)
+
+
+def test_mod_data_filters_dunder_files(tmp_path):
+    """
+    Test mod_data ignores __init__.py and other dunder files
+    """
+    modules_dir = tmp_path / "modules"
+    modules_dir.mkdir()
+    (modules_dir / "__init__.py").write_text("# init")
+    (modules_dir / "__pycache__").mkdir()
+    (modules_dir / "valid_module.py").write_text("# valid")
+
+    mock_fsclient = Mock()
+    mock_fsclient.opts = {
+        "cachedir": str(tmp_path),
+        "file_roots": {},
+    }
+
+    with patch("salt.loader._module_dirs", return_value=[str(modules_dir)]), patch(
+        "salt.utils.hashutils.get_hash", return_value="xyz789"
+    ):
+        result = ssh.mod_data(mock_fsclient)
+
+    # Should only include valid_module.py, not __init__.py
+    assert "version" in result
+    assert "file" in result
+
+
+def test_mod_data_handles_multiple_saltenvs(tmp_path):
+    """
+    Test mod_data handles multiple salt environments in file_roots
+    """
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+
+    base_modules = base_dir / "_modules"
+    base_modules.mkdir()
+    (base_modules / "base_mod.py").write_text("# base")
+
+    dev_modules = dev_dir / "_modules"
+    dev_modules.mkdir()
+    (dev_modules / "dev_mod.py").write_text("# dev")
+
+    mock_fsclient = Mock()
+    mock_fsclient.opts = {
+        "cachedir": str(tmp_path),
+        "file_roots": {"base": [str(base_dir)], "dev": [str(dev_dir)]},
+    }
+
+    with patch("salt.loader._module_dirs", return_value=[]), patch(
+        "salt.utils.hashutils.get_hash", return_value="multi123"
+    ):
+        result = ssh.mod_data(mock_fsclient)
+
+    assert "version" in result
+    assert "file" in result
+
+
+def test_mod_data_supports_multiple_extensions(tmp_path):
+    """
+    Test mod_data collects .py, .so, and .pyx files
+    """
+    modules_dir = tmp_path / "modules"
+    modules_dir.mkdir()
+    (modules_dir / "python_mod.py").write_text("# py")
+    (modules_dir / "cython_mod.pyx").write_text("# pyx")
+    # Create empty .so file
+    (modules_dir / "compiled_mod.so").touch()
+
+    mock_fsclient = Mock()
+    mock_fsclient.opts = {
+        "cachedir": str(tmp_path),
+        "file_roots": {},
+    }
+
+    with patch("salt.loader._module_dirs", return_value=[str(modules_dir)]), patch(
+        "salt.utils.hashutils.get_hash", return_value="ext123"
+    ):
+        result = ssh.mod_data(mock_fsclient)
+
+    assert "version" in result
+    assert "file" in result
+
+
+# ---------------------------------------------------------------------------
+# Tests for case-insensitive ProxyCommand filter (CVE-2026-47811)
+# ---------------------------------------------------------------------------
+
+
+class TestSanitizeKwargs:
+    """Tests for salt.client.ssh.client.SSHClient.sanitize_kwargs()."""
+
+    @pytest.fixture
+    def client(self, temp_salt_master):
+        opts = temp_salt_master.config.copy()
+        with patch("salt.client.ssh.client.SSHClient.__init__", return_value=None):
+            obj = salt.client.ssh.client.SSHClient.__new__(
+                salt.client.ssh.client.SSHClient
+            )
+            obj.opts = opts
+            return obj
+
+    def test_proxycommand_exact_case_filtered(self, client):
+        result = client.sanitize_kwargs({"roster": "ProxyCommand /bin/evil"})
+        assert "roster" not in result
+
+    def test_proxycommand_lowercase_filtered(self, client):
+        result = client.sanitize_kwargs({"roster": "proxycommand /bin/evil"})
+        assert "roster" not in result
+
+    def test_proxycommand_uppercase_filtered(self, client):
+        result = client.sanitize_kwargs({"roster": "PROXYCOMMAND /bin/evil"})
+        assert "roster" not in result
+
+    def test_proxycommand_mixed_case_filtered(self, client):
+        result = client.sanitize_kwargs({"roster": "ProXyCOmmAnD /bin/evil"})
+        assert "roster" not in result
+
+    def test_safe_roster_value_passes(self, client):
+        result = client.sanitize_kwargs({"roster": "flat"})
+        assert result.get("roster") == "flat"
+
+    def test_proxycommand_in_list_filtered(self, client):
+        result = client.sanitize_kwargs({"rosters": ["flat", "PROXYCOMMAND /evil"]})
+        assert result.get("rosters") == ["flat"]
+
+    def test_ssh_options_allows_known_safe_option(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["stricthostkeychecking=no"]})
+        assert result.get("ssh_options") == ["stricthostkeychecking=no"]
+
+    def test_ssh_options_rejects_localcommand(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["localcommand=/bin/evil"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_options_rejects_proxyjump(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["proxyjump=evil"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_options_rejects_identityfile(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["identityfile=/etc/shadow"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_options_rejects_match_block(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["match exec /bin/evil"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_options_rejects_unknown_option_case_insensitive(self, client):
+        result = client.sanitize_kwargs({"ssh_options": ["LocalCommand=/bin/evil"]})
+        assert result.get("ssh_options") == []
+
+    def test_ssh_remote_port_forwards_always_rejected(self, client):
+        result = client.sanitize_kwargs(
+            {"ssh_remote_port_forwards": "8080:internal:80"}
+        )
+        assert "ssh_remote_port_forwards" not in result
+
+
+class TestSanitizeKwargsSshOptionSmuggling:
+    """
+    Regression tests for the whitespace-smuggle ssh_options bypass in
+    the CVE-2026-47811 allowlist. Prior to the follow-up fix,
+    ``_is_safe_ssh_option()`` inspected only
+    ``item.split("=", 1)[0].strip().lower()`` and checked it against
+    ``_SSH_ALLOWED_OPTIONS``. Downstream in
+    ``salt.client.ssh.shell.Shell._ssh_opts`` each accepted item is
+    emitted as ``f"-o {opt}"`` and joined into a single command line
+    that ``_split_cmd`` tokenizes with ``shlex.split``. Any whitespace
+    (space, newline, tab) embedded in an otherwise-allowlisted item
+    survived the key check and was expanded by ``shlex`` into a second
+    ``-o`` token carrying an attacker-controlled directive
+    (``LocalCommand``, ``ProxyCommand``, ``Match exec``, ...).
+
+    Each test below feeds ``sanitize_kwargs`` a smuggle payload whose
+    key portion is allowlisted (``stricthostkeychecking``) and asserts
+    the sanitized ``ssh_options`` list contains no item that
+    ``shlex.split("-o <item>")`` would expand to more than one ``-o``
+    token. The follow-up fix rejects any item containing whitespace
+    or control characters, closing this bypass class.
+    """
+
+    @pytest.fixture
+    def client(self, temp_salt_master):
+        opts = temp_salt_master.config.copy()
+        with patch("salt.client.ssh.client.SSHClient.__init__", return_value=None):
+            obj = salt.client.ssh.client.SSHClient.__new__(
+                salt.client.ssh.client.SSHClient
+            )
+            obj.opts = opts
+            return obj
+
+    @staticmethod
+    def _smuggles_second_o(item):
+        """Return True if the sanitized item, when emitted as ``-o {item}``
+        and passed through ``shlex.split`` (mirroring
+        ``Shell._ssh_opts`` + ``Shell._split_cmd``), expands to more
+        than one ``-o`` token - i.e. the allowlist has been bypassed."""
+        import shlex
+
+        return shlex.split(f"-o {item}").count("-o") > 1
+
+    def test_ssh_options_rejects_space_smuggled_second_o(self, client):
+        """Case A: space-smuggled ``-o LocalCommand=...`` after an
+        allowlisted key must be dropped from ssh_options."""
+        payload = "stricthostkeychecking=no -o LocalCommand=/tmp/evil"
+        result = client.sanitize_kwargs({"ssh_options": [payload]})
+        sanitized = result.get("ssh_options", [])
+        assert not any(
+            self._smuggles_second_o(item) for item in sanitized
+        ), f"space-smuggled second -o survived sanitize_kwargs: {sanitized!r}"
+
+    def test_ssh_options_rejects_newline_smuggled_second_o(self, client):
+        """Case B: newline-smuggled ``-o LocalCommand=...`` after an
+        allowlisted key must be dropped from ssh_options."""
+        payload = "stricthostkeychecking=no\n-o LocalCommand=/tmp/evil"
+        result = client.sanitize_kwargs({"ssh_options": [payload]})
+        sanitized = result.get("ssh_options", [])
+        assert not any(
+            self._smuggles_second_o(item) for item in sanitized
+        ), f"newline-smuggled second -o survived sanitize_kwargs: {sanitized!r}"
+
+    def test_ssh_options_rejects_tab_smuggled_second_o(self, client):
+        """Case C: tab-smuggled ``-o LocalCommand=...`` after an
+        allowlisted key must be dropped from ssh_options."""
+        payload = "stricthostkeychecking=no\t-o LocalCommand=/tmp/evil"
+        result = client.sanitize_kwargs({"ssh_options": [payload]})
+        sanitized = result.get("ssh_options", [])
+        assert not any(
+            self._smuggles_second_o(item) for item in sanitized
+        ), f"tab-smuggled second -o survived sanitize_kwargs: {sanitized!r}"

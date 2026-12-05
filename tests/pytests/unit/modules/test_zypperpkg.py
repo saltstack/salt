@@ -26,6 +26,64 @@ def configure_loader_modules():
     }
 
 
+def test_install_sources_verifies_gpg_signature():
+    """
+    Tests that pkg.install with sources verifies the GPG signature of each
+    local RPM (via lowpkg.verify_signature) when skip_verify is False, excludes any
+    package that fails verification from the install command, and raises
+    CommandExecutionError.
+    """
+    parse_targets = MagicMock(return_value=(["/tmp/good.rpm", "/tmp/bad.rpm"], "file"))
+    checksum = MagicMock(return_value={"/tmp/good.rpm": True, "/tmp/bad.rpm": False})
+    zypper_mock = MagicMock()
+    zypper_mock.return_value.call = MagicMock(return_value="")
+    with patch.object(zypper, "list_pkgs", MagicMock(return_value={})), patch(
+        "salt.modules.zypperpkg.__zypper__", zypper_mock
+    ), patch.dict(
+        zypper.__salt__,
+        {
+            "pkg_resource.parse_targets": parse_targets,
+            "lowpkg.verify_signature": checksum,
+        },
+    ):
+        with pytest.raises(CommandExecutionError):
+            zypper.install(sources=[{"good": "/tmp/good.rpm"}, {"bad": "/tmp/bad.rpm"}])
+
+        checksum.assert_called_once_with("/tmp/good.rpm", "/tmp/bad.rpm", root=None)
+        installed_cmd = zypper_mock.return_value.call.call_args[0]
+        assert "/tmp/good.rpm" in installed_cmd
+        assert "/tmp/bad.rpm" not in installed_cmd
+
+
+def test_install_sources_skip_verify_bypasses_gpg_check():
+    """
+    Tests that pkg.install with sources and skip_verify=True does not call
+    lowpkg.verify_signature and installs all sources normally.
+    """
+    parse_targets = MagicMock(return_value=(["/tmp/good.rpm", "/tmp/bad.rpm"], "file"))
+    checksum = MagicMock()
+    zypper_mock = MagicMock()
+    zypper_mock.return_value.call = MagicMock(return_value="")
+    with patch.object(zypper, "list_pkgs", MagicMock(return_value={})), patch(
+        "salt.modules.zypperpkg.__zypper__", zypper_mock
+    ), patch.dict(
+        zypper.__salt__,
+        {
+            "pkg_resource.parse_targets": parse_targets,
+            "lowpkg.verify_signature": checksum,
+        },
+    ):
+        zypper.install(
+            sources=[{"good": "/tmp/good.rpm"}, {"bad": "/tmp/bad.rpm"}],
+            skip_verify=True,
+        )
+
+        checksum.assert_not_called()
+        installed_cmd = zypper_mock.return_value.call.call_args[0]
+        assert "/tmp/good.rpm" in installed_cmd
+        assert "/tmp/bad.rpm" in installed_cmd
+
+
 def test_list_pkgs_no_context():
     """
     Test packages listing.

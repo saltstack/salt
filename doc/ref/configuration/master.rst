@@ -707,6 +707,36 @@ Cache subsystem module to use for minion data cache.
 
     cache: consul
 
+.. conf_master:: cache_runner_allow_minions_bank
+
+``cache_runner_allow_minions_bank``
+------------------------------------
+
+Default: ``False``
+
+.. versionadded:: 3006.28
+
+The ``minions``, ``minions_pre``, ``minions_rejected``, and ``minions_denied``
+cache banks hold grains, pillar (often containing secrets), and mine data for
+every minion, plus key-management state. By default the ``cache`` runner
+(``runner.cache.list_``/``fetch``/``store``/``flush``) refuses to operate on
+these banks, since the master never needs to reach them this way itself.
+
+**This is a breaking change** for anyone currently using
+``salt-run cache.fetch``/``cache.flush`` directly against minion data (e.g. to
+inspect a minion's cached grains, or to purge a decommissioned minion's
+cache). If you rely on this, set this option to ``True`` to restore the
+previous behavior:
+
+.. code-block:: yaml
+
+    cache_runner_allow_minions_bank: True
+
+The ``tokens`` bank (eauth bearer tokens) has no equivalent override -- it is
+always blocked, since there is no legitimate reason to access it via this
+runner. Use ``runner.auth.list_tokens``/``runner.auth.del_token`` to manage
+tokens instead.
+
 .. conf_master:: memcache_expire_seconds
 
 ``memcache_expire_seconds``
@@ -2011,6 +2041,63 @@ the same module used for external authentication.
 .. code-block:: yaml
 
     eauth_acl_module: django
+
+.. conf_master:: events_insecure_auth
+
+``events_insecure_auth``
+------------------------
+
+.. versionadded:: 3006.28
+
+Default: ``False``
+
+.. note::
+    **Breaking change:** prior to 3006.28, any valid, non-expired eauth
+    token could subscribe to the salt-api event stream (``/events``,
+    websocket endpoints) regardless of ACL. ``external_auth`` accounts now
+    require ``@events`` in their ACL to access the event stream. Setting
+    ``events_insecure_auth: True`` restores the previous (insecure)
+    behavior -- any valid token may subscribe, regardless of ACL -- as a
+    temporary migration aid while you update affected accounts' ACLs. This
+    reintroduces the original vulnerability and should not be left set
+    long-term.
+
+.. code-block:: yaml
+
+    events_insecure_auth: True
+
+.. conf_master:: queue_runner_allowlist
+
+``queue_runner_allowlist``
+--------------------------
+
+.. versionadded:: 3006.28
+
+Default: ``[]``
+
+List of ``module.function`` runner names that :py:func:`queue.process_runner
+<salt.runners.queue.process_runner>` is permitted to dispatch. Any queued job
+whose function name is not on this list is rejected and logged instead of
+being executed.
+
+.. note::
+    **Breaking change:** prior to 3006.28, ``process_runner`` would dispatch
+    any syntactically-valid queued function name, regardless of this option.
+    This allowed a confused-deputy privilege escalation (CVE-2026-47817): any
+    principal permitted to call ``queue.insert_runner`` could queue an
+    arbitrary runner call to be executed later with the master's full
+    privileges. ``queue_runner_allowlist`` is now required -- with it unset
+    (the default), ``process_runner`` dispatches nothing. Only add functions
+    here that are safe to trigger with attacker-influenced ``args``/
+    ``kwargs`` from any caller permitted to insert into the queue; the
+    allowlist restricts which functions can be queued, it does not
+    re-authorize the original caller against that function's own ACL.
+
+.. code-block:: yaml
+
+    queue_runner_allowlist:
+      - test.stdout_print
+      - event.send
 
 .. conf_master:: file_recv
 
