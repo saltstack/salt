@@ -16,6 +16,18 @@ follow the same shape under ``saltext.<ext>.resources.<rtype>``.
     dummy
     ssh
 
+Common cross-type modules:
+
+.. toctree::
+    :maxdepth: 1
+
+    salt.resources.modules.grains
+    salt.resources.modules.saltutil
+    salt.resources.modules.state
+    salt.resources.modules.sys
+    salt.resources.modules.test
+    salt.resources.states.grains
+
 Per-type submodules:
 
 .. toctree::
