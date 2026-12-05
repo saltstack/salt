@@ -321,9 +321,11 @@ class AllEventsHandler(
         log.debug("In the websocket get method")
 
         self.token = token
-        # close the connection, if not authenticated
-        if not self.application.auth.get_tok(token):
-            log.debug("Refusing websocket connection, bad token!")
+        # close the connection, if not authenticated or not authorized
+        if not salt.netapi.check_events_access(self.application.opts, token):
+            log.debug(
+                "Refusing websocket connection, bad token or no @events permission!"
+            )
             self.send_error(401)
             return
         super().get(token)

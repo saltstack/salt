@@ -81,6 +81,11 @@ def pillar_caching_salt_master(salt_factories, pillar_state_tree):
             "url": "http://127.0.0.1:8200",
         },
         "minion_data_cache": True,
+        # This test suite inspects the minion data cache directly via
+        # `cache.fetch minions/<id> data` to verify pillar caching behavior.
+        # That bank is blocked by default (CVE-2026-47805); opt in here since
+        # this is the master's own tooling, not an untrusted caller.
+        "cache_runner_allow_minions_bank": True,
     }
     config_overrides = {
         "fips_mode": FIPS_TESTRUN,
