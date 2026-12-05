@@ -55,6 +55,20 @@ BASE_MAPPING = {
 NON_CLUSTERED_MASTER_KEYS = []
 
 
+def _valid_listed_id(name):
+    """
+    Cheap stand-in for valid_id() on a name read back from a directory listing.
+
+    valid_id() and clean_path() resolve every path component with lstat.
+    Doing that per entry made list_all() dominate master CPU once there are
+    many minions (#71012). A name yielded by os.listdir/os.scandir is never
+    "." or ".." and never contains os.sep, so it can't escape its directory
+    and the realpath part of valid_id() is redundant. The character check is
+    kept so names valid_id() rejects (e.g. a backslash on POSIX) still are.
+    """
+    return not any(c in name for c in ("/", "\\", "\0"))
+
+
 # we explicitly override cache dir to point to pki here
 def init_kwargs(kwargs):
     """
@@ -356,9 +370,12 @@ def list_(bank, cachedir, **kwargs):
 
             keyfile = Path(cachedir, base, item)
 
+            # realpath=False: the path is built from a listing of cachedir, so
+            # a lexical check is enough, and it lets a key directory be a
+            # symlink to elsewhere (#68178).
             if (
-                bank in ["keys", "denied_keys"] and not valid_id(__opts__, item)
-            ) or not clean_path(cachedir, str(keyfile), subdir=True):
+                bank in ["keys", "denied_keys"] and not _valid_listed_id(item)
+            ) or not clean_path(cachedir, str(keyfile), subdir=True, realpath=False):
                 log.error("saw invalid id %s, discarding", item)
                 continue
 
@@ -401,9 +418,12 @@ def list_all(bank, cachedir, include_data=False, **kwargs):
                             continue
                         if entry.name.startswith("."):
                             continue
-                        if not valid_id(__opts__, entry.name):
+                        if not _valid_listed_id(entry.name):
                             continue
-                        if not clean_path(cachedir, entry.path, subdir=True):
+                        # realpath=False for the same reason as in list_().
+                        if not clean_path(
+                            cachedir, entry.path, subdir=True, realpath=False
+                        ):
                             continue
 
                         if include_data:
@@ -432,9 +452,12 @@ def list_all(bank, cachedir, include_data=False, **kwargs):
                     for entry in it:
                         if not entry.is_file() or entry.is_symlink():
                             continue
-                        if not valid_id(__opts__, entry.name):
+                        if not _valid_listed_id(entry.name):
                             continue
-                        if not clean_path(cachedir, entry.path, subdir=True):
+                        # realpath=False for the same reason as in list_().
+                        if not clean_path(
+                            cachedir, entry.path, subdir=True, realpath=False
+                        ):
                             continue
 
                         try:
