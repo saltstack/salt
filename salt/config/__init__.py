@@ -1296,6 +1296,11 @@ VALID_OPTS = immutabletypes.freeze(
         "publish_signing_algorithm": str,
         # RSA encryption used for cluster peer-to-peer messages
         "cluster_encryption_algorithm": str,
+        # Long-term identity key family: "rsa" (default, 3008.x stable) or
+        # "ed25519" (opt-in). Must match on master and minion. Changing this
+        # on an already-deployed master requires regenerating keys and
+        # redistributing master.pub to all minions.
+        "key_type": str,
         # the cache driver to be used to manage keys for both minion and master
         "keys.cache_driver": (type(None), str),
         "request_server_ttl": int,
@@ -1650,6 +1655,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "features": {},
         "encryption_algorithm": "OAEP-SHA1",
         "signing_algorithm": "PKCS1v15-SHA1",
+        "key_type": "rsa",
         "keys.cache_driver": "localfs_key",
         "pillar.cache_driver": None,
         "tracing": {
@@ -2162,6 +2168,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "features": {},
         "publish_signing_algorithm": "PKCS1v15-SHA1",
         "cluster_encryption_algorithm": "OAEP-SHA1",
+        "key_type": "rsa",
         "keys.cache_driver": "localfs_key",
         "request_server_aes_session": 0,
         "request_server_ttl": 0,
@@ -4543,6 +4550,23 @@ def apply_minion_config(
         raise salt.exceptions.SaltConfigurationError(
             f"The signging algorithm '{opts['signing_algorithm']}' is not valid. "
             f"Please specify one of {','.join(salt.crypt.VALID_SIGNING_ALGORITHMS)}."
+        )
+    if opts.get("key_type", "rsa") not in salt.crypt.VALID_KEY_TYPES:
+        raise salt.exceptions.SaltConfigurationError(
+            f"The key_type '{opts['key_type']}' is not valid. "
+            f"Please specify one of {','.join(salt.crypt.VALID_KEY_TYPES)}."
+        )
+    # Cross-check: Ed25519 identity keys cannot sign using RSA padding modes,
+    # and RSA keys cannot sign using Ed25519-NONE. Catch misconfiguration at
+    # config-load rather than at first-auth failure.
+    _key_type = opts.get("key_type", "rsa")
+    if _key_type == "ed25519" and opts["signing_algorithm"] != salt.crypt.ED25519_NONE:
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type=ed25519 requires signing_algorithm={salt.crypt.ED25519_NONE}"
+        )
+    if _key_type == "rsa" and opts["signing_algorithm"] == salt.crypt.ED25519_NONE:
+        raise salt.exceptions.SaltConfigurationError(
+            f"signing_algorithm={salt.crypt.ED25519_NONE} requires key_type=ed25519"
         )
 
     # Store original `cachedir` value, before overriding,
