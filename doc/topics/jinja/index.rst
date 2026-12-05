@@ -2242,7 +2242,17 @@ Returns:
 
 .. versionadded:: 2017.7.0
 
-Joins absolute paths.
+.. versionchanged:: 3006.31,3008.6
+
+    Leading ``..`` components are removed from every argument after the
+    first, so the result always stays below the first argument. Before,
+    ``'/srv/app/cron' | path_join('../data')`` returned ``/srv/app/data``. It
+    now returns ``/srv/app/cron/data``. This is part of the fix for
+    CVE-2026-47799.
+
+Joins absolute paths. Each argument after the first is normalized, then any
+leading ``/`` and ``..`` components are removed from it before it is joined.
+To build a path that goes up a level, put the ``..`` in the first argument.
 
 Example:
 
@@ -2255,6 +2265,18 @@ Returns:
 .. code-block:: text
 
   /etc/salt/pillar/device1.sls
+
+Going up a level:
+
+.. code-block:: jinja
+
+  {{ '/srv/app/cron/..' | path_join('data') }}
+
+Returns:
+
+.. code-block:: text
+
+  /srv/app/data
 
 
 .. jinja_ref:: which
