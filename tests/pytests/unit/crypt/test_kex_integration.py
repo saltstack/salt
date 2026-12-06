@@ -23,6 +23,16 @@ pytest.importorskip("cryptography")
 
 import salt.crypt as crypt
 
+# Every test in this module drives an X25519-based KEX round-trip. Whether
+# X25519 is actually available depends on the OpenSSL + FIPS provider
+# combo (OpenSSL 3.5's FIPS module covers it; older ones don't). Probe
+# at module scope so the suite skips only when the environment can't
+# support it, regardless of the FIPS flag.
+pytestmark = pytest.mark.skipif(
+    not crypt.x25519_available(),
+    reason="X25519 unavailable in the underlying OpenSSL (likely an older FIPS provider)",
+)
+
 
 def _make_pki_dir(tmp_path):
     pki = tmp_path / "pki"
