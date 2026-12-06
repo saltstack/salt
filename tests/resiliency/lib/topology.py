@@ -340,6 +340,13 @@ class Topology:
         # quiet the pgroup around the AFTER sample in
         # :py:meth:`assert_reconnect`.
         self._workload_pgid: int | None = None
+        # Reference count for nested pause/resume calls.  Needed because
+        # :py:meth:`assert_reconnect` pauses twice (settle sample +
+        # leak-reprobe) and MUST stay paused across both -- without a
+        # depth counter, resuming after the first pause lets a workload
+        # publish land in the gap, show up as "retention" during the
+        # reprobe window.  Observed on CI 47601405413.
+        self._workload_pause_depth: int = 0
 
     # ------------------------------------------------------------------
     # Workload pgroup tracking (for sampling settle)
@@ -365,13 +372,32 @@ class Topology:
     def pause_workload(self) -> None:
         """SIGSTOP the registered workload pgroup, if any.
 
-        No-op when no workload is registered (null-fault / baseline
-        tests that don't take the ``workload`` fixture).  Swallows
+        Reference-counted: nested pause/resume pairs nest correctly --
+        only the OUTERMOST ``resume_workload`` actually SIGCONTs, so
+        two nested ``pause_workload()`` + two ``resume_workload()``
+        calls leave the pgroup paused across the inner window.  This
+        matters for :py:meth:`assert_reconnect` which pauses once for
+        the settle sample AND once for the leak-reprobe -- the
+        pgroup must stay paused across the whole leak-detection
+        window, otherwise a workload publish in the gap lands on the
+        minion and shows up as "retention" during the reprobe.  See
+        CI 47601405413 for the saltop_cache_corruption /
+        orch_restart_docker_bridge_iface_down trips that motivated
+        this change.
+
+        No-op (still increments depth) when no workload is registered
+        so ``resume_workload`` sees a consistent counter.  Swallows
         ``ProcessLookupError`` so a workload that has already exited
-        (e.g. mid-teardown race) is harmless.
+        (mid-teardown race) is harmless.
         """
+        self._workload_pause_depth += 1
         pgid = self._workload_pgid
         if pgid is None:
+            return
+        if self._workload_pause_depth > 1:
+            # Already paused by an outer caller; SIGSTOP on a stopped
+            # pgroup is a kernel no-op but we skip it here to keep the
+            # intent explicit.
             return
         try:
             os.killpg(pgid, signal.SIGSTOP)
@@ -384,10 +410,17 @@ class Topology:
     def resume_workload(self) -> None:
         """SIGCONT the registered workload pgroup, if any.
 
-        Safe to call unconditionally after :py:meth:`pause_workload`.
+        Reference-counted (see :py:meth:`pause_workload`): only sends
+        SIGCONT when the depth drops back to zero, so nested pauses
+        stay paused until the outermost caller releases.
         """
+        if self._workload_pause_depth > 0:
+            self._workload_pause_depth -= 1
         pgid = self._workload_pgid
         if pgid is None:
+            return
+        if self._workload_pause_depth > 0:
+            # Inner caller resuming; outer pause still owns the pgroup.
             return
         try:
             os.killpg(pgid, signal.SIGCONT)
@@ -1199,6 +1232,21 @@ class Topology:
                 # 200-3000 KB/min on workload-driven minions even
                 # though no fault leak existed.  ``pause_workload``
                 # is a no-op for tests that don't take the fixture.
+                #
+                # OUTER pause spans the ENTIRE leak-detection window
+                # (settle sample + any reprobe).  The reference-counted
+                # pause/resume pair means the inner pauses nest and
+                # the outermost resume (just before ``return`` below)
+                # is what actually SIGCONTs the pgroup.  Without this
+                # outer wrap, a workload publish that lands between the
+                # settle resume and the reprobe pause processes through
+                # the reprobe window and shows up as ~4000-5000 KB/min
+                # drift with ``fd_delta=0`` (sockets closing).  CI
+                # 47601405413 tripped on this for
+                # ``saltop_cache_corruption`` (single-fast, 9208 KB
+                # drift) and ``orch_restart_docker_bridge_iface_down``
+                # (mm-failover-fast, 6236 KB drift).
+                self.pause_workload()
                 self.pause_workload()
                 try:
                     if SAMPLE_SETTLE_SEC > 0:
@@ -1431,6 +1479,12 @@ class Topology:
                     fault_seconds=fault_sec,
                     notes=notes,
                 )
+                # Outer resume matched to the pause before the settle
+                # sample above.  pytest.fail paths in the leak-trip
+                # branch exit via exception -- the workload fixture's
+                # teardown handles the cleanup for those (SIGKILL
+                # overrides SIGSTOP), so a dangling pause is harmless.
+                self.resume_workload()
                 return
 
             time.sleep(5)
