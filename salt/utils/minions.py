@@ -1035,6 +1035,21 @@ class CkMinions:
         """
         return self.spec_check(auth_list, fun, args, "runner")
 
+    def events_check(self, auth_list):
+        """
+        Check whether the user has permission to access the event stream.
+        """
+        if not auth_list:
+            return False
+        for ind in auth_list:
+            if isinstance(ind, str) and ind == "@events":
+                return True
+            if isinstance(ind, dict) and len(ind) == 1:
+                valid = next(iter(ind.keys()))
+                if valid == "@events":
+                    return True
+        return False
+
     def spec_check(self, auth_list, fun, args, form):
         """
         Check special API permissions

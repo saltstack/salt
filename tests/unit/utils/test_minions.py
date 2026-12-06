@@ -254,6 +254,13 @@ class CkMinionsTestCase(TestCase):
         ret = self.ckminions.spec_check(auth_list, "jobs.active", {}, "runner")
         self.assertFalse(ret)
 
+    def test_events_check(self):
+        self.assertTrue(self.ckminions.events_check(["@events"]))
+        self.assertTrue(self.ckminions.events_check([{"@events": ".*"}]))
+        self.assertFalse(self.ckminions.events_check(["test.*"]))
+        self.assertFalse(self.ckminions.events_check(["@runner"]))
+        self.assertFalse(self.ckminions.events_check([]))
+
     @patch(
         "salt.utils.minions.CkMinions._pki_minions",
         MagicMock(return_value=["alpha", "beta", "gamma"]),

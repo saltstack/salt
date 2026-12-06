@@ -243,6 +243,48 @@ cookie. The latter is far more convenient for clients that support cookies.
 
 .. seealso:: You can bypass the session handling via the :py:class:`Run` URL.
 
+CORS
+----
+
+Cross-origin requests are controlled by the ``cors_origin`` api option. It
+is unset by default, meaning only same-origin requests get a permissive
+response; other origins get ``Access-Control-Allow-Origin: *`` with no
+``Access-Control-Allow-Credentials`` header.
+
+That default is safe for clients using the :mailheader:`X-Auth-Token`
+header (see Authentication above) -- those never send credentials
+cross-origin, so they are unaffected by ``cors_origin`` entirely and need
+no configuration here.
+
+If a browser-based client instead relies on the session **cookie** across
+origins (i.e. it sends `credentials: 'include'` or similar), the
+originating page's origin must be explicitly allowlisted, or the browser
+will refuse to expose the response to that page's JavaScript:
+
+.. code-block:: yaml
+
+    rest_cherrypy:
+      cors_origin:
+        - https://salt.yourcompany.com
+
+You can allow any origin (without granting credentials, since the CORS
+spec forbids combining a wildcard origin with credentials) by setting
+``cors_origin`` to ``*``, matching the convention used by ``rest_tornado``:
+
+.. code-block:: yaml
+
+    rest_cherrypy:
+      cors_origin: '*'
+
+.. versionchanged:: 3006.28
+    Prior to 3006.28, any origin was reflected in
+    ``Access-Control-Allow-Origin`` alongside ``Access-Control-Allow-
+    Credentials: true`` unconditionally, allowing any website to read
+    authenticated salt-api responses via a logged-in user's browser
+    session (CVE-2026-47810). There is no option to restore that
+    behavior; switch to :mailheader:`X-Auth-Token` header authentication
+    or configure ``cors_origin`` as shown above.
+
 Usage
 -----
 
@@ -591,7 +633,6 @@ import logging
 import os
 import signal
 import tarfile
-import time
 from collections.abc import Iterator, Mapping
 from multiprocessing import Pipe, Process
 from urllib.parse import parse_qsl
@@ -791,14 +832,39 @@ def cors_tool():
     Add CORS headers to each response. If the request is a CORS preflight
     request swap out the default handler with a simple, single-purpose handler
     that verifies the request and provides a valid CORS response.
+
+    Only origins listed in the ``cors_origin`` api option are reflected in the
+    ``Access-Control-Allow-Origin`` header.  Reflecting arbitrary origins while
+    also sending ``Access-Control-Allow-Credentials: true`` would allow CSRF
+    attacks from any origin.
     """
     req_head = cherrypy.request.headers
     resp_head = cherrypy.response.headers
 
-    # Always set response headers necessary for 'simple' CORS.
-    resp_head["Access-Control-Allow-Origin"] = req_head.get("Origin", "*")
+    origin = req_head.get("Origin", "")
+    apiopts = cherrypy.config.get("apiopts", {})
+    allowed_origins = apiopts.get("cors_origin", [])
+    if isinstance(allowed_origins, str):
+        allowed_origins = [allowed_origins]
+
+    if "*" in allowed_origins:
+        # Explicit wildcard (matching rest_tornado's cors_origin
+        # convention): allow any origin, but never combine with
+        # credentials -- per the CORS spec, wildcard ACAO and
+        # Allow-Credentials cannot be combined, and doing so here would
+        # reintroduce CVE-2026-47810 for every origin instead of just
+        # unlisted ones.
+        resp_head["Access-Control-Allow-Origin"] = "*"
+    elif origin and origin in allowed_origins:
+        # Reflect exact origin and allow credentials only for trusted origins.
+        resp_head["Access-Control-Allow-Origin"] = origin
+        resp_head["Access-Control-Allow-Credentials"] = "true"
+    else:
+        # Unknown origin: no credentials, wildcard only (credentials require
+        # a specific ACAO value, so omit Allow-Credentials here).
+        resp_head["Access-Control-Allow-Origin"] = "*"
+
     resp_head["Access-Control-Expose-Headers"] = "GET, POST"
-    resp_head["Access-Control-Allow-Credentials"] = "true"
 
     # Non-simple CORS preflight request; short-circuit the normal handler.
     if cherrypy.request.method == "OPTIONS":
@@ -825,9 +891,10 @@ def cors_tool():
         # CORS requests should short-circuit the other tools.
         cherrypy.serving.request.handler = None
 
-        # Needed to avoid the auth_tool check.
-        if cherrypy.request.config.get("tools.sessions.on", False):
-            cherrypy.session["token"] = True
+        # Do NOT grant a session token here.  Previously this set
+        # cherrypy.session["token"] = True to bypass salt_auth_tool, which
+        # allowed any unauthenticated OPTIONS request to obtain an authed
+        # session (CVE-2026-47810).
         return True
 
 
@@ -2215,40 +2282,20 @@ class Events:
 
     def __init__(self):
         self.opts = cherrypy.config["saltopts"]
-        self.resolver = salt.auth.Resolver(self.opts)
 
     def _is_valid_token(self, auth_token):
         """
-        Check if this is a valid salt-api token or valid Salt token
+        Check if this is a valid salt-api token or valid Salt token with
+        permission to access the event stream.
 
         salt-api tokens are regular session tokens that tie back to a real Salt
         token. Salt tokens are tokens generated by Salt's eauth system.
 
         :return bool: True if valid, False if not valid.
         """
-        # Make sure that auth token is hex. If it's None, or something other
-        # than hex, this will raise a ValueError.
-        try:
-            int(auth_token, 16)
-        except (TypeError, ValueError):
-            return False
-
-        # First check if the given token is in our session table; if so it's a
-        # salt-api token and we need to get the Salt token from there.
-        orig_session, _ = cherrypy.session.cache.get(auth_token, ({}, None))
-        # If it's not in the session table, assume it's a regular Salt token.
-        salt_token = orig_session.get("token", auth_token)
-
-        # The eauth system does not currently support perms for the event
-        # stream, so we're just checking if the token exists not if the token
-        # allows access.
-        if salt_token:
-            # We want to at least make sure that the token isn't expired yet.
-            resolved_tkn = self.resolver.get_token(salt_token)
-            if resolved_tkn and resolved_tkn.get("expire", 0) > time.time():
-                return True
-
-        return False
+        return salt.netapi.check_events_access(
+            self.opts, auth_token, session_cache=cherrypy.session.cache
+        )
 
     def GET(self, **kwargs):
         r"""
@@ -2591,8 +2638,10 @@ class WebsocketEndpoint:
         else:
             salt_token = cherrypy.session.get("token")
 
-        # Manually verify the token
+        # Manually verify the token and event stream permission
         if not salt_token or not self.auth.get_tok(salt_token):
+            raise cherrypy.HTTPError(401)
+        if not salt.netapi.check_events_access(self.opts, salt_token):
             raise cherrypy.HTTPError(401)
 
         # Release the session lock before starting the long-running response

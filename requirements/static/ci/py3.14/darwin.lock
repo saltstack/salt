@@ -254,7 +254,7 @@ mdurl==0.1.2
     # via
     #   -c requirements/static/pkg/py3.14/darwin.lock
     #   markdown-it-py
-mercurial==7.2.3
+mercurial==7.2.6
     # via -r requirements/static/ci/darwin.txt
 mock==5.2.0
     # via -r requirements/pytest.txt
