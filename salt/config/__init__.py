@@ -4567,6 +4567,18 @@ def apply_minion_config(
         raise salt.exceptions.SaltConfigurationError(
             f"signing_algorithm={salt.crypt.ED25519_NONE} requires key_type=ed25519"
         )
+    # Ed25519 identity requires the KEX auth path. The legacy RSA-OAEP
+    # session-key wrap + X9.31 auth-reply digest signature are RSA-specific
+    # and cannot accommodate an Ed25519 identity. Catch at config load so
+    # operators aren't surprised by an opaque first-auth failure.
+    if (
+        _key_type == "ed25519"
+        and opts["encryption_algorithm"] not in salt.crypt.KEX_ALGORITHMS
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type=ed25519 requires encryption_algorithm to be one of "
+            f"{list(salt.crypt.KEX_ALGORITHMS)}"
+        )
 
     # Store original `cachedir` value, before overriding,
     # to make overriding more accurate.
