@@ -359,6 +359,26 @@ def test_kex_minion_ephemeral_sig_proof_of_possession():
     )
 
 
+def test_key_type_ed25519_blocks_ed25519_through_rsa_signing_path():
+    """
+    Config-time regression: ed25519 identity + RSA-OAEP session wrap is an
+    unsupportable combination because the auth-reply X9.31 digest signature
+    path cannot sign under an Ed25519 key. The config validator rejects
+    this at load time rather than at first-auth. See apply_minion_config.
+    """
+    from salt.config import apply_minion_config
+    from salt.exceptions import SaltConfigurationError
+
+    with pytest.raises(SaltConfigurationError, match="requires encryption_algorithm"):
+        apply_minion_config(
+            {
+                "key_type": "ed25519",
+                "signing_algorithm": salt.crypt.ED25519_NONE,
+                "encryption_algorithm": salt.crypt.OAEP_SHA256,
+            }
+        )
+
+
 def test_signing_algorithm_catalog_includes_new_ids():
     for alg in (
         salt.crypt.PKCS1v15_SHA256,
