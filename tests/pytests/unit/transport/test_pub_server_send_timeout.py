@@ -218,16 +218,26 @@ async def _timeout_then_late_failure():
     write_future = tornado.concurrent.Future()
 
     class _SlowStream:
+        # Hold ``write_future`` on the instance (not as a class-level
+        # ``write`` default argument) so that releasing the stream
+        # instance actually releases the strong reference to the
+        # future.  A class-level default would survive until the
+        # whole ``_SlowStream`` class is reaped, which only happens
+        # when the enclosing function returns -- far too late for the
+        # ``__del__``-based detection below.
+        def __init__(self, wf):
+            self._wf = wf
+
         def closed(self):
             return False
 
-        def write(self, data, _wf=write_future):
-            return _wf
+        def write(self, data):
+            return self._wf
 
     loop = asyncio.get_running_loop()
     handler = _capture_loop_errors(loop)
     try:
-        pub = _publisher(_SlowStream())
+        pub = _publisher(_SlowStream(write_future))
         with pytest.raises(TimeoutError):
             await pub.send(b"payload", timeout=0.05)
         write_future.set_exception(RuntimeError("late"))
@@ -289,16 +299,22 @@ async def _caller_cancellation_then_late_failure():
     write_future = tornado.concurrent.Future()
 
     class _SlowStream:
+        # See ``_timeout_then_late_failure`` for why ``write_future``
+        # is held on the instance and not as a ``write`` class-level
+        # default argument.
+        def __init__(self, wf):
+            self._wf = wf
+
         def closed(self):
             return False
 
-        def write(self, data, _wf=write_future):
-            return _wf
+        def write(self, data):
+            return self._wf
 
     loop = asyncio.get_running_loop()
     handler = _capture_loop_errors(loop)
     try:
-        pub = _publisher(_SlowStream())
+        pub = _publisher(_SlowStream(write_future))
         task = asyncio.ensure_future(pub.send(b"payload", timeout=5))
         await asyncio.sleep(0.01)
         task.cancel()
