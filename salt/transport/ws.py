@@ -283,14 +283,26 @@ class PublishClient(salt.transport.base.PublishClient):
                 ):
                     # The connection is closed and receive() returns
                     # immediately; drop it so the reconnect above runs
-                    # instead of spinning on a dead websocket.
-                    log.debug("ws publish connection closed, reconnecting")
+                    # instead of spinning on a dead websocket. Wait the
+                    # reconnect backoff first: a master or proxy that
+                    # accepts and immediately closes would otherwise see
+                    # every minion reconnect as fast as it can.
+                    log.warning(
+                        "ws publish connection to %s:%s closed (%s, close code %s),"
+                        " reconnecting in %s seconds",
+                        self.host,
+                        self.port,
+                        raw_msg.type.name,
+                        self._ws.close_code,
+                        self.backoff,
+                    )
                     self.connected = False
                     if self._session is not None:
                         await self._session.close()
                         self._session = None
                     await self._ws.close()
                     self._ws = None
+                    await asyncio.sleep(self.backoff)
 
     async def on_recv_handler(self, callback):
         while not self._ws:
