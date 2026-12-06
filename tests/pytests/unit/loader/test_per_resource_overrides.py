@@ -87,20 +87,22 @@ def test_per_type_dir_override_wins_over_standard(loader_opts):
     assert loader["test.whoami"]() == "override-wins"
 
 
-def test_no_override_hides_stock_modules(loader_opts):
+def test_no_override_exposes_only_common_resource_modules(loader_opts):
     """
     Resource type with no per-type overrides: the per-resource loader
-    exposes NO stock ``salt/modules/*`` functions.  The documented
-    Resources safety contract requires that ``salt <resource-id> cmd.run
-    …`` / ``grains.setval …`` / ``state.sls …`` fail with "not supported
-    for resource type" instead of silently executing on the managing
-    minion.  The resource loader is the surface that decides this — if
-    stock modules are present here, they will run.
+    exposes ONLY the common ``salt/resources/modules/*.py`` surface
+    (grains / state / saltutil / sys / test) that every resource type
+    inherits, plus NO stock ``salt/modules/*`` functions.  The
+    documented Resources safety contract requires that
+    ``salt <resource-id> cmd.run …`` / ``file.…`` / ``pkg.…`` fail
+    with "not supported for resource type" instead of silently
+    executing on the managing minion.
 
-    NOTE: this replaces an earlier test that asserted stock ``state.sls``
-    was present in the resource loader.  That assertion documented the
-    buggy behavior fixed by #69881; the contract restored here matches
-    the resource-loader design (deny-by-default, type-local only).
+    NOTE: the earlier variant of this test asserted the loader was
+    empty for a type with no overrides.  That reflected the pre-common
+    design — the overlay-by-default model introduced by the common
+    resource modules intentionally seeds every resource type with the
+    shared grains / state / saltutil / sys / test surface.
     """
     utils = salt.loader.utils(loader_opts)
     rfuncs = salt.loader.resource(loader_opts, utils=utils)
@@ -108,39 +110,45 @@ def test_no_override_hides_stock_modules(loader_opts):
         loader_opts, "logical_test", resource_funcs=rfuncs, utils=utils
     )
 
+    common_prefixes = {"grains", "state", "saltutil", "sys", "test"}
+    stock_only_prefixes = {
+        "cmd",
+        "file",
+        "system",
+        "disk",
+        "pkg",
+        "service",
+    }
     leaked = sorted(
-        k
-        for k in loader.keys()
-        if k.split(".", 1)[0]
-        in (
-            "cmd",
-            "state",
-            "grains",
-            "file",
-            "system",
-            "disk",
-            "pkg",
-            "service",
-            "sys",
-            "saltutil",
-        )
+        k for k in loader.keys() if k.split(".", 1)[0] in stock_only_prefixes
     )
     assert not leaked, (
         "stock salt/modules leaked into the resource loader for a type "
         f"with no per-type overrides: {leaked[:20]}"
     )
-    # Empty surface is the correct default for an inventory-only resource
-    # type that ships no override modules.
-    assert list(loader.keys()) == [], sorted(loader.keys())[:20]
+    # Common surface is present and only common surface is present.
+    prefixes = {k.split(".", 1)[0] for k in loader.keys()}
+    assert prefixes <= common_prefixes, (
+        f"unexpected module prefixes beyond the common surface: "
+        f"{sorted(prefixes - common_prefixes)}"
+    )
+    assert common_prefixes <= prefixes, (
+        f"expected common resource modules are missing: "
+        f"{sorted(common_prefixes - prefixes)}"
+    )
 
 
 def test_per_type_override_present_and_callable(loader_opts):
     """
     A per-type override at <extmods>/resources/<rtype>/modules/<slot>.py
-    is present in the per-resource loader AND stock modules for the same
-    resource-type surface are absent.  Confirms deny-by-default plus the
-    per-type overlay together — the override is what the operator gets
-    to invoke against the resource, nothing more.
+    is present in the per-resource loader and wins over the common
+    ``salt/resources/modules/<slot>.py`` surface.  Confirms per-type
+    overlay priority — the operator invoking ``test.ping`` against the
+    resource gets the per-type implementation, not the common one.
+
+    Stock ``salt/modules/*`` for prefixes outside the common overlay
+    (``cmd`` / ``file`` / ``pkg`` / ``service`` / ``system`` / ``disk``)
+    remain absent from the resource loader.
     """
     body = "def ping():\n    return 'override-pong'\n"
     _drop_override(loader_opts["extension_modules"], "posovr", "test", body)
@@ -156,12 +164,11 @@ def test_per_type_override_present_and_callable(loader_opts):
     )
     assert loader["test.ping"]() == "override-pong"
 
-    # Only the override slot's functions are visible; no stock cmd/state/…
+    # Stock prefixes outside the common resource surface stay absent.
     leaked = sorted(
         k
         for k in loader.keys()
-        if k.split(".", 1)[0]
-        in ("cmd", "state", "grains", "file", "system", "sys", "saltutil")
+        if k.split(".", 1)[0] in ("cmd", "file", "pkg", "service", "system", "disk")
     )
     assert not leaked, leaked[:20]
 

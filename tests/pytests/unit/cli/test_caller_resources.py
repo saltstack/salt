@@ -157,34 +157,30 @@ def test_r_pure_compound_excludes_managing_minion(call_opts):
     assert set(payload.keys()) == {"dummy-0000001", "dummy-0000002", "dummy-0000003"}
 
 
-def test_r_grains_items_not_supported_without_override(call_opts):
+def test_r_grains_items_returns_resource_grains(call_opts):
     """
-    ``salt-call -r --tgt dummy-0000001 grains.items`` — the ``dummy``
-    resource type ships no ``grains.py`` override, so ``grains.items``
-    is not reachable via the per-resource loader (deny-by-default
-    surface, #69881 fix).  The caller returns the "not supported for
-    resource type" rejection instead of falling through to the managing
-    minion's stock ``grains.items``.
-
-    A type that legitimately wants to expose grains still can — by
-    shipping ``resources/<rtype>/modules/grains.py`` that returns the
-    resource's grains (or thin-wraps ``__minion__["grains.items"]``).
+    ``salt-call -r --tgt dummy-0000001 grains.items`` — the resource
+    loader auto-exposes the common ``salt/resources/modules/grains.py``
+    to every resource type, so ``grains.items`` returns the resource's
+    merged grains view (plugin static | overlay) rather than the
+    managing minion's stock ``grains.items``.
     """
     call_opts["resources_dispatch"] = True
     call_opts["resources_tgt"] = "dummy-0000001"
     call_opts["fun"] = "grains.items"
     caller = _build_caller(call_opts)
     payload = caller._call_with_resources()["return"]
-    assert isinstance(payload, str), payload
-    assert "not supported for resource type 'dummy'" in payload, payload
+    assert isinstance(payload, dict), payload
+    assert payload["resource_id"] == "dummy-0000001", payload
+    assert payload["dummy_grain_1"] == "one", payload
 
 
-def test_r_grains_items_not_supported_per_target(call_opts):
+def test_r_grains_items_per_target_returns_each_resource_grains(call_opts):
     """
-    With multiple resource targets and no per-type ``grains`` override,
-    each entry in the response dict carries the "not supported for
-    resource type" rejection.  This is the deny-by-default surface —
-    stock modules never leak through the per-resource loader.
+    With multiple resource targets, each entry in the response dict
+    carries that resource's own merged grains view — proving the
+    per-resource grain swap in the caller's dispatch loop is scoped
+    to the current resource.
     """
     call_opts["resources_dispatch"] = True
     call_opts["resources_tgt"] = "T@dummy"
@@ -195,11 +191,10 @@ def test_r_grains_items_not_supported_per_target(call_opts):
     assert isinstance(payload, dict), payload
     for rid in ("dummy-0000001", "dummy-0000002", "dummy-0000003"):
         assert rid in payload, payload
-        assert isinstance(payload[rid], str), (rid, payload[rid])
-        assert "not supported for resource type 'dummy'" in payload[rid], (
-            rid,
-            payload[rid],
-        )
+        entry = payload[rid]
+        assert isinstance(entry, dict), (rid, entry)
+        assert entry["resource_id"] == rid, (rid, entry)
+        assert entry["dummy_grain_1"] == "one", (rid, entry)
 
 
 def test_r_state_apply_not_supported_without_override(call_opts):
