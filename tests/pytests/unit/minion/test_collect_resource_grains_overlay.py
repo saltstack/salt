@@ -14,6 +14,7 @@ import os
 import pytest
 
 import salt.minion
+import salt.utils.files
 
 pytestmark = []
 
@@ -77,7 +78,9 @@ def test_overlay_file_shadows_plugin_static_key(collect, overlay_dir):
     """
     import salt.utils.yaml
 
-    with open(os.path.join(str(overlay_dir), "grains.yaml"), "w") as fp_:
+    with salt.utils.files.fopen(
+        os.path.join(str(overlay_dir), "grains.yaml"), "w"
+    ) as fp_:
         fp_.write(salt.utils.yaml.safe_dump({"foo": "operator"}))
     result = collect()
     assert result["foo"] == "operator"
@@ -93,7 +96,9 @@ def test_overlay_file_adds_new_keys(collect, overlay_dir):
     """
     import salt.utils.yaml
 
-    with open(os.path.join(str(overlay_dir), "grains.yaml"), "w") as fp_:
+    with salt.utils.files.fopen(
+        os.path.join(str(overlay_dir), "grains.yaml"), "w"
+    ) as fp_:
         fp_.write(salt.utils.yaml.safe_dump({"owner": "alice"}))
     result = collect()
     assert result["owner"] == "alice"
@@ -109,7 +114,9 @@ def test_corrupt_overlay_file_logs_warning_and_skips(collect, overlay_dir, caplo
     dict unchanged so the minion can still register the salt resource with the
     master.
     """
-    with open(os.path.join(str(overlay_dir), "grains.yaml"), "w") as fp_:
+    with salt.utils.files.fopen(
+        os.path.join(str(overlay_dir), "grains.yaml"), "w"
+    ) as fp_:
         fp_.write(":\n  invalid")
     with caplog.at_level(logging.WARNING, logger="salt.minion"):
         result = collect()
@@ -132,7 +139,9 @@ def test_overlay_uses_framework_reserved_keys_constant(collect, overlay_dir):
 
     sentinel_key = "sentinel_reserved_key_xyzzy"
     extended = tuple(common.RESERVED_KEYS) + (sentinel_key,)
-    with open(os.path.join(str(overlay_dir), "grains.yaml"), "w") as fp_:
+    with salt.utils.files.fopen(
+        os.path.join(str(overlay_dir), "grains.yaml"), "w"
+    ) as fp_:
         fp_.write(
             salt.utils.yaml.safe_dump(
                 {sentinel_key: "should-be-dropped", "owner": "alice"}
@@ -158,7 +167,9 @@ def test_overlay_file_reserved_keys_dropped_defensively(collect, overlay_dir):
     """
     import salt.utils.yaml
 
-    with open(os.path.join(str(overlay_dir), "grains.yaml"), "w") as fp_:
+    with salt.utils.files.fopen(
+        os.path.join(str(overlay_dir), "grains.yaml"), "w"
+    ) as fp_:
         fp_.write(
             salt.utils.yaml.safe_dump(
                 {

@@ -151,7 +151,8 @@ def test_destructive_setval_removes_match(salt_minion, salt_cli, clean_overlay):
     # Confirm the -G match hits dummy-01.
     ret = salt_cli.run("-G", "test.ping", minion_tgt="marker:yes", _timeout=60)
     assert ret.returncode == 0, ret
-    assert isinstance(ret.data, dict) and target in ret.data, ret.data
+    assert isinstance(ret.data, dict), ret.data
+    assert target in ret.data, ret.data
 
     # Destructive delete.
     ret = salt_cli.run(
@@ -200,7 +201,7 @@ def test_setval_scalar_types_targetable(salt_minion, salt_cli, clean_overlay):
         (DUMMY_RESOURCES[2], "tag", "prod", "prod"),  # dummy-03, str
     ]
 
-    for target, key, py_val, cli_val in cases:
+    for target, key, _, cli_val in cases:
         ret = salt_cli.run(
             "grains.setval", key, cli_val, minion_tgt=target, _timeout=60
         )

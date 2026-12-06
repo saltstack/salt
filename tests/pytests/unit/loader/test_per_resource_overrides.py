@@ -81,9 +81,7 @@ def test_per_type_dir_override_wins_over_standard(loader_opts):
         loader_opts, "ovrtest", resource_funcs=rfuncs, utils=utils
     )
 
-    assert "test.whoami" in loader, sorted(
-        k for k in loader.keys() if k.startswith("test.")
-    )
+    assert "test.whoami" in loader, sorted(k for k in loader if k.startswith("test."))
     assert loader["test.whoami"]() == "override-wins"
 
 
@@ -119,15 +117,13 @@ def test_no_override_exposes_only_common_resource_modules(loader_opts):
         "pkg",
         "service",
     }
-    leaked = sorted(
-        k for k in loader.keys() if k.split(".", 1)[0] in stock_only_prefixes
-    )
+    leaked = sorted(k for k in loader if k.split(".", 1)[0] in stock_only_prefixes)
     assert not leaked, (
         "stock salt/modules leaked into the resource loader for a type "
         f"with no per-type overrides: {leaked[:20]}"
     )
     # Common surface is present and only common surface is present.
-    prefixes = {k.split(".", 1)[0] for k in loader.keys()}
+    prefixes = {k.split(".", 1)[0] for k in loader}
     assert prefixes <= common_prefixes, (
         f"unexpected module prefixes beyond the common surface: "
         f"{sorted(prefixes - common_prefixes)}"
@@ -159,15 +155,13 @@ def test_per_type_override_present_and_callable(loader_opts):
         loader_opts, "posovr", resource_funcs=rfuncs, utils=utils
     )
 
-    assert "test.ping" in loader, sorted(
-        k for k in loader.keys() if k.startswith("test.")
-    )
+    assert "test.ping" in loader, sorted(k for k in loader if k.startswith("test."))
     assert loader["test.ping"]() == "override-pong"
 
     # Stock prefixes outside the common resource surface stay absent.
     leaked = sorted(
         k
-        for k in loader.keys()
+        for k in loader
         if k.split(".", 1)[0] in ("cmd", "file", "pkg", "service", "system", "disk")
     )
     assert not leaked, leaked[:20]

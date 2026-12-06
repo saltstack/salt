@@ -12,6 +12,7 @@ import threading
 import pytest
 
 import salt.resources.modules.grains as grains
+import salt.utils.files
 import salt.utils.yaml
 from tests.support.mock import patch
 
@@ -67,7 +68,7 @@ def test_two_threads_setval_last_writer_wins_no_corruption(grains_module):
     overlay_path = grains_module._resource_grains_path(
         grains_module.__opts__, _RTYPE, _RID
     )
-    with open(overlay_path, "rb") as fp_:
+    with salt.utils.files.fopen(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     assert isinstance(parsed, dict)
     # Both key sets must be present.
@@ -105,7 +106,7 @@ def test_file_lock_serializes_bulk_setvals(grains_module):
     overlay_path = grains_module._resource_grains_path(
         grains_module.__opts__, _RTYPE, _RID
     )
-    with open(overlay_path, "rb") as fp_:
+    with salt.utils.files.fopen(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     assert isinstance(parsed, dict)
     expected = {**dict_a, **dict_b}

@@ -16,6 +16,7 @@ import salt.config
 import salt.loader.context
 import salt.minion
 import salt.resources.modules.grains as grains_module
+import salt.utils.files
 import salt.utils.yaml
 from tests.support.mock import MagicMock, patch
 
@@ -143,7 +144,7 @@ def test_overlay_file_read_on_fresh_collect_resource_grains(
     )
     os.makedirs(overlay_dir, exist_ok=True)
     overlay_path = os.path.join(overlay_dir, "grains.yaml")
-    with open(overlay_path, "w", encoding="utf-8") as fp_:
+    with salt.utils.files.fopen(overlay_path, "w", encoding="utf-8") as fp_:
         fp_.write(salt.utils.yaml.safe_dump({"preseeded": True}))
 
     # Fresh minion against the same cachedir.
