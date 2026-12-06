@@ -166,7 +166,10 @@ class NetapiClient:
         if salt.utils.platform.is_windows():
             return True
 
-        if self.opts["transport"] == "tcp":
+        # The tcp and ws publish servers both create publish_pull.ipc
+        # (salt/transport/base.py); only the zeromq request server creates
+        # workers.ipc.
+        if self.opts["transport"] in ("tcp", "ws"):
             ipc_file = "publish_pull.ipc"
         else:
             ipc_file = "workers.ipc"
