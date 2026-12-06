@@ -227,6 +227,24 @@ def test_kex_x25519_roundtrip():
     assert sent == received
 
 
+@pytest.mark.skipif(
+    not salt.crypt.mlkem768_available(),
+    reason="ML-KEM-768 unavailable in the underlying OpenSSL",
+)
+def test_kex_mlkem768_only_roundtrip():
+    """
+    Pure ML-KEM-768 KEX is the FIPS-usable variant: no X25519 component, so
+    it works even in FIPS-restricted builds where X25519 is blocked. The
+    master-side encapsulates against the minion's ephemeral ML-KEM pub;
+    no X25519 ECDH step.
+    """
+    sent, received, reply = _kex_roundtrip(salt.crypt.MLKEM768_HKDF_SHA256)
+    assert sent == received
+    # master_ephemeral should be exactly the ML-KEM-768 ciphertext (1088B),
+    # NOT a concatenation with an X25519 pub.
+    assert len(reply["master_ephemeral"]) == 1088
+
+
 @skip_if_no_x25519
 def test_kex_x25519_mlkem768_hybrid_roundtrip():
     if not salt.crypt.HAS_MLKEM:
