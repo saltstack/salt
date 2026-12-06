@@ -1741,6 +1741,15 @@ class AsyncAuth:
         self._sign_in_task = None
         self._waiters = set()
         self._last_result = None
+        # KEX-mode auth state. Populated by ``minion_sign_in_payload`` when
+        # ``encryption_algorithm`` selects an ephemeral key-exchange; consumed
+        # by ``decrypt_aes`` on the auth reply. ``_kex_handle`` carries the
+        # ephemeral private + mlkem_priv so the shared secret can be derived.
+        # ``_kex_session_material`` stashes the ``session`` material unwrapped
+        # by ``kex_minion_consume`` so the sign_in caller can skip the
+        # legacy RSA-OAEP ``payload["session"]`` decrypt.
+        self._kex_handle = None
+        self._kex_session_material = None
         if self.opts["__role"] == "syndic":
             self.mpub = "syndic_master.pub"
         else:
@@ -2252,10 +2261,20 @@ class AsyncAuth:
                 )
                 raise SaltClientError("Invalid master key")
 
-            key = self.get_keys()
-            auth["session"] = key.decrypt(
-                payload["session"], self.opts["encryption_algorithm"]
-            )
+            if (
+                self.opts["encryption_algorithm"] in KEX_ALGORITHMS
+                and self._kex_session_material is not None
+            ):
+                # KEX path: session material was AEAD-unwrapped by
+                # ``_decrypt_aes_kex`` alongside the aes payload. The
+                # payload no longer carries a separate ``session`` field.
+                auth["session"] = self._kex_session_material
+                self._kex_session_material = None
+            else:
+                key = self.get_keys()
+                auth["session"] = key.decrypt(
+                    payload["session"], self.opts["encryption_algorithm"]
+                )
 
         master_pubkey_path = os.path.join(self.opts["pki_dir"], self.mpub)
         if os.path.exists(master_pubkey_path) and not PublicKey.from_file(
@@ -2379,18 +2398,39 @@ class AsyncAuth:
             for grain in self.opts["autosign_grains"]:
                 autosign_grains[grain] = self.opts["grains"].get(grain, None)
             payload["autosign_grains"] = autosign_grains
-        try:
-            pubkey_path = os.path.join(self.opts["pki_dir"], self.mpub)
-            pub = PublicKey.from_file(pubkey_path)
-            payload["token"] = pub.encrypt(
-                self.token, self.opts["encryption_algorithm"]
-            )
-        except FileNotFoundError:
-            log.debug("Master public key not found")
-        except Exception as exc:  # pylint: disable=broad-except
-            log.debug("Exception while encrypting token %s", exc)
         with salt.utils.files.fopen(self.pub_path) as f:
             payload["pub"] = clean_key(f.read())
+
+        enc_algo = self.opts["encryption_algorithm"]
+        if enc_algo in KEX_ALGORITHMS:
+            # KEX mode: contribute an ephemeral keypair + prove possession of
+            # our long-term identity key by signing the ephemeral transcript.
+            # The RSA-OAEP "token" mechanism is replaced by the master's
+            # signature over its own ephemeral in the reply.
+            self._kex_handle = kex_minion_generate(enc_algo)
+            self._kex_session_material = None
+            payload["minion_ephemeral"] = self._kex_handle["minion_ephemeral"]
+            try:
+                payload["minion_ephemeral_sig"] = kex_sign_ephemeral(
+                    self.get_keys(),
+                    self.opts["signing_algorithm"],
+                    self._kex_handle["minion_ephemeral"],
+                    self.opts["id"],
+                    payload["nonce"],
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                log.debug("Exception while signing KEX ephemeral: %s", exc)
+                self._kex_handle = None
+                raise
+        else:
+            try:
+                pubkey_path = os.path.join(self.opts["pki_dir"], self.mpub)
+                pub = PublicKey.from_file(pubkey_path)
+                payload["token"] = pub.encrypt(self.token, enc_algo)
+            except FileNotFoundError:
+                log.debug("Master public key not found")
+            except Exception as exc:  # pylint: disable=broad-except
+                log.debug("Exception while encrypting token %s", exc)
         return payload
 
     def decrypt_aes(self, payload, master_pub=True):
@@ -2421,8 +2461,12 @@ class AsyncAuth:
         else:
             log.debug("Decrypting the current master AES key")
 
+        enc_algo = self.opts["encryption_algorithm"]
+        if enc_algo in KEX_ALGORITHMS:
+            return self._decrypt_aes_kex(payload, master_pub, enc_algo)
+
         key = self.get_keys()
-        key_str = key.decrypt(payload["aes"], self.opts["encryption_algorithm"])
+        key_str = key.decrypt(payload["aes"], enc_algo)
         if "sig" in payload:
             m_path = os.path.join(self.opts["pki_dir"], self.mpub)
             if os.path.exists(m_path):
@@ -2445,11 +2489,76 @@ class AsyncAuth:
             return key_str.split("_|-")
         else:
             if "token" in payload:
-                token = key.decrypt(payload["token"], self.opts["encryption_algorithm"])
+                token = key.decrypt(payload["token"], enc_algo)
                 return key_str, token
             elif not master_pub:
                 return key_str, ""
         return "", ""
+
+    def _decrypt_aes_kex(self, payload, master_pub, enc_algo):
+        """
+        KEX-mode counterpart to :meth:`decrypt_aes`.
+
+        Verifies the master's signature over its ephemeral + wrapped-blob
+        hashes, derives the shared AES key, AEAD-unwraps the ``aes`` and
+        ``session`` material. The ``session`` material is stashed on
+        ``self._kex_session_material`` so the sign_in caller can skip the
+        legacy ``key.decrypt(payload["session"], ...)`` call. The ``aes``
+        material is split on ``_|-`` to match the legacy return contract.
+        """
+        if self._kex_handle is None:
+            log.critical(
+                "KEX-mode auth reply received without an outstanding "
+                "ephemeral handle; minion state is desynchronized"
+            )
+            return "", ""
+        if "master_ephemeral" not in payload or "aes_wrap" not in payload:
+            log.critical("Master auth reply missing KEX fields for %s", enc_algo)
+            return "", ""
+        m_path = os.path.join(self.opts["pki_dir"], self.mpub)
+        if not os.path.exists(m_path):
+            # extract_aes handles the fresh-master case; without the master
+            # pub on disk we cannot verify the KEX transcript signature.
+            log.critical("Cannot verify KEX reply: master pub not on disk")
+            return "", ""
+        try:
+            master_pubkey = PublicKey.from_file(m_path)
+        except Exception:  # pylint: disable=broad-except
+            log.exception("Failed to load master public key for KEX verify")
+            return "", ""
+        with salt.utils.files.fopen(m_path, "rb") as fp:
+            master_pub_bytes = fp.read()
+        with salt.utils.files.fopen(self.pub_path, "rb") as fp:
+            minion_pub_bytes = fp.read()
+        try:
+            aes_bytes, session_bytes = kex_minion_consume(
+                enc_algo,
+                payload,
+                self._kex_handle,
+                master_pubkey,
+                self.opts["signing_algorithm"],
+                master_pub_bytes,
+                minion_pub_bytes,
+                self.opts["id"],
+                payload.get("nonce", ""),
+            )
+        except AuthenticationError:
+            log.critical("KEX master-ephemeral signature failed")
+            return "", ""
+        except Exception as exc:  # pylint: disable=broad-except
+            log.critical("KEX AEAD unwrap failed: %s", exc)
+            return "", ""
+        finally:
+            # Ephemeral private is single-use regardless of outcome.
+            self._kex_handle = None
+
+        self._kex_session_material = session_bytes
+        key_str = salt.utils.stringutils.to_str(aes_bytes)
+        if "_|-" in key_str:
+            return key_str.split("_|-")
+        # KEX mode has no RSA-OAEP token; the master signature proves
+        # identity. Return the aes string with an empty token slot.
+        return key_str, ""
 
     def verify_pubkey_sig(self, message, sig):
         """
@@ -2574,6 +2683,12 @@ class AsyncAuth:
         :rtype: str
         :return: The shared AES key received from the master.
         """
+        if self.opts["encryption_algorithm"] in KEX_ALGORITHMS:
+            # KEX mode: the master's signature over its ephemeral transcript
+            # (verified in ``_decrypt_aes_kex``) is the identity proof. The
+            # legacy RSA-OAEP token round-trip does not apply.
+            aes, _ = self.decrypt_aes(payload, master_pub)
+            return aes
         if master_pub:
             try:
                 aes, token = self.decrypt_aes(payload, master_pub)

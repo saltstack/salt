@@ -4354,6 +4354,66 @@ class AuthFuncs(TransportMethods):
 
     expose_methods = ("_auth",)
 
+    def _kex_master_reply_fields(
+        self, load, enc_algo, sig_algo, minion_pub, aes_material, session_material
+    ):
+        """
+        Produce the KEX reply fields for a minion auth request.
+
+        Verifies the minion's ephemeral signature (proof-of-possession of
+        its long-term identity key), then calls
+        :func:`salt.crypt.kex_master_reply` to derive the shared AES key and
+        AEAD-wrap ``aes_material`` + ``session_material``. Returns a dict
+        suitable for ``ret.update(...)``, or ``None`` if the minion-side
+        signature fails verification.
+
+        CPU-bound (ECDH + ML-KEM + HKDF + RSA sign). Both the async and sync
+        auth paths call through here so the KEX logic has exactly one
+        implementation.
+        """
+        if "minion_ephemeral" not in load or "minion_ephemeral_sig" not in load:
+            log.warning(
+                "Minion %s selected KEX enc_algo %s without ephemeral fields",
+                load.get("id"),
+                enc_algo,
+            )
+            return None
+        if not salt.crypt.kex_verify_ephemeral(
+            minion_pub,
+            sig_algo,
+            load["minion_ephemeral"],
+            load["minion_ephemeral_sig"],
+            load["id"],
+            load["nonce"],
+        ):
+            log.warning(
+                "Minion %s KEX ephemeral signature failed (long-term-key "
+                "possession not proven)",
+                load["id"],
+            )
+            return None
+
+        master_pub_bytes = salt.utils.stringutils.to_bytes(
+            self.master_key.get_pub_str()
+        )
+        minion_pub_bytes = salt.utils.stringutils.to_bytes(load["pub"])
+        if isinstance(aes_material, str):
+            aes_material = salt.utils.stringutils.to_bytes(aes_material)
+        if isinstance(session_material, str):
+            session_material = salt.utils.stringutils.to_bytes(session_material)
+        return salt.crypt.kex_master_reply(
+            enc_algo,
+            load["minion_ephemeral"],
+            self.master_key,
+            sig_algo,
+            master_pub_bytes,
+            minion_pub_bytes,
+            aes_material,
+            session_material,
+            load["id"],
+            load["nonce"],
+        )
+
     def __init__(self, opts):
         self.opts = opts
         self.cache = salt.cache.Cache(opts, driver=self.opts["keys.cache_driver"])
@@ -5036,7 +5096,35 @@ class AuthFuncs(TransportMethods):
                 )
                 ret.update({"pub_sig": binascii.b2a_base64(pub_sign)})
 
-        if self.opts["auth_mode"] >= 2:
+        if enc_algo in salt.crypt.KEX_ALGORITHMS:
+            # KEX path: ephemeral key-agreement + AEAD session wrap. The
+            # legacy RSA-OAEP token round-trip is replaced by the master's
+            # transcript signature over its own ephemeral.
+            # KEX mode uses the global aes key regardless of auth_mode; the
+            # auth_mode=2 token-echo variant (aes = "secret_|-token") has no
+            # analog since there is no minion token to echo back.
+            aes = self.aes_key
+            session_material = await loop.run_in_executor(
+                None, self.session_key, load["id"]
+            )
+            kex_fields = await loop.run_in_executor(
+                None,
+                self._kex_master_reply_fields,
+                load,
+                enc_algo,
+                sig_algo,
+                pub,
+                aes,
+                session_material,
+            )
+            if kex_fields is None:
+                if sign_messages:
+                    return await self._clear_signed(
+                        {"ret": False, "nonce": load["nonce"]}, sig_algo
+                    )
+                return {"enc": "clear", "load": {"ret": False}}
+            ret.update(kex_fields)
+        elif self.opts["auth_mode"] >= 2:
             if "token" in load:
                 try:
                     # RSA decrypt — offload to executor.
@@ -5105,10 +5193,15 @@ class AuthFuncs(TransportMethods):
                 load["id"],
             )
 
-        # Be aggressive about the signature. ``master_key.encrypt`` is an
-        # RSA sign; offload to keep the loop responsive.
-        digest = salt.utils.stringutils.to_bytes(hashlib.sha256(aes).hexdigest())
-        ret["sig"] = await loop.run_in_executor(None, self.master_key.encrypt, digest)
+        if enc_algo not in salt.crypt.KEX_ALGORITHMS:
+            # Legacy X9.31 "sign-as-encrypt" of sha256(aes). In KEX mode the
+            # transcript sig (kex_fields["master_ephemeral_sig"]) covers both
+            # the master ephemeral and the AEAD-wrapped blobs, so this
+            # additional digest signature is redundant.
+            digest = salt.utils.stringutils.to_bytes(hashlib.sha256(aes).hexdigest())
+            ret["sig"] = await loop.run_in_executor(
+                None, self.master_key.encrypt, digest
+            )
         if self.opts.get("auth_events") is True:
             eload = {
                 "result": True,
@@ -5543,7 +5636,20 @@ class AuthFuncs(TransportMethods):
                 )
                 ret.update({"pub_sig": binascii.b2a_base64(pub_sign)})
 
-        if self.opts["auth_mode"] >= 2:
+        if enc_algo in salt.crypt.KEX_ALGORITHMS:
+            aes = self.aes_key
+            session_material = self.session_key(load["id"])
+            kex_fields = self._kex_master_reply_fields(
+                load, enc_algo, sig_algo, pub, aes, session_material
+            )
+            if kex_fields is None:
+                if sign_messages:
+                    return self._clear_signed_sync(
+                        {"ret": False, "nonce": load["nonce"]}, sig_algo
+                    )
+                return {"enc": "clear", "load": {"ret": False}}
+            ret.update(kex_fields)
+        elif self.opts["auth_mode"] >= 2:
             if "token" in load:
                 try:
                     mtoken = self.master_key.decrypt(load["token"], enc_algo)
@@ -5589,8 +5695,12 @@ class AuthFuncs(TransportMethods):
                 load["id"],
             )
 
-        digest = salt.utils.stringutils.to_bytes(hashlib.sha256(aes).hexdigest())
-        ret["sig"] = self.master_key.encrypt(digest)
+        if enc_algo not in salt.crypt.KEX_ALGORITHMS:
+            # KEX mode's transcript sig already covers these bytes; the
+            # X9.31 digest signature is redundant and incompatible with
+            # non-RSA identity keys.
+            digest = salt.utils.stringutils.to_bytes(hashlib.sha256(aes).hexdigest())
+            ret["sig"] = self.master_key.encrypt(digest)
         if self.opts.get("auth_events") is True:
             eload = {
                 "result": True,
