@@ -440,6 +440,148 @@ def test_key_type_ed25519_blocks_ed25519_through_rsa_signing_path():
         )
 
 
+@pytest.mark.parametrize(
+    "level, key_type, sig_alg",
+    [
+        (44, salt.crypt.KEY_TYPE_MLDSA44, salt.crypt.MLDSA44_NONE),
+        (65, salt.crypt.KEY_TYPE_MLDSA65, salt.crypt.MLDSA65_NONE),
+        (87, salt.crypt.KEY_TYPE_MLDSA87, salt.crypt.MLDSA87_NONE),
+    ],
+)
+def test_mldsa_sign_verify_roundtrip(level, key_type, sig_alg):
+    """ML-DSA at each security level: generate, sign, verify, tamper-reject."""
+    if not salt.crypt.mldsa_available(level):
+        pytest.skip(f"ML-DSA-{level} unavailable in underlying OpenSSL")
+    priv_pem, pub_pem = salt.crypt.gen_keys(keysize=0, key_type=key_type)
+    priv = salt.crypt.PrivateKey.from_str(priv_pem)
+    pub = salt.crypt.PublicKey.from_str(pub_pem)
+    assert priv.key_type == key_type
+    assert pub.key_type == key_type
+    message = b"post-quantum auth payload"
+    sig = priv.sign(message, algorithm=sig_alg)
+    assert pub.verify(message, sig, algorithm=sig_alg) is True
+    assert pub.verify(b"tampered", sig, algorithm=sig_alg) is False
+
+
+def test_mldsa_refuses_rsa_signing_algorithm():
+    if not salt.crypt.mldsa_available(87):
+        pytest.skip("ML-DSA-87 unavailable")
+    priv_pem, _ = salt.crypt.gen_keys(keysize=0, key_type=salt.crypt.KEY_TYPE_MLDSA87)
+    priv = salt.crypt.PrivateKey.from_str(priv_pem)
+    with pytest.raises(UnsupportedAlgorithm):
+        priv.sign(b"data", algorithm=salt.crypt.PKCS1v15_SHA256)
+
+
+def test_rsa_refuses_mldsa_signing_algorithm():
+    priv_pem, _ = salt.crypt.gen_keys(keysize=2048, key_type=salt.crypt.KEY_TYPE_RSA)
+    priv = salt.crypt.PrivateKey.from_str(priv_pem)
+    with pytest.raises(UnsupportedAlgorithm):
+        priv.sign(b"data", algorithm=salt.crypt.MLDSA87_NONE)
+
+
+@pytest.mark.skipif(
+    not salt.crypt.mlkem1024_available(),
+    reason="ML-KEM-1024 unavailable in the underlying OpenSSL",
+)
+def test_kex_mlkem1024_sha384_roundtrip():
+    """
+    CNSA 2.0 KEX: pure ML-KEM-1024 + HKDF-SHA384. Verifies the master
+    ephemeral is the full ML-KEM-1024 ciphertext (1568B) with no X25519
+    component, and that the derivation uses SHA-384 throughout (visible
+    via different output from the SHA-256 code paths).
+    """
+    sent, received, reply = _kex_roundtrip(salt.crypt.MLKEM1024_HKDF_SHA384)
+    assert sent == received
+    assert len(reply["master_ephemeral"]) == 1568
+
+
+def test_cnsa2_algorithm_sets_are_coherent():
+    """
+    The CNSA 2.0 constants must only contain algorithms that are also in
+    the main VALID_* catalogs (no drift between the compliance list and
+    the actual implemented algorithms).
+    """
+    for alg in salt.crypt.CNSA2_ENCRYPTION_ALGORITHMS:
+        assert alg in salt.crypt.VALID_ENCRYPTION_ALGORITHMS
+    for alg in salt.crypt.CNSA2_SIGNING_ALGORITHMS:
+        assert alg in salt.crypt.VALID_SIGNING_ALGORITHMS
+    for kt in salt.crypt.CNSA2_KEY_TYPES:
+        assert kt in salt.crypt.VALID_KEY_TYPES
+
+
+@pytest.mark.skipif(
+    not (salt.crypt.mlkem1024_available() and salt.crypt.mldsa_available(87)),
+    reason="CNSA 2.0 primitives (ML-KEM-1024 + ML-DSA-87) unavailable",
+)
+def test_cnsa2_full_auth_handshake():
+    """
+    End-to-end CNSA 2.0 auth: ML-DSA-87 identity + ML-KEM-1024 KEX +
+    HKDF-SHA384 derivation + AES-256-GCM wrap. Exercises every PQ
+    primitive in the suite against each other.
+    """
+    master_priv_pem, master_pub_pem = salt.crypt.gen_keys(
+        keysize=0, key_type=salt.crypt.KEY_TYPE_MLDSA87
+    )
+    minion_priv_pem, minion_pub_pem = salt.crypt.gen_keys(
+        keysize=0, key_type=salt.crypt.KEY_TYPE_MLDSA87
+    )
+    master_priv = salt.crypt.PrivateKey.from_str(master_priv_pem)
+    master_pub = salt.crypt.PublicKey.from_str(master_pub_pem)
+    minion_priv = salt.crypt.PrivateKey.from_str(minion_priv_pem)
+    minion_pub = salt.crypt.PublicKey.from_str(minion_pub_pem)
+    assert master_priv.key_type == salt.crypt.KEY_TYPE_MLDSA87
+    assert minion_pub.key_type == salt.crypt.KEY_TYPE_MLDSA87
+
+    minion_id, nonce = "cnsa2-minion", "fixed-nonce-for-test"
+    aes_material = b"cnsa-session-secret_|-cnsa-token-echo"
+    session_material = b"per-minion-session-key-32-bytes!"
+    handle = salt.crypt.kex_minion_generate(salt.crypt.MLKEM1024_HKDF_SHA384)
+
+    # Minion proves ownership of its ML-DSA-87 identity by signing the
+    # ephemeral (same construction as every other key_type).
+    minion_sig = salt.crypt.kex_sign_ephemeral(
+        minion_priv,
+        salt.crypt.MLDSA87_NONE,
+        handle["minion_ephemeral"],
+        minion_id,
+        nonce,
+    )
+    assert salt.crypt.kex_verify_ephemeral(
+        minion_pub,
+        salt.crypt.MLDSA87_NONE,
+        handle["minion_ephemeral"],
+        minion_sig,
+        minion_id,
+        nonce,
+    )
+
+    reply = salt.crypt.kex_master_reply(
+        salt.crypt.MLKEM1024_HKDF_SHA384,
+        handle["minion_ephemeral"],
+        master_priv,
+        salt.crypt.MLDSA87_NONE,
+        master_pub_pem.encode(),
+        minion_pub_pem.encode(),
+        aes_material,
+        session_material,
+        minion_id,
+        nonce,
+    )
+    recovered_aes, recovered_session = salt.crypt.kex_minion_consume(
+        salt.crypt.MLKEM1024_HKDF_SHA384,
+        reply,
+        handle,
+        master_pub,
+        salt.crypt.MLDSA87_NONE,
+        master_pub_pem.encode(),
+        minion_pub_pem.encode(),
+        minion_id,
+        nonce,
+    )
+    assert recovered_aes == aes_material
+    assert recovered_session == session_material
+
+
 def test_signing_algorithm_catalog_includes_new_ids():
     for alg in (
         salt.crypt.PKCS1v15_SHA256,

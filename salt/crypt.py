@@ -69,6 +69,14 @@ try:
     except ImportError:
         HAS_MLKEM = False
 
+    try:
+        # ML-DSA (FIPS 204) sibling of ML-KEM; same cryptography version gate.
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        HAS_MLDSA = True
+    except ImportError:
+        HAS_MLDSA = False
+
     HAS_CRYPTOGRAPHY = True
 except ImportError:
     HAS_CRYPTOGRAPHY = False
@@ -110,6 +118,17 @@ PSS_SHA512 = f"{PSS}-{SHA512}"
 ED25519 = "Ed25519"
 ED25519_NONE = f"{ED25519}-NONE"
 
+# ML-DSA (FIPS 204): three NIST security levels. ML-DSA-87 is the CNSA 2.0
+# Category 5 mandated signature. Hash + randomization are baked into the
+# construction, so the ``<alg>-<hash>`` identifier uses a ``-NONE`` sentinel
+# the same way Ed25519 does.
+MLDSA44 = "MLDSA44"
+MLDSA65 = "MLDSA65"
+MLDSA87 = "MLDSA87"
+MLDSA44_NONE = f"{MLDSA44}-NONE"
+MLDSA65_NONE = f"{MLDSA65}-NONE"
+MLDSA87_NONE = f"{MLDSA87}-NONE"
+
 # Ephemeral X25519 key-agreement for AES session-key establishment. The two
 # peers each contribute an ephemeral X25519 pub; the AES key is derived via
 # HKDF over the shared secret + both long-term identity pubs as context.
@@ -137,10 +156,18 @@ X25519_MLKEM768_HKDF_SHA256 = "X25519-MLKEM768-HKDF-SHA256"
 # from a fresh ML-KEM encapsulation per handshake.
 MLKEM768_HKDF_SHA256 = "MLKEM768-HKDF-SHA256"
 
+# Pure-ML-KEM-1024 session establishment with HKDF-SHA384 derivation. This is
+# the CNSA 2.0-compliant KEX: Category 5 KEM + SHA-384 hashing + AES-256-GCM.
+# Required for US national security systems after 2027-01-01 per NSA guidance.
+# Same wire shape as ``MLKEM768-HKDF-SHA256`` modulo the larger pub/ct sizes.
+MLKEM1024_HKDF_SHA384 = "MLKEM1024-HKDF-SHA384"
+
 # Sizes used for parsing the concatenated ephemeral blobs on the wire.
 _X25519_PUB_LEN = 32
 _MLKEM768_PUB_LEN = 1184
 _MLKEM768_CT_LEN = 1088
+_MLKEM1024_PUB_LEN = 1568
+_MLKEM1024_CT_LEN = 1568
 _AES_GCM_NONCE_LEN = 12
 _AES_GCM_KEY_LEN = 32  # AES-256
 _HKDF_OUTPUT_LEN = _AES_GCM_KEY_LEN
@@ -150,7 +177,24 @@ _HKDF_OUTPUT_LEN = _AES_GCM_KEY_LEN
 # requires both master and minion be configured for it.
 KEY_TYPE_RSA = "rsa"
 KEY_TYPE_ED25519 = "ed25519"
-VALID_KEY_TYPES = (KEY_TYPE_RSA, KEY_TYPE_ED25519)
+KEY_TYPE_MLDSA44 = "mldsa44"
+KEY_TYPE_MLDSA65 = "mldsa65"
+KEY_TYPE_MLDSA87 = "mldsa87"  # CNSA 2.0 required for new NSS after 2027
+VALID_KEY_TYPES = (
+    KEY_TYPE_RSA,
+    KEY_TYPE_ED25519,
+    KEY_TYPE_MLDSA44,
+    KEY_TYPE_MLDSA65,
+    KEY_TYPE_MLDSA87,
+)
+# Lookup table: key_type -> (cryptography class, matching signing_algorithm ID).
+# Used by the config validator and the key-generation dispatcher.
+_MLDSA_KEY_TYPE_MAP = {
+    KEY_TYPE_MLDSA44: ("MLDSA44", MLDSA44_NONE),
+    KEY_TYPE_MLDSA65: ("MLDSA65", MLDSA65_NONE),
+    KEY_TYPE_MLDSA87: ("MLDSA87", MLDSA87_NONE),
+}
+_MLDSA_SIG_ALGS = frozenset({MLDSA44_NONE, MLDSA65_NONE, MLDSA87_NONE})
 
 
 VALID_HASHES = (
@@ -162,7 +206,7 @@ VALID_HASHES = (
     "NONE",  # Ed25519 sentinel; the hash is baked into the signature alg.
 )
 
-VALID_PADDING_FOR_SIGNING = (PKCS1v15, PSS, ED25519)
+VALID_PADDING_FOR_SIGNING = (PKCS1v15, PSS, ED25519, MLDSA44, MLDSA65, MLDSA87)
 VALID_PADDING_FOR_ENCRYPTION = (OAEP,)
 VALID_ENCRYPTION_ALGORITHMS = (
     OAEP_SHA1,
@@ -173,6 +217,7 @@ VALID_ENCRYPTION_ALGORITHMS = (
     X25519_HKDF_SHA256,
     X25519_MLKEM768_HKDF_SHA256,
     MLKEM768_HKDF_SHA256,
+    MLKEM1024_HKDF_SHA384,
 )
 
 # KEX algorithms: encryption_algorithm values that bypass RSA-OAEP session-key
@@ -182,7 +227,23 @@ KEX_ALGORITHMS = (
     X25519_HKDF_SHA256,
     X25519_MLKEM768_HKDF_SHA256,
     MLKEM768_HKDF_SHA256,
+    MLKEM1024_HKDF_SHA384,
 )
+
+# Subset of KEX_ALGORITHMS that depend on ML-KEM at any security level.
+# Used by the config validator's availability probe.
+KEX_ALGORITHMS_REQUIRING_MLKEM = (
+    X25519_MLKEM768_HKDF_SHA256,
+    MLKEM768_HKDF_SHA256,
+    MLKEM1024_HKDF_SHA384,
+)
+
+# CNSA 2.0 compliant combinations. Operators building systems under NSA's
+# CNSA 2.0 guidance (mandatory for new NSS acquisitions after 2027-01-01)
+# must pick from these: Category-5 PQ primitives + SHA-384 + AES-256.
+CNSA2_ENCRYPTION_ALGORITHMS = (MLKEM1024_HKDF_SHA384,)
+CNSA2_SIGNING_ALGORITHMS = (MLDSA87_NONE,)
+CNSA2_KEY_TYPES = (KEY_TYPE_MLDSA87,)
 
 # KEX algorithms whose session-establishment path touches X25519. Standalone
 # X25519 is not FIPS-approved (NIST policy); the FIPS-approved
@@ -234,6 +295,36 @@ def mlkem768_available():
         return False
 
 
+def mlkem1024_available():
+    """Mirror of :func:`mlkem768_available` for the Category-5 KEM."""
+    if not HAS_MLKEM:
+        return False
+    try:
+        mlkem.MLKEM1024PrivateKey.generate()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
+def mldsa_available(level=87):
+    """
+    Probe whether ML-DSA at the given security level is runtime-available.
+
+    :param level: 44, 65, or 87. ML-DSA-87 is CNSA 2.0 Category 5.
+    """
+    if not HAS_MLDSA:
+        return False
+    cls_name = f"MLDSA{level}PrivateKey"
+    cls = getattr(mldsa, cls_name, None)
+    if cls is None:
+        return False
+    try:
+        cls.generate()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 VALID_SIGNING_ALGORITHMS = (
     PKCS1v15_SHA1,
     PKCS1v15_SHA224,
@@ -244,6 +335,9 @@ VALID_SIGNING_ALGORITHMS = (
     PSS_SHA384,
     PSS_SHA512,
     ED25519_NONE,
+    MLDSA44_NONE,
+    MLDSA65_NONE,
+    MLDSA87_NONE,
 )
 
 
@@ -355,13 +449,22 @@ def _generate_private_key(key_type, keysize, e=65537):
     """
     Produce a cryptography-library private key of the requested family.
 
-    ``keysize`` / ``e`` are ignored for Ed25519. RSA stays the default so the
-    legacy ``gen_keys(keysize, ...)`` positional signature keeps working.
+    ``keysize`` / ``e`` are ignored for every non-RSA key type. RSA stays
+    the default so the legacy ``gen_keys(keysize, ...)`` positional
+    signature keeps working.
     """
     if key_type == KEY_TYPE_RSA:
         return rsa.generate_private_key(e, keysize)
     if key_type == KEY_TYPE_ED25519:
         return ed25519.Ed25519PrivateKey.generate()
+    if key_type in _MLDSA_KEY_TYPE_MAP:
+        if not HAS_MLDSA:
+            raise UnsupportedAlgorithm(
+                f"key_type={key_type} requires cryptography>=46 with ML-DSA " "support"
+            )
+        cls_name, _ = _MLDSA_KEY_TYPE_MAP[key_type]
+        cls = getattr(mldsa, f"{cls_name}PrivateKey")
+        return cls.generate()
     raise UnsupportedAlgorithm(f"Unsupported key_type: {key_type}")
 
 
@@ -382,18 +485,21 @@ def gen_keys(keysize, passphrase=None, e=65537, key_type=KEY_TYPE_RSA):
         raise UnsupportedAlgorithm(f"Unsupported key_type: {key_type}")
     gen = _generate_private_key(key_type, keysize, e)
 
+    # TraditionalOpenSSL PEM is RSA-specific. Ed25519 and ML-DSA both
+    # serialize as PKCS8. Default to PKCS8 for any non-RSA key_type.
+    non_traditional = key_type != KEY_TYPE_RSA
     if passphrase:
         enc = serialization.BestAvailableEncryption(passphrase.encode())
         _format = serialization.PrivateFormat.TraditionalOpenSSL
-        if fips_enabled() or key_type == KEY_TYPE_ED25519:
-            # Ed25519 private keys cannot be serialized as TraditionalOpenSSL
-            # PEM (that format is RSA-specific); PKCS8 is the only option.
+        if fips_enabled() or non_traditional:
             _format = serialization.PrivateFormat.PKCS8
     else:
         enc = serialization.NoEncryption()
-        _format = serialization.PrivateFormat.TraditionalOpenSSL
-        if key_type == KEY_TYPE_ED25519:
-            _format = serialization.PrivateFormat.PKCS8
+        _format = (
+            serialization.PrivateFormat.PKCS8
+            if non_traditional
+            else serialization.PrivateFormat.TraditionalOpenSSL
+        )
     priv_pem = gen.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=_format,
@@ -482,11 +588,11 @@ class BaseKey:
         _pad, _hash = algorithm.split("-", 1)
         if _pad not in VALID_PADDING_FOR_SIGNING:
             raise UnsupportedAlgorithm(f"Invalid padding algorithm: {_pad}")
-        # Ed25519 does not use a padding mode -- the padding "slot" exists only
-        # so the uniform ``<alg>-<hash>`` identifier format survives the
-        # dispatch. Callers must gate on ``_pad == ED25519`` before building a
-        # padding instance.
-        if _pad == ED25519:
+        # Ed25519 and ML-DSA are self-contained constructions with no padding
+        # mode; the padding "slot" is a placeholder so the uniform
+        # ``<alg>-<hash>`` identifier format survives dispatch. Callers must
+        # gate on the padding token before building a padding instance.
+        if _pad == ED25519 or _pad in (MLDSA44, MLDSA65, MLDSA87):
             return None
         return getattr(padding, _pad)
 
@@ -575,6 +681,15 @@ class PrivateKey(BaseKey):
             return KEY_TYPE_ED25519
         if isinstance(self.key, x25519.X25519PrivateKey):
             return "x25519"  # ephemeral only -- not a long-term identity type
+        if HAS_MLDSA:
+            for level, kt in (
+                (44, KEY_TYPE_MLDSA44),
+                (65, KEY_TYPE_MLDSA65),
+                (87, KEY_TYPE_MLDSA87),
+            ):
+                cls = getattr(mldsa, f"MLDSA{level}PrivateKey", None)
+                if cls is not None and isinstance(self.key, cls):
+                    return kt
         raise InvalidKeyError(f"Unsupported private key class: {type(self.key)}")
 
     def encrypt(self, data):
@@ -606,6 +721,17 @@ class PrivateKey(BaseKey):
                 if self.key_type != KEY_TYPE_ED25519:
                     raise UnsupportedAlgorithm(
                         f"Signing with {algorithm} requires an Ed25519 key"
+                    )
+                return self.key.sign(bdata)
+            if algorithm in _MLDSA_SIG_ALGS:
+                expected_kt = {
+                    MLDSA44_NONE: KEY_TYPE_MLDSA44,
+                    MLDSA65_NONE: KEY_TYPE_MLDSA65,
+                    MLDSA87_NONE: KEY_TYPE_MLDSA87,
+                }[algorithm]
+                if self.key_type != expected_kt:
+                    raise UnsupportedAlgorithm(
+                        f"Signing with {algorithm} requires a {expected_kt} key"
                     )
                 return self.key.sign(bdata)
             # RSA path (PKCS1v15 or PSS).
@@ -692,6 +818,15 @@ class PublicKey(BaseKey):
             return KEY_TYPE_ED25519
         if isinstance(self.key, x25519.X25519PublicKey):
             return "x25519"
+        if HAS_MLDSA:
+            for level, kt in (
+                (44, KEY_TYPE_MLDSA44),
+                (65, KEY_TYPE_MLDSA65),
+                (87, KEY_TYPE_MLDSA87),
+            ):
+                cls = getattr(mldsa, f"MLDSA{level}PublicKey", None)
+                if cls is not None and isinstance(self.key, cls):
+                    return kt
         raise InvalidKeyError(f"Unsupported public key class: {type(self.key)}")
 
     def encrypt(self, data, algorithm=OAEP_SHA1):
@@ -737,6 +872,16 @@ class PublicKey(BaseKey):
         try:
             if algorithm == ED25519_NONE:
                 if self.key_type != KEY_TYPE_ED25519:
+                    return False
+                self.key.verify(bsig, bdata)
+                return True
+            if algorithm in _MLDSA_SIG_ALGS:
+                expected_kt = {
+                    MLDSA44_NONE: KEY_TYPE_MLDSA44,
+                    MLDSA65_NONE: KEY_TYPE_MLDSA65,
+                    MLDSA87_NONE: KEY_TYPE_MLDSA87,
+                }[algorithm]
+                if self.key_type != expected_kt:
                     return False
                 self.key.verify(bsig, bdata)
                 return True
@@ -948,6 +1093,18 @@ def _aes_gcm_unwrap(key, blob, associated_data=b""):
     return AESGCM(key).decrypt(nonce, ct, associated_data or None)
 
 
+def _kex_hash(algorithm):
+    """
+    Return the HKDF + context-binding hash class for a KEX algorithm.
+
+    CNSA 2.0 (MLKEM1024-HKDF-SHA384) mandates SHA-384 throughout the
+    derivation; every other KEX variant uses SHA-256.
+    """
+    if algorithm == MLKEM1024_HKDF_SHA384:
+        return hashes.SHA384
+    return hashes.SHA256
+
+
 def _kex_hkdf_info(
     algorithm,
     minion_id,
@@ -956,13 +1113,22 @@ def _kex_hkdf_info(
     minion_pub_bytes,
     hybrid_ct_hash=b"",
 ):
-    """HKDF ``info`` bytes binding the derived key to identities + exchange."""
+    """HKDF ``info`` bytes binding the derived key to identities + exchange.
+
+    Uses the algorithm's ``_kex_hash`` (SHA-384 for CNSA 2.0, SHA-256
+    otherwise) for the per-pub context digest so the CNSA 2.0 variant has
+    no SHA-256 anywhere in its derivation path.
+    """
+    hash_cls = _kex_hash(algorithm)
+    # hashlib's class names match cryptography's (sha256 / sha384) so we can
+    # dispatch by name_lower without maintaining a second lookup table.
+    hashlib_fn = getattr(hashlib, hash_cls.name.lower())
     parts = [
         f"salt-auth {algorithm} v1".encode(),
         salt.utils.stringutils.to_bytes(minion_id),
         salt.utils.stringutils.to_bytes(nonce),
-        hashlib.sha256(master_pub_bytes).digest(),
-        hashlib.sha256(minion_pub_bytes).digest(),
+        hashlib_fn(master_pub_bytes).digest(),
+        hashlib_fn(minion_pub_bytes).digest(),
     ]
     if hybrid_ct_hash:
         parts.append(hybrid_ct_hash)
@@ -1042,6 +1208,13 @@ def kex_minion_generate(encryption_algorithm):
                 "MLKEM768-HKDF-SHA256 requires cryptography>=46 with ML-KEM support"
             )
         priv_k = mlkem.MLKEM768PrivateKey.generate()
+        ephemeral_bytes = priv_k.public_key().public_bytes_raw()
+    elif encryption_algorithm == MLKEM1024_HKDF_SHA384:
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                "MLKEM1024-HKDF-SHA384 requires cryptography>=46 with ML-KEM support"
+            )
+        priv_k = mlkem.MLKEM1024PrivateKey.generate()
         ephemeral_bytes = priv_k.public_key().public_bytes_raw()
     else:
         # Algorithms that still include an X25519 component.
@@ -1127,24 +1300,26 @@ def kex_master_reply(
     if encryption_algorithm not in KEX_ALGORITHMS:
         raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
 
-    if encryption_algorithm == MLKEM768_HKDF_SHA256:
+    if encryption_algorithm in (MLKEM768_HKDF_SHA256, MLKEM1024_HKDF_SHA384):
         if not HAS_MLKEM:
             raise UnsupportedAlgorithm(
-                "MLKEM768-HKDF-SHA256 requires cryptography>=46 with ML-KEM support"
+                f"{encryption_algorithm} requires cryptography>=46 "
+                "with ML-KEM support"
             )
-        # Minion ephemeral is the ML-KEM-768 public key only. Master
-        # encapsulates against it; ``master_ephemeral`` carries the
-        # resulting ciphertext.
-        minion_pub_k = mlkem.MLKEM768PublicKey.from_public_bytes(
-            minion_ephemeral[:_MLKEM768_PUB_LEN]
-        )
+        # Pure-PQ path. Minion ephemeral is the ML-KEM public key only;
+        # master encapsulates and ``master_ephemeral`` carries the ciphertext.
+        if encryption_algorithm == MLKEM768_HKDF_SHA256:
+            pub_cls = mlkem.MLKEM768PublicKey
+            pub_len = _MLKEM768_PUB_LEN
+        else:
+            pub_cls = mlkem.MLKEM1024PublicKey
+            pub_len = _MLKEM1024_PUB_LEN
+        minion_pub_k = pub_cls.from_public_bytes(minion_ephemeral[:pub_len])
         ss_k, ct_k = minion_pub_k.encapsulate()
         shared = ss_k
         master_ephemeral_bytes = ct_k
-        # For pure-PQ, the ML-KEM ciphertext IS the master ephemeral payload
-        # and is already covered by the transcript signature over
-        # ``master_ephemeral_bytes``. Leave ``hybrid_ct`` empty so the HKDF
-        # context doesn't double-hash the same bytes.
+        # ``hybrid_ct`` stays empty: the ML-KEM ciphertext is already the
+        # entire master_ephemeral payload, covered by the transcript sig.
         hybrid_ct = b""
     else:
         pub_x_bytes = minion_ephemeral[:_X25519_PUB_LEN]
@@ -1172,8 +1347,10 @@ def kex_master_reply(
             master_ephemeral_bytes = master_pub_x_bytes
             hybrid_ct = b""
 
+    hash_cls = _kex_hash(encryption_algorithm)
+    hashlib_fn = getattr(hashlib, hash_cls.name.lower())
     aes_key = HKDF(
-        algorithm=hashes.SHA256(),
+        algorithm=hash_cls(),
         length=_HKDF_OUTPUT_LEN,
         salt=None,
         info=_kex_hkdf_info(
@@ -1182,7 +1359,7 @@ def kex_master_reply(
             nonce,
             master_pub_bytes,
             minion_pub_bytes,
-            hashlib.sha256(hybrid_ct).digest() if hybrid_ct else b"",
+            hashlib_fn(hybrid_ct).digest() if hybrid_ct else b"",
         ),
     ).derive(shared)
 
@@ -1197,8 +1374,8 @@ def kex_master_reply(
         minion_id,
         nonce,
         hybrid_ct=hybrid_ct,
-        aes_wrap_hash=hashlib.sha256(aes_wrap).digest(),
-        session_wrap_hash=hashlib.sha256(session_wrap).digest(),
+        aes_wrap_hash=hashlib_fn(aes_wrap).digest(),
+        session_wrap_hash=hashlib_fn(session_wrap).digest(),
     )
     return {
         "master_ephemeral": master_ephemeral_bytes,
@@ -1234,13 +1411,22 @@ def kex_minion_consume(
     aes_wrap = master_reply["aes_wrap"]
     session_wrap = master_reply["session_wrap"]
 
+    hash_cls = _kex_hash(encryption_algorithm)
+    hashlib_fn = getattr(hashlib, hash_cls.name.lower())
+
     # Parse the master's ephemeral bytes according to the KEX variant.
-    if encryption_algorithm == MLKEM768_HKDF_SHA256:
+    if encryption_algorithm in (MLKEM768_HKDF_SHA256, MLKEM1024_HKDF_SHA384):
         if not HAS_MLKEM:
             raise UnsupportedAlgorithm(
-                "MLKEM768-HKDF-SHA256 requires cryptography>=46 with ML-KEM support"
+                f"{encryption_algorithm} requires cryptography>=46 "
+                "with ML-KEM support"
             )
-        ct_k = master_eph[:_MLKEM768_CT_LEN]
+        ct_len = (
+            _MLKEM768_CT_LEN
+            if encryption_algorithm == MLKEM768_HKDF_SHA256
+            else _MLKEM1024_CT_LEN
+        )
+        ct_k = master_eph[:ct_len]
         hybrid_ct = b""
         master_pub_x_bytes = b""
     elif encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
@@ -1265,15 +1451,15 @@ def kex_minion_consume(
         minion_id,
         nonce,
         hybrid_ct=hybrid_ct,
-        aes_wrap_hash=hashlib.sha256(aes_wrap).digest(),
-        session_wrap_hash=hashlib.sha256(session_wrap).digest(),
+        aes_wrap_hash=hashlib_fn(aes_wrap).digest(),
+        session_wrap_hash=hashlib_fn(session_wrap).digest(),
     ):
         raise AuthenticationError(
             "KEX master-ephemeral signature failed; discarding reply"
         )
 
     # Derive the shared secret -- pure-PQ, hybrid, or X25519-only.
-    if encryption_algorithm == MLKEM768_HKDF_SHA256:
+    if encryption_algorithm in (MLKEM768_HKDF_SHA256, MLKEM1024_HKDF_SHA384):
         shared = minion_kex_handle["mlkem_priv"].decapsulate(ct_k)
     else:
         master_pub_x = x25519.X25519PublicKey.from_public_bytes(master_pub_x_bytes)
@@ -1285,7 +1471,7 @@ def kex_minion_consume(
             shared = ss_x
 
     aes_key = HKDF(
-        algorithm=hashes.SHA256(),
+        algorithm=hash_cls(),
         length=_HKDF_OUTPUT_LEN,
         salt=None,
         info=_kex_hkdf_info(
@@ -1294,7 +1480,7 @@ def kex_minion_consume(
             nonce,
             master_pub_bytes,
             minion_pub_bytes,
-            hashlib.sha256(hybrid_ct).digest() if hybrid_ct else b"",
+            hashlib_fn(hybrid_ct).digest() if hybrid_ct else b"",
         ),
     ).derive(shared)
 

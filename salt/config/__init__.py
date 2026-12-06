@@ -4556,28 +4556,39 @@ def apply_minion_config(
             f"The key_type '{opts['key_type']}' is not valid. "
             f"Please specify one of {','.join(salt.crypt.VALID_KEY_TYPES)}."
         )
-    # Cross-check: Ed25519 identity keys cannot sign using RSA padding modes,
-    # and RSA keys cannot sign using Ed25519-NONE. Catch misconfiguration at
-    # config-load rather than at first-auth failure.
+    # Cross-check: non-RSA identity keys cannot sign using RSA padding
+    # modes, and RSA keys cannot sign using PQ / Ed25519 algorithms. Catch
+    # misconfiguration at config-load rather than at first-auth failure.
     _key_type = opts.get("key_type", "rsa")
-    if _key_type == "ed25519" and opts["signing_algorithm"] != salt.crypt.ED25519_NONE:
+    _non_rsa_identity_sig = {
+        "ed25519": salt.crypt.ED25519_NONE,
+        "mldsa44": salt.crypt.MLDSA44_NONE,
+        "mldsa65": salt.crypt.MLDSA65_NONE,
+        "mldsa87": salt.crypt.MLDSA87_NONE,
+    }
+    expected_sig = _non_rsa_identity_sig.get(_key_type)
+    if expected_sig and opts["signing_algorithm"] != expected_sig:
         raise salt.exceptions.SaltConfigurationError(
-            f"key_type=ed25519 requires signing_algorithm={salt.crypt.ED25519_NONE}"
+            f"key_type={_key_type} requires signing_algorithm={expected_sig}"
         )
-    if _key_type == "rsa" and opts["signing_algorithm"] == salt.crypt.ED25519_NONE:
-        raise salt.exceptions.SaltConfigurationError(
-            f"signing_algorithm={salt.crypt.ED25519_NONE} requires key_type=ed25519"
-        )
-    # Ed25519 identity requires the KEX auth path. The legacy RSA-OAEP
-    # session-key wrap + X9.31 auth-reply digest signature are RSA-specific
-    # and cannot accommodate an Ed25519 identity. Catch at config load so
-    # operators aren't surprised by an opaque first-auth failure.
     if (
-        _key_type == "ed25519"
+        _key_type == "rsa"
+        and opts["signing_algorithm"] in _non_rsa_identity_sig.values()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"signing_algorithm={opts['signing_algorithm']} requires a "
+            f"non-RSA key_type"
+        )
+    # Non-RSA identity requires the KEX auth path. The legacy RSA-OAEP
+    # session-key wrap + X9.31 auth-reply digest signature are RSA-specific
+    # and cannot accommodate Ed25519 or ML-DSA identities. Catch at config
+    # load so operators aren't surprised by an opaque first-auth failure.
+    if (
+        _key_type != "rsa"
         and opts["encryption_algorithm"] not in salt.crypt.KEX_ALGORITHMS
     ):
         raise salt.exceptions.SaltConfigurationError(
-            f"key_type=ed25519 requires encryption_algorithm to be one of "
+            f"key_type={_key_type} requires encryption_algorithm to be one of "
             f"{list(salt.crypt.KEX_ALGORITHMS)}"
         )
     # X25519 standalone is not FIPS-approved (NIST policy), so OpenSSL's
@@ -4605,6 +4616,30 @@ def apply_minion_config(
             f"ML-KEM-768, which is not available in the OpenSSL this salt "
             f"binary was built against. Requires cryptography>=46 with "
             f"OpenSSL 3.5+ (3.5.4+ FIPS provider for FIPS mode)."
+        )
+    if (
+        opts["encryption_algorithm"] == salt.crypt.MLKEM1024_HKDF_SHA384
+        and not salt.crypt.mlkem1024_available()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"encryption_algorithm={opts['encryption_algorithm']} requires "
+            f"ML-KEM-1024 (CNSA 2.0 Category 5), which is not available in "
+            f"the OpenSSL this salt binary was built against. Requires "
+            f"cryptography>=46 with OpenSSL 3.5+ (3.5.4+ FIPS provider)."
+        )
+    # ML-DSA key types: refuse if the underlying library can't materialize
+    # the selected security level. ML-DSA-87 is the CNSA 2.0 requirement.
+    _mldsa_level = {
+        "mldsa44": 44,
+        "mldsa65": 65,
+        "mldsa87": 87,
+    }.get(_key_type)
+    if _mldsa_level is not None and not salt.crypt.mldsa_available(_mldsa_level):
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type={_key_type} requires ML-DSA-{_mldsa_level}, which is "
+            f"not available in the OpenSSL this salt binary was built "
+            f"against. Requires cryptography>=46 with OpenSSL 3.5.4+ FIPS "
+            f"provider."
         )
 
     # Store original `cachedir` value, before overriding,
