@@ -65,19 +65,25 @@ def test_stock_module_rejected_on_resource_target(salt_minion, salt_cli, fun, ar
 
 def test_per_type_override_reachable_on_resource_target(salt_minion, salt_cli):
     """
-    Positive case: ``test.ping`` IS shipped as a per-type override at
-    ``salt/resources/dummy/modules/test.py``, so it MUST be reachable
-    on a dummy resource target.  Without this test, a regression that
-    over-restricts the loader (e.g. drops every layer including the
-    in-tree overlay) would still pass the deny-by-default tests above.
+    Positive case: ``dummy_probe.whoami`` ships as a per-type override
+    at ``salt/resources/dummy/modules/dummy_probe.py``, so it MUST be
+    reachable on a dummy resource target.  Without this test, a
+    regression that over-restricts the loader (e.g. drops every layer
+    including the in-tree overlay) would still pass the
+    deny-by-default tests above.
+
+    The probe module name deliberately does NOT collide with any
+    common cross-type module (``grains`` / ``saltutil`` / ``state`` /
+    ``sys`` / ``test``) so the test exercises per-type-overlay
+    reachability without re-entering the module-level shadow trap.
     """
-    ret = salt_cli.run("test.ping", minion_tgt="dummy-0000001")
+    ret = salt_cli.run("dummy_probe.whoami", minion_tgt="dummy-0000001")
     assert ret.returncode == 0, ret
     if isinstance(ret.data, dict):
         payload = ret.data.get("dummy-0000001", ret.data)
     else:
         payload = ret.data
-    assert payload is True, ret.data
+    assert payload == "dummy-per-type-override", ret.data
 
 
 def test_grains_setval_does_not_touch_managing_minion(

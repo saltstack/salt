@@ -6,24 +6,22 @@ Builds a real ``SMinion`` with the ``dummy`` resource type enabled and
 dispatches through its real :attr:`resource_loaders` dict -- the merged
 loader a salt resource job would actually hit. Validates:
 
-* Common ``grains``/``saltutil``/``sys`` verbs are reachable through
-  the per-resource-type loader (dummy ships no per-type override for
-  these, so the common modules apply directly).
+* Common ``grains``/``saltutil``/``sys``/``test`` verbs are reachable
+  through the per-resource-type loader.  Dummy ships NO per-type
+  override that collides with a common module name, so the common
+  modules apply directly for all of ``grains.*`` / ``saltutil.*`` /
+  ``sys.*`` / ``test.*``.
 * Common ``test.ping`` delegates to the plugin's ``<rtype>.ping``
-  when present, else returns ``True``.  Dummy ships a per-type override
-  at ``salt/resources/dummy/modules/test.py`` whose single ``ping()``
-  verb shadows the common ``test`` module entirely (LazyLoader
-  resolves per MODULE, not per function), but the net observable is
-  identical for dummy: ``test.ping`` returns ``True``.
+  when present (dummy ships ``ping`` in
+  ``salt/resources/dummy/__init__.py``), else returns ``True``.
 * ``saltutil.refresh_grains`` reaches through to the minion's
   ``saltutil.refresh_resources`` hook.
 
-The common ``test.echo``/``test.version``/etc. verbs are covered by
-the unit test suite; this file deliberately doesn't try to reach them
-through dummy's loader because dummy's per-type override shadows the
-whole common ``test`` module.  Resource types that ship NO per-type
-``test.py`` get those common verbs automatically; dummy is a
-specific-override case.
+Dummy's per-type overlay lives at
+``salt/resources/dummy/modules/dummy_probe.py`` and uses the
+non-colliding module name ``dummy_probe`` -- that way per-type
+overlay reachability is still tested (via the loader-strict
+integration suite) without shadowing any common module.
 
 No master is required -- the resource dispatch is purely a minion-local
 loader walk here.

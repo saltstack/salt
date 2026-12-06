@@ -33,7 +33,7 @@ Per-type submodules:
 .. toctree::
     :maxdepth: 1
 
-    salt.resources.dummy.modules.test
+    salt.resources.dummy.modules.dummy_probe
     salt.resources.ssh.modules.cmd
     salt.resources.ssh.modules.pkg
     salt.resources.ssh.modules.state
