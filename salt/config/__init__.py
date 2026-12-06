@@ -4580,6 +4580,22 @@ def apply_minion_config(
             f"key_type=ed25519 requires encryption_algorithm to be one of "
             f"{list(salt.crypt.KEX_ALGORITHMS)}"
         )
+    # X25519 availability depends on the specific OpenSSL FIPS provider
+    # linked against -- OpenSSL 3.5's FIPS module exposes X25519; older
+    # 3.0-era FIPS modules do not. Probe at runtime rather than inferring
+    # from fips_mode so operators on an upgraded host aren't locked out.
+    if (
+        opts["encryption_algorithm"] in salt.crypt.KEX_ALGORITHMS
+        and not salt.crypt.x25519_available()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"encryption_algorithm={opts['encryption_algorithm']} requires "
+            f"X25519, which is not available in the OpenSSL this salt "
+            f"binary was built against. This usually means the FIPS "
+            f"provider in use is older than OpenSSL 3.5 (which added "
+            f"X25519 to the FIPS module). Update the salt onedir / "
+            f"OpenSSL, or pick an RSA OAEP variant."
+        )
 
     # Store original `cachedir` value, before overriding,
     # to make overriding more accurate.

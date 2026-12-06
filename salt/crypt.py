@@ -165,6 +165,26 @@ VALID_ENCRYPTION_ALGORITHMS = (
 # session-key wrapping in favor of ephemeral key-agreement + AES-GCM. These
 # are checked in the auth state machine to route into the KEX code path.
 KEX_ALGORITHMS = (X25519_HKDF_SHA256, X25519_MLKEM768_HKDF_SHA256)
+
+
+def x25519_available():
+    """
+    Probe whether the underlying OpenSSL exposes X25519 at runtime.
+
+    Whether X25519 can be used depends on the specific FIPS provider
+    linked against. OpenSSL 3.5's FIPS module (FIPS 140-3 cert #4985)
+    includes X25519 as an approved algorithm; older FIPS providers
+    (OpenSSL 3.0 FIPS module #4282) do not. This probe side-steps the
+    "is fips_mode set?" question entirely: the only thing that matters
+    is whether the configured KEX primitive actually works on this host.
+    """
+    try:
+        x25519.X25519PrivateKey.generate()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 VALID_SIGNING_ALGORITHMS = (
     PKCS1v15_SHA1,
     PKCS1v15_SHA224,

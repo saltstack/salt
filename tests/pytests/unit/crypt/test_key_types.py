@@ -20,6 +20,15 @@ pytest.importorskip("cryptography")
 
 import salt.crypt
 
+# Whether X25519 is actually available depends on the linked OpenSSL +
+# FIPS provider combo, not on a FIPS flag -- OpenSSL 3.5's FIPS module
+# covers X25519, older ones don't. Probe at runtime so the suite stays
+# correct across container refreshes without needing a flag flip.
+skip_if_no_x25519 = pytest.mark.skipif(
+    not salt.crypt.x25519_available(),
+    reason="X25519 unavailable in the underlying OpenSSL (likely an older FIPS provider)",
+)
+
 
 def test_gen_keys_ed25519_roundtrip():
     """
@@ -112,6 +121,7 @@ def test_rsa_oaep_sha256_encryption_roundtrip():
     assert plaintext == b"session-key-material"
 
 
+@skip_if_no_x25519
 def test_x25519_kex_produces_matching_session_keys():
     """
     Two independently-generated X25519 ephemeral peers that each run
@@ -130,6 +140,7 @@ def test_x25519_kex_produces_matching_session_keys():
     assert len(key_a) == 32
 
 
+@skip_if_no_x25519
 def test_x25519_kex_context_binding():
     """
     Different HKDF context strings must produce different session keys even
@@ -144,6 +155,7 @@ def test_x25519_kex_context_binding():
     assert key_1 != key_2
 
 
+@skip_if_no_x25519
 def test_x25519_rejects_non_x25519_private_key():
     """
     ``derive_x25519_session_key`` must refuse a non-X25519 private key --
@@ -209,11 +221,13 @@ def _kex_roundtrip(encryption_algorithm):
     return (aes_material, session_material), (recovered_aes, recovered_session), reply
 
 
+@skip_if_no_x25519
 def test_kex_x25519_roundtrip():
     sent, received, _ = _kex_roundtrip(salt.crypt.X25519_HKDF_SHA256)
     assert sent == received
 
 
+@skip_if_no_x25519
 def test_kex_x25519_mlkem768_hybrid_roundtrip():
     if not salt.crypt.HAS_MLKEM:
         pytest.skip("ML-KEM not available in installed cryptography")
@@ -221,6 +235,7 @@ def test_kex_x25519_mlkem768_hybrid_roundtrip():
     assert sent == received
 
 
+@skip_if_no_x25519
 def test_kex_tampered_aes_wrap_rejected():
     """
     Flipping a byte in the AES-wrapped blob must fail the AEAD tag check
@@ -269,6 +284,7 @@ def test_kex_tampered_aes_wrap_rejected():
         )
 
 
+@skip_if_no_x25519
 def test_kex_tampered_master_ephemeral_rejected():
     """
     Flipping a byte in the master's ephemeral pub must fail signature
@@ -314,6 +330,7 @@ def test_kex_tampered_master_ephemeral_rejected():
         )
 
 
+@skip_if_no_x25519
 def test_kex_minion_ephemeral_sig_proof_of_possession():
     """
     Minion-side ephemeral signing proves long-term-key possession to the
@@ -357,6 +374,32 @@ def test_kex_minion_ephemeral_sig_proof_of_possession():
         "mid",
         "nonce",
     )
+
+
+@pytest.mark.skipif(
+    salt.crypt.x25519_available(),
+    reason="X25519 is available; the no-X25519 validator path is unreachable",
+)
+def test_config_load_rejects_kex_when_x25519_unavailable():
+    """
+    When the underlying OpenSSL does not expose X25519 (older FIPS
+    provider, stripped build, etc.), the config-load validator should
+    refuse KEX algorithm identifiers up front rather than wait for a
+    cryptic ``UnsupportedAlgorithm: X25519 is not supported by this
+    version of OpenSSL`` from cryptography on the first auth attempt.
+    """
+    from salt.config import apply_minion_config
+    from salt.exceptions import SaltConfigurationError
+
+    for alg in salt.crypt.KEX_ALGORITHMS:
+        with pytest.raises(SaltConfigurationError, match="X25519"):
+            apply_minion_config(
+                {
+                    "encryption_algorithm": alg,
+                    "signing_algorithm": salt.crypt.PKCS1v15_SHA256,
+                    "key_type": "rsa",
+                }
+            )
 
 
 def test_key_type_ed25519_blocks_ed25519_through_rsa_signing_path():
