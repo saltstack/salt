@@ -32,6 +32,7 @@ class _ClosedWS:
 
     def __init__(self):
         self.receive_calls = 0
+        self.close_code = 1000
 
     async def receive(self):
         self.receive_calls += 1
@@ -46,6 +47,7 @@ class _BinaryWS:
 
     def __init__(self, data):
         self._data = data
+        self.close_code = None
 
     async def receive(self):
         return aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, self._data, None)
