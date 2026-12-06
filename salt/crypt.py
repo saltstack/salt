@@ -124,6 +124,19 @@ X25519_HKDF_SHA256 = "X25519-HKDF-SHA256"
 # cryptography >= 46 with ML-KEM support).
 X25519_MLKEM768_HKDF_SHA256 = "X25519-MLKEM768-HKDF-SHA256"
 
+# Pure-ML-KEM-768 session establishment: minion generates an ML-KEM-768
+# keypair and sends the public; master encapsulates against it and ships the
+# resulting ciphertext back. HKDF-SHA256 over the shared secret derives the
+# AES-256-GCM session key. This is the FIPS-friendly KEX path -- ML-KEM-768
+# is FIPS 203 approved and included in the salt-shipped FIPS provider (3.5.4+),
+# where plain X25519 is not. Pair with ``key_type=ed25519`` to run a fully
+# post-quantum, FIPS-compatible auth exchange. No forward secrecy against
+# compromise of the minion's long-term identity (there is no ephemeral
+# minion contribution beyond the ML-KEM public); forward secrecy against
+# master-identity compromise is preserved because the shared secret comes
+# from a fresh ML-KEM encapsulation per handshake.
+MLKEM768_HKDF_SHA256 = "MLKEM768-HKDF-SHA256"
+
 # Sizes used for parsing the concatenated ephemeral blobs on the wire.
 _X25519_PUB_LEN = 32
 _MLKEM768_PUB_LEN = 1184
@@ -159,27 +172,63 @@ VALID_ENCRYPTION_ALGORITHMS = (
     OAEP_SHA512,
     X25519_HKDF_SHA256,
     X25519_MLKEM768_HKDF_SHA256,
+    MLKEM768_HKDF_SHA256,
 )
 
-# KEX algorithms: the encryption_algorithm values that bypass RSA-OAEP
-# session-key wrapping in favor of ephemeral key-agreement + AES-GCM. These
-# are checked in the auth state machine to route into the KEX code path.
-KEX_ALGORITHMS = (X25519_HKDF_SHA256, X25519_MLKEM768_HKDF_SHA256)
+# KEX algorithms: encryption_algorithm values that bypass RSA-OAEP session-key
+# wrapping in favor of ephemeral key-agreement + AES-GCM. Checked in the auth
+# state machine to route into the KEX code path.
+KEX_ALGORITHMS = (
+    X25519_HKDF_SHA256,
+    X25519_MLKEM768_HKDF_SHA256,
+    MLKEM768_HKDF_SHA256,
+)
+
+# KEX algorithms whose session-establishment path touches X25519. Standalone
+# X25519 is not FIPS-approved (NIST policy); the FIPS-approved
+# ``X25519MLKEM768`` hybrid is a single native OpenSSL primitive, not the
+# python-side composition of X25519 + ML-KEM used by
+# ``X25519-MLKEM768-HKDF-SHA256``, so that algorithm is also blocked when the
+# linked OpenSSL only exposes X25519 via a FIPS-restricted provider. The pure
+# ``MLKEM768-HKDF-SHA256`` variant is not in this set and remains FIPS-usable.
+KEX_ALGORITHMS_REQUIRING_X25519 = (
+    X25519_HKDF_SHA256,
+    X25519_MLKEM768_HKDF_SHA256,
+)
 
 
 def x25519_available():
     """
     Probe whether the underlying OpenSSL exposes X25519 at runtime.
 
-    Whether X25519 can be used depends on the specific FIPS provider
-    linked against. OpenSSL 3.5's FIPS module (FIPS 140-3 cert #4985)
-    includes X25519 as an approved algorithm; older FIPS providers
-    (OpenSSL 3.0 FIPS module #4282) do not. This probe side-steps the
-    "is fips_mode set?" question entirely: the only thing that matters
-    is whether the configured KEX primitive actually works on this host.
+    Standalone X25519 is not FIPS-approved, so this returns False when the
+    linked OpenSSL only exposes X25519 via a FIPS-restricted provider. The
+    probe side-steps the "is fips_mode set?" question entirely: the only
+    thing that matters is whether the configured KEX primitive actually
+    works on this host.
     """
     try:
         x25519.X25519PrivateKey.generate()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
+def mlkem768_available():
+    """
+    Probe whether ML-KEM-768 can be generated at runtime.
+
+    ML-KEM-768 is FIPS 203 approved and shipped in salt's packaged OpenSSL
+    FIPS provider (3.5.4+). The import-time ``HAS_MLKEM`` flag only tells us
+    the cryptography package exposes the module; this additional runtime
+    probe catches builds where the module is present but the underlying
+    OpenSSL doesn't actually support it (e.g. legacy 3.0 FIPS modules that
+    predate the PQ KEM validation).
+    """
+    if not HAS_MLKEM:
+        return False
+    try:
+        mlkem.MLKEM768PrivateKey.generate()
         return True
     except Exception:  # pylint: disable=broad-except
         return False
@@ -980,24 +1029,34 @@ def kex_minion_generate(encryption_algorithm):
     and returns a handle the minion retains until the master's reply arrives.
 
     :param encryption_algorithm: One of :data:`KEX_ALGORITHMS`.
-    :return: dict with ``x25519_priv``, ``mlkem_priv`` (or ``None``), and
-        ``minion_ephemeral`` (wire bytes for the payload).
+    :return: dict with ``x25519_priv`` (or ``None``), ``mlkem_priv`` (or
+        ``None``), and ``minion_ephemeral`` (wire bytes for the payload).
     """
     if encryption_algorithm not in KEX_ALGORITHMS:
         raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
-    priv_x, pub_x = generate_ephemeral_x25519()
-    if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+    priv_x = None
+    priv_k = None
+    if encryption_algorithm == MLKEM768_HKDF_SHA256:
         if not HAS_MLKEM:
             raise UnsupportedAlgorithm(
-                "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
-                "with ML-KEM support"
+                "MLKEM768-HKDF-SHA256 requires cryptography>=46 with ML-KEM support"
             )
         priv_k = mlkem.MLKEM768PrivateKey.generate()
-        pub_k = priv_k.public_key().public_bytes_raw()
-        ephemeral_bytes = pub_x + pub_k
+        ephemeral_bytes = priv_k.public_key().public_bytes_raw()
     else:
-        priv_k = None
-        ephemeral_bytes = pub_x
+        # Algorithms that still include an X25519 component.
+        priv_x, pub_x = generate_ephemeral_x25519()
+        if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+            if not HAS_MLKEM:
+                raise UnsupportedAlgorithm(
+                    "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
+                    "with ML-KEM support"
+                )
+            priv_k = mlkem.MLKEM768PrivateKey.generate()
+            pub_k = priv_k.public_key().public_bytes_raw()
+            ephemeral_bytes = pub_x + pub_k
+        else:
+            ephemeral_bytes = pub_x
     return {
         "x25519_priv": priv_x,
         "mlkem_priv": priv_k,
@@ -1067,30 +1126,51 @@ def kex_master_reply(
     """
     if encryption_algorithm not in KEX_ALGORITHMS:
         raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
-    pub_x_bytes = minion_ephemeral[:_X25519_PUB_LEN]
-    minion_pub_x = x25519.X25519PublicKey.from_public_bytes(pub_x_bytes)
 
-    master_priv_x, master_pub_x_bytes = generate_ephemeral_x25519()
-    ss_x = master_priv_x.exchange(minion_pub_x)
-
-    if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+    if encryption_algorithm == MLKEM768_HKDF_SHA256:
         if not HAS_MLKEM:
             raise UnsupportedAlgorithm(
-                "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
-                "with ML-KEM support"
+                "MLKEM768-HKDF-SHA256 requires cryptography>=46 with ML-KEM support"
             )
-        pub_k_bytes = minion_ephemeral[
-            _X25519_PUB_LEN : _X25519_PUB_LEN + _MLKEM768_PUB_LEN
-        ]
-        minion_pub_k = mlkem.MLKEM768PublicKey.from_public_bytes(pub_k_bytes)
+        # Minion ephemeral is the ML-KEM-768 public key only. Master
+        # encapsulates against it; ``master_ephemeral`` carries the
+        # resulting ciphertext.
+        minion_pub_k = mlkem.MLKEM768PublicKey.from_public_bytes(
+            minion_ephemeral[:_MLKEM768_PUB_LEN]
+        )
         ss_k, ct_k = minion_pub_k.encapsulate()
-        shared = ss_x + ss_k
-        master_ephemeral_bytes = master_pub_x_bytes + ct_k
-        hybrid_ct = ct_k
-    else:
-        shared = ss_x
-        master_ephemeral_bytes = master_pub_x_bytes
+        shared = ss_k
+        master_ephemeral_bytes = ct_k
+        # For pure-PQ, the ML-KEM ciphertext IS the master ephemeral payload
+        # and is already covered by the transcript signature over
+        # ``master_ephemeral_bytes``. Leave ``hybrid_ct`` empty so the HKDF
+        # context doesn't double-hash the same bytes.
         hybrid_ct = b""
+    else:
+        pub_x_bytes = minion_ephemeral[:_X25519_PUB_LEN]
+        minion_pub_x = x25519.X25519PublicKey.from_public_bytes(pub_x_bytes)
+
+        master_priv_x, master_pub_x_bytes = generate_ephemeral_x25519()
+        ss_x = master_priv_x.exchange(minion_pub_x)
+
+        if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+            if not HAS_MLKEM:
+                raise UnsupportedAlgorithm(
+                    "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
+                    "with ML-KEM support"
+                )
+            pub_k_bytes = minion_ephemeral[
+                _X25519_PUB_LEN : _X25519_PUB_LEN + _MLKEM768_PUB_LEN
+            ]
+            minion_pub_k = mlkem.MLKEM768PublicKey.from_public_bytes(pub_k_bytes)
+            ss_k, ct_k = minion_pub_k.encapsulate()
+            shared = ss_x + ss_k
+            master_ephemeral_bytes = master_pub_x_bytes + ct_k
+            hybrid_ct = ct_k
+        else:
+            shared = ss_x
+            master_ephemeral_bytes = master_pub_x_bytes
+            hybrid_ct = b""
 
     aes_key = HKDF(
         algorithm=hashes.SHA256(),
@@ -1154,16 +1234,26 @@ def kex_minion_consume(
     aes_wrap = master_reply["aes_wrap"]
     session_wrap = master_reply["session_wrap"]
 
-    master_pub_x_bytes = master_eph[:_X25519_PUB_LEN]
-    if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+    # Parse the master's ephemeral bytes according to the KEX variant.
+    if encryption_algorithm == MLKEM768_HKDF_SHA256:
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                "MLKEM768-HKDF-SHA256 requires cryptography>=46 with ML-KEM support"
+            )
+        ct_k = master_eph[:_MLKEM768_CT_LEN]
+        hybrid_ct = b""
+        master_pub_x_bytes = b""
+    elif encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
         if not HAS_MLKEM:
             raise UnsupportedAlgorithm(
                 "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
                 "with ML-KEM support"
             )
+        master_pub_x_bytes = master_eph[:_X25519_PUB_LEN]
         ct_k = master_eph[_X25519_PUB_LEN : _X25519_PUB_LEN + _MLKEM768_CT_LEN]
         hybrid_ct = ct_k
     else:
+        master_pub_x_bytes = master_eph[:_X25519_PUB_LEN]
         ct_k = b""
         hybrid_ct = b""
 
@@ -1182,13 +1272,17 @@ def kex_minion_consume(
             "KEX master-ephemeral signature failed; discarding reply"
         )
 
-    master_pub_x = x25519.X25519PublicKey.from_public_bytes(master_pub_x_bytes)
-    ss_x = minion_kex_handle["x25519_priv"].exchange(master_pub_x)
-    if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
-        ss_k = minion_kex_handle["mlkem_priv"].decapsulate(ct_k)
-        shared = ss_x + ss_k
+    # Derive the shared secret -- pure-PQ, hybrid, or X25519-only.
+    if encryption_algorithm == MLKEM768_HKDF_SHA256:
+        shared = minion_kex_handle["mlkem_priv"].decapsulate(ct_k)
     else:
-        shared = ss_x
+        master_pub_x = x25519.X25519PublicKey.from_public_bytes(master_pub_x_bytes)
+        ss_x = minion_kex_handle["x25519_priv"].exchange(master_pub_x)
+        if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+            ss_k = minion_kex_handle["mlkem_priv"].decapsulate(ct_k)
+            shared = ss_x + ss_k
+        else:
+            shared = ss_x
 
     aes_key = HKDF(
         algorithm=hashes.SHA256(),
