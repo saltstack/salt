@@ -6,6 +6,26 @@
 Add release specific details below
 -->
 
+{% raw %}
+## Jinja `path_join` filter: leading `..` now dropped
+> :warning: **Behavior change for templates**: <br>
+The fix for CVE-2026-47799 ([#69512](https://github.com/saltstack/salt/issues/69512))
+hardens ``salt.utils.path.join()``, which is also the Jinja filter
+``path_join``. Every argument after the first now has its leading ``..``
+components removed, so the result always stays below the first argument.
+Templates that used ``..`` in a later argument to go up a level get a
+different path:
+>
+> ```jinja
+> {{ '/srv/app/cron' | path_join('../data') }}
+> ```
+>
+> This returned ``/srv/app/data`` before and returns ``/srv/app/cron/data``
+> now. To go up a level on purpose, put the ``..`` in the first argument,
+> for example ``{{ '/srv/app/cron/..' | path_join('data') }}``, which
+> returns ``/srv/app/data``.
+{% endraw %}
+
 <!--
 Do not edit the changelog below.
 This is auto generated.
