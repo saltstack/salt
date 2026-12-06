@@ -20,6 +20,7 @@ from salt.transport.tcp import (
     _get_bind_addr,
     _get_socket,
     _set_tcp_keepalive,
+    _tls_server_name,
 )
 
 log = logging.getLogger(__name__)
@@ -183,8 +184,16 @@ class PublishClient(salt.transport.base.PublishClient):
                     else:
                         url = "http://ipc.saltproject.io/ws"
                 log.debug("pub client connect %r %r", url, ctx)
+                connect_kwargs = {"ssl": ctx}
+                if self.ssl:
+                    server_name = _tls_server_name(self.opts)
+                    if server_name is not None:
+                        # The URL still routes to the resolved address; SNI
+                        # and certificate verification use the configured
+                        # master name. See salt.transport.tcp._tls_server_name.
+                        connect_kwargs["server_hostname"] = server_name
                 ws = await asyncio.wait_for(
-                    session.ws_connect(url, ssl=ctx),
+                    session.ws_connect(url, **connect_kwargs),
                     timeout if timeout is not None else 5,
                 )
                 # For SSL connections, give handshake time to complete and fail if invalid
@@ -791,7 +800,15 @@ class RequestClient(salt.transport.base.RequestClient):
             URL = self.get_master_uri(self.opts)
 
         log.debug("Connect to %s %s", URL, ctx)
-        self.ws = await self.session.ws_connect(URL, ssl=ctx)
+        connect_kwargs = {"ssl": ctx}
+        if self.ssl:
+            server_name = _tls_server_name(self.opts)
+            if server_name is not None:
+                # The URL still routes to the resolved address; SNI and
+                # certificate verification use the configured master name.
+                # See salt.transport.tcp._tls_server_name.
+                connect_kwargs["server_hostname"] = server_name
+        self.ws = await self.session.ws_connect(URL, **connect_kwargs)
 
     async def send(self, load, timeout=60):
         if self.sending or self._closing:
