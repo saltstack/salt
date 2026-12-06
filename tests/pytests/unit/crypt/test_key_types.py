@@ -398,18 +398,22 @@ def test_kex_minion_ephemeral_sig_proof_of_possession():
     salt.crypt.x25519_available(),
     reason="X25519 is available; the no-X25519 validator path is unreachable",
 )
-def test_config_load_rejects_kex_when_x25519_unavailable():
+def test_config_load_rejects_x25519_kex_when_x25519_unavailable():
     """
     When the underlying OpenSSL does not expose X25519 (older FIPS
     provider, stripped build, etc.), the config-load validator should
-    refuse KEX algorithm identifiers up front rather than wait for a
-    cryptic ``UnsupportedAlgorithm: X25519 is not supported by this
-    version of OpenSSL`` from cryptography on the first auth attempt.
+    refuse the X25519-dependent KEX algorithms up front rather than
+    wait for a cryptic ``UnsupportedAlgorithm: X25519 is not supported
+    by this version of OpenSSL`` from cryptography on the first auth.
+
+    Iterates only ``KEX_ALGORITHMS_REQUIRING_X25519``; the pure-ML-KEM
+    variants surface a different error (ML-KEM availability) covered by
+    ``test_config_load_rejects_mlkem_kex_when_mlkem_unavailable``.
     """
     from salt.config import apply_minion_config
     from salt.exceptions import SaltConfigurationError
 
-    for alg in salt.crypt.KEX_ALGORITHMS:
+    for alg in salt.crypt.KEX_ALGORITHMS_REQUIRING_X25519:
         with pytest.raises(SaltConfigurationError, match="X25519"):
             apply_minion_config(
                 {
@@ -418,6 +422,38 @@ def test_config_load_rejects_kex_when_x25519_unavailable():
                     "key_type": "rsa",
                 }
             )
+
+
+def test_config_load_rejects_mlkem_kex_when_mlkem_unavailable():
+    """
+    Mirror of the X25519 rejection test but for the pure-ML-KEM KEX
+    variants. Runs only when the specific ML-KEM level is unavailable;
+    in that case the validator must surface a clear ML-KEM-specific
+    error instead of letting the first auth attempt fail with a cryptic
+    cryptography-level UnsupportedAlgorithm.
+    """
+    from salt.config import apply_minion_config
+    from salt.exceptions import SaltConfigurationError
+
+    probes = (
+        (salt.crypt.MLKEM768_HKDF_SHA256, salt.crypt.mlkem768_available),
+        (salt.crypt.MLKEM1024_HKDF_SHA384, salt.crypt.mlkem1024_available),
+    )
+    saw_a_rejection = False
+    for alg, probe in probes:
+        if probe():
+            continue
+        saw_a_rejection = True
+        with pytest.raises(SaltConfigurationError, match="ML-KEM"):
+            apply_minion_config(
+                {
+                    "encryption_algorithm": alg,
+                    "signing_algorithm": salt.crypt.PKCS1v15_SHA256,
+                    "key_type": "rsa",
+                }
+            )
+    if not saw_a_rejection:
+        pytest.skip("Both ML-KEM variants are available; no rejection path to test")
 
 
 def test_key_type_ed25519_blocks_ed25519_through_rsa_signing_path():
