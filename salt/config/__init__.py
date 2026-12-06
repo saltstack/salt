@@ -138,6 +138,9 @@ VALID_OPTS = immutabletypes.freeze(
         # The fingerprint of the master key may be specified to increase security. Generate
         # a master fingerprint with `salt-key -F master`
         "master_finger": str,
+        # SSDP master discovery is unauthenticated; without master_finger set, discovery
+        # will refuse to run unless this is explicitly set to True.
+        "discovery_insecure_auth": bool,
         # Deprecated in 2019.2.0. Use 'random_master' instead.
         # Do not remove! Keep as an alias for usability.
         "master_shuffle": bool,
@@ -697,6 +700,9 @@ VALID_OPTS = immutabletypes.freeze(
         # Subsystem to use to maintain eauth tokens. By default, tokens are stored on the local
         # filesystem
         "eauth_tokens": str,
+        # Restore pre-CVE-2026-41865 behavior: any valid, non-expired eauth token may access the
+        # salt-api event stream, regardless of '@events' ACL. Insecure; secure by default.
+        "events_insecure_auth": bool,
         # The number of open files a daemon is allowed to have open. Frequently needs to be increased
         # higher than the system default in order to account for the way zeromq consumes file handles.
         "max_open_files": int,
@@ -918,6 +924,11 @@ VALID_OPTS = immutabletypes.freeze(
         "minion_jid_queue_hwm": int,
         # Minion data cache driver (one of salt.cache.* modules)
         "cache": str,
+        # Master-only: allow the cache runner (runner.cache.*) to access the
+        # minions/minions_pre/minions_rejected/minions_denied banks, which
+        # are blocked by default since they hold grains/pillar/mine data for
+        # every minion.
+        "cache_runner_allow_minions_bank": bool,
         # Enables a fast in-memory cache booster and sets the expiration time.
         "memcache_expire_seconds": int,
         # Set a memcache limit in items (bank + key) per cache storage (driver + driver_opts).
@@ -1340,6 +1351,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "extmod_blacklist": {},
         "minion_sign_messages": False,
         "discovery": False,
+        "discovery_insecure_auth": False,
         "schedule": {},
         "ssh_merge_pillar": True,
         "disabled_requisites": [],
@@ -1374,6 +1386,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "pki_dir": os.path.join(salt.syspaths.LIB_STATE_DIR, "pki", "master"),
         "key_cache": "",
         "cachedir": os.path.join(salt.syspaths.CACHE_DIR, "master"),
+        "cache_runner_allow_minions_bank": False,
         "file_roots": {
             "base": [salt.syspaths.BASE_FILE_ROOTS_DIR, salt.syspaths.SPM_FORMULA_PATH]
         },
@@ -1502,6 +1515,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "keep_acl_in_token": False,
         "eauth_acl_module": "",
         "eauth_tokens": "localfs",
+        "events_insecure_auth": False,
         "extension_modules": os.path.join(salt.syspaths.CACHE_DIR, "master", "extmods"),
         "module_dirs": [],
         "file_recv": False,
@@ -3971,6 +3985,17 @@ def _update_discovery_config(opts):
         if opts.get("__role") != "minion":
             for key in ["attempts", "pause", "match"]:
                 del discovery_config[key]
+        elif not opts.get("master_finger") and not opts.get("discovery_insecure_auth"):
+            raise salt.exceptions.SaltConfigurationError(
+                "The 'discovery' option is enabled but 'master_finger' is not "
+                "set. SSDP master discovery is unauthenticated: without a "
+                "pinned master public key fingerprint, a rogue responder on "
+                "the network could redirect this minion to an "
+                "attacker-controlled master. Set 'master_finger' to the "
+                "fingerprint of the intended master's public key, or set "
+                "'discovery_insecure_auth: True' to explicitly accept this "
+                "risk."
+            )
         opts["discovery"] = salt.utils.dictupdate.update(
             discovery_config, opts["discovery"], True, True
         )

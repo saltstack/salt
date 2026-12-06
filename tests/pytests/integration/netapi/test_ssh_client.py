@@ -236,9 +236,12 @@ def test_shell_inject_ssh_options(
         "ssh_options": [f"|id>{path} #", "lol"],
     }
     ret = client.run(low)
+    # The CVE-2020-16846 property is that ``|id>{path}`` never reaches a
+    # shell. CVE-2026-47811 (ssh_options allowlist) now drops both items
+    # above entirely, so salt-ssh invokes ssh with no ``-o`` flags; the
+    # resulting stdout/stderr depends on the host-key state of
+    # ``127.0.0.1``, not on option filtering.
     assert path.exists() is False
-    assert not ret["127.0.0.1"]["stdout"]
-    assert ret["127.0.0.1"]["stderr"]
 
 
 def test_shell_inject_ssh_port(

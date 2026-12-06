@@ -1091,6 +1091,7 @@ def unzip(
                 excludes = [str(excludes)]
 
             cleaned_files.extend([x for x in files if x not in excludes])
+            abs_dest = os.path.abspath(dest)
             for target in cleaned_files:
                 if target not in excludes:
                     if salt.utils.platform.is_windows() is False:
@@ -1098,7 +1099,40 @@ def unzip(
                         # Check if zipped file is a symbolic link
                         if stat.S_ISLNK(info.external_attr >> 16):
                             source = zfile.read(target)
-                            os.symlink(source, os.path.join(dest, target))
+                            if isinstance(source, bytes):
+                                source = source.decode()
+                            symlink_path = os.path.join(dest, target)
+                            abs_symlink_path = os.path.normpath(
+                                os.path.abspath(symlink_path)
+                            )
+                            if not (
+                                abs_symlink_path == abs_dest
+                                or abs_symlink_path.startswith(abs_dest + os.sep)
+                            ):
+                                raise CommandExecutionError(
+                                    "Refusing to extract '{}': path would be"
+                                    " outside extraction directory".format(target)
+                                )
+                            if os.path.isabs(source):
+                                raise CommandExecutionError(
+                                    "Refusing to extract '{}': symlink target is"
+                                    " an absolute path".format(target)
+                                )
+                            abs_source_path = os.path.normpath(
+                                os.path.abspath(
+                                    os.path.join(os.path.dirname(symlink_path), source)
+                                )
+                            )
+                            if not (
+                                abs_source_path == abs_dest
+                                or abs_source_path.startswith(abs_dest + os.sep)
+                            ):
+                                raise CommandExecutionError(
+                                    "Refusing to extract '{}': symlink target"
+                                    " would be outside extraction"
+                                    " directory".format(target)
+                                )
+                            os.symlink(source, symlink_path)
                             continue
                     # file.extract is expecting the password to be a bytestring
                     if password:

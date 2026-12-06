@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import time
 
+import psutil
 import pytest
 from pytestshellutils.exceptions import FactoryTimeout
 
@@ -11,6 +12,30 @@ import salt.utils.platform
 from tests.conftest import FIPS_TESTRUN
 
 log = logging.getLogger(__name__)
+
+
+# Tests in this package start and stop multiple masters and minions which
+# drives memory usage high enough to invoke the OOM killer on
+# resource-constrained CI runners. On the x86_64 ubuntu-24.04 hosted
+# runners (7 GB RAM + 4 GB swap) the per-test master+minion restart cycle
+# occasionally pushes the pytest process past the runner limit mid-setup,
+# producing an opaque SIGTERM (exit 143) that kills the whole chunk
+# instead of just the test. Reinstate the per-test skip gate removed by
+# the pyzmq-pin commit (006b03a68e9); the pyzmq fix cut the leak rate but
+# did not eliminate the burst memory demand on fixture restart.
+_MEMORY_PRESSURE_TESTS = {
+    "test_stopped_first_master",
+    "test_stopped_second_master",
+    "test_minion_reconnection_attempts",
+}
+
+
+@pytest.fixture(autouse=True)
+def _skip_under_memory_pressure(request):
+    if request.node.name in _MEMORY_PRESSURE_TESTS:
+        mem_pct = psutil.virtual_memory().percent
+        if mem_pct >= 65:
+            pytest.skip(f"Skipping multimaster test: system memory at {mem_pct:.1f}%")
 
 
 @pytest.fixture(scope="package")
