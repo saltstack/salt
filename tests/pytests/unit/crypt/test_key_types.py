@@ -167,6 +167,198 @@ def test_encryption_algorithm_catalog_includes_new_ids():
         assert alg in salt.crypt.VALID_ENCRYPTION_ALGORITHMS
 
 
+def _kex_roundtrip(encryption_algorithm):
+    """
+    End-to-end helper driving a full KEX round-trip between simulated
+    master + minion identities. Returns the recovered (aes, session) tuple
+    plus the master-side tuple so callers can assert equality.
+    """
+    master_priv_pem, master_pub_pem = salt.crypt.gen_keys(keysize=2048)
+    minion_priv_pem, minion_pub_pem = salt.crypt.gen_keys(keysize=2048)
+    master_priv = salt.crypt.PrivateKey.from_str(master_priv_pem)
+    master_pub = salt.crypt.PublicKey.from_str(master_pub_pem)
+    minion_id = "minion-xyz"
+    nonce = "0123456789abcdef"
+    aes_material = b"_aes_session_secret_value_"
+    session_material = b"_per_minion_session_key_bytes_"
+
+    handle = salt.crypt.kex_minion_generate(encryption_algorithm)
+    reply = salt.crypt.kex_master_reply(
+        encryption_algorithm,
+        handle["minion_ephemeral"],
+        master_priv,
+        salt.crypt.PKCS1v15_SHA256,
+        master_pub_pem.encode(),
+        minion_pub_pem.encode(),
+        aes_material,
+        session_material,
+        minion_id,
+        nonce,
+    )
+    recovered_aes, recovered_session = salt.crypt.kex_minion_consume(
+        encryption_algorithm,
+        reply,
+        handle,
+        master_pub,
+        salt.crypt.PKCS1v15_SHA256,
+        master_pub_pem.encode(),
+        minion_pub_pem.encode(),
+        minion_id,
+        nonce,
+    )
+    return (aes_material, session_material), (recovered_aes, recovered_session), reply
+
+
+def test_kex_x25519_roundtrip():
+    sent, received, _ = _kex_roundtrip(salt.crypt.X25519_HKDF_SHA256)
+    assert sent == received
+
+
+def test_kex_x25519_mlkem768_hybrid_roundtrip():
+    if not salt.crypt.HAS_MLKEM:
+        pytest.skip("ML-KEM not available in installed cryptography")
+    sent, received, _ = _kex_roundtrip(salt.crypt.X25519_MLKEM768_HKDF_SHA256)
+    assert sent == received
+
+
+def test_kex_tampered_aes_wrap_rejected():
+    """
+    Flipping a byte in the AES-wrapped blob must fail the AEAD tag check
+    on the minion side. (Also implicitly: the signature already covered
+    sha256(aes_wrap), so the sig check fires first.)
+    """
+    master_priv_pem, master_pub_pem = salt.crypt.gen_keys(keysize=2048)
+    minion_priv_pem, minion_pub_pem = salt.crypt.gen_keys(keysize=2048)
+    master_priv = salt.crypt.PrivateKey.from_str(master_priv_pem)
+    master_pub = salt.crypt.PublicKey.from_str(master_pub_pem)
+    minion_id, nonce = "mid", "nonce"
+
+    handle = salt.crypt.kex_minion_generate(salt.crypt.X25519_HKDF_SHA256)
+    reply = salt.crypt.kex_master_reply(
+        salt.crypt.X25519_HKDF_SHA256,
+        handle["minion_ephemeral"],
+        master_priv,
+        salt.crypt.PKCS1v15_SHA256,
+        master_pub_pem.encode(),
+        minion_pub_pem.encode(),
+        b"aes",
+        b"session",
+        minion_id,
+        nonce,
+    )
+    # Tamper with the AES wrap.
+    tampered = bytearray(reply["aes_wrap"])
+    tampered[-1] ^= 0x01
+    reply["aes_wrap"] = bytes(tampered)
+
+    from salt.exceptions import AuthenticationError
+
+    # Signature covers sha256(aes_wrap), so tamper fails sig verify before
+    # any AES-GCM unwrap is attempted.
+    with pytest.raises(AuthenticationError, match="signature failed"):
+        salt.crypt.kex_minion_consume(
+            salt.crypt.X25519_HKDF_SHA256,
+            reply,
+            handle,
+            master_pub,
+            salt.crypt.PKCS1v15_SHA256,
+            master_pub_pem.encode(),
+            minion_pub_pem.encode(),
+            minion_id,
+            nonce,
+        )
+
+
+def test_kex_tampered_master_ephemeral_rejected():
+    """
+    Flipping a byte in the master's ephemeral pub must fail signature
+    verification -- an MITM attempting to substitute its own ephemeral
+    cannot forge the master's long-term-key signature over the transcript.
+    """
+    master_priv_pem, master_pub_pem = salt.crypt.gen_keys(keysize=2048)
+    minion_priv_pem, minion_pub_pem = salt.crypt.gen_keys(keysize=2048)
+    master_priv = salt.crypt.PrivateKey.from_str(master_priv_pem)
+    master_pub = salt.crypt.PublicKey.from_str(master_pub_pem)
+    minion_id, nonce = "mid", "nonce"
+
+    handle = salt.crypt.kex_minion_generate(salt.crypt.X25519_HKDF_SHA256)
+    reply = salt.crypt.kex_master_reply(
+        salt.crypt.X25519_HKDF_SHA256,
+        handle["minion_ephemeral"],
+        master_priv,
+        salt.crypt.PKCS1v15_SHA256,
+        master_pub_pem.encode(),
+        minion_pub_pem.encode(),
+        b"aes",
+        b"session",
+        minion_id,
+        nonce,
+    )
+    tampered = bytearray(reply["master_ephemeral"])
+    tampered[0] ^= 0x01
+    reply["master_ephemeral"] = bytes(tampered)
+
+    from salt.exceptions import AuthenticationError
+
+    with pytest.raises(AuthenticationError):
+        salt.crypt.kex_minion_consume(
+            salt.crypt.X25519_HKDF_SHA256,
+            reply,
+            handle,
+            master_pub,
+            salt.crypt.PKCS1v15_SHA256,
+            master_pub_pem.encode(),
+            minion_pub_pem.encode(),
+            minion_id,
+            nonce,
+        )
+
+
+def test_kex_minion_ephemeral_sig_proof_of_possession():
+    """
+    Minion-side ephemeral signing proves long-term-key possession to the
+    master. Verify the master-side verifier accepts a valid sig and
+    rejects a wrong-key sig.
+    """
+    minion_priv_pem, minion_pub_pem = salt.crypt.gen_keys(keysize=2048)
+    attacker_priv_pem, _ = salt.crypt.gen_keys(keysize=2048)
+    minion_priv = salt.crypt.PrivateKey.from_str(minion_priv_pem)
+    minion_pub = salt.crypt.PublicKey.from_str(minion_pub_pem)
+    attacker_priv = salt.crypt.PrivateKey.from_str(attacker_priv_pem)
+
+    handle = salt.crypt.kex_minion_generate(salt.crypt.X25519_HKDF_SHA256)
+    good_sig = salt.crypt.kex_sign_ephemeral(
+        minion_priv,
+        salt.crypt.PKCS1v15_SHA256,
+        handle["minion_ephemeral"],
+        "mid",
+        "nonce",
+    )
+    assert salt.crypt.kex_verify_ephemeral(
+        minion_pub,
+        salt.crypt.PKCS1v15_SHA256,
+        handle["minion_ephemeral"],
+        good_sig,
+        "mid",
+        "nonce",
+    )
+    bad_sig = salt.crypt.kex_sign_ephemeral(
+        attacker_priv,
+        salt.crypt.PKCS1v15_SHA256,
+        handle["minion_ephemeral"],
+        "mid",
+        "nonce",
+    )
+    assert not salt.crypt.kex_verify_ephemeral(
+        minion_pub,
+        salt.crypt.PKCS1v15_SHA256,
+        handle["minion_ephemeral"],
+        bad_sig,
+        "mid",
+        "nonce",
+    )
+
+
 def test_signing_algorithm_catalog_includes_new_ids():
     for alg in (
         salt.crypt.PKCS1v15_SHA256,

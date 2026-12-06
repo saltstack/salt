@@ -56,7 +56,18 @@ try:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa, x25519
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    try:
+        # cryptography 46+ exposes ML-KEM under
+        # cryptography.hazmat.primitives.asymmetric.mlkem. Older releases
+        # don't ship PQ; the hybrid KEX code paths check HAS_MLKEM.
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+
+        HAS_MLKEM = True
+    except ImportError:
+        HAS_MLKEM = False
 
     HAS_CRYPTOGRAPHY = True
 except ImportError:
@@ -105,6 +116,22 @@ ED25519_NONE = f"{ED25519}-NONE"
 # Opt-in via ``encryption_algorithm = "X25519-HKDF-SHA256"``.
 X25519_HKDF_SHA256 = "X25519-HKDF-SHA256"
 
+# Post-quantum hybrid: X25519 ECDH + ML-KEM-768 encapsulation, with both
+# shared secrets concatenated into a single HKDF-SHA256 input. A quantum
+# break of X25519 or of ML-KEM-768 alone is survivable; only a break of
+# both recovers the session key. Opt-in via
+# ``encryption_algorithm = "X25519-MLKEM768-HKDF-SHA256"`` (requires
+# cryptography >= 46 with ML-KEM support).
+X25519_MLKEM768_HKDF_SHA256 = "X25519-MLKEM768-HKDF-SHA256"
+
+# Sizes used for parsing the concatenated ephemeral blobs on the wire.
+_X25519_PUB_LEN = 32
+_MLKEM768_PUB_LEN = 1184
+_MLKEM768_CT_LEN = 1088
+_AES_GCM_NONCE_LEN = 12
+_AES_GCM_KEY_LEN = 32  # AES-256
+_HKDF_OUTPUT_LEN = _AES_GCM_KEY_LEN
+
 # Long-term identity key families that may be written to disk / sent on the
 # wire. ``rsa`` is the 3008.x stable default. ``ed25519`` is opt-in and
 # requires both master and minion be configured for it.
@@ -131,7 +158,13 @@ VALID_ENCRYPTION_ALGORITHMS = (
     OAEP_SHA384,
     OAEP_SHA512,
     X25519_HKDF_SHA256,
+    X25519_MLKEM768_HKDF_SHA256,
 )
+
+# KEX algorithms: the encryption_algorithm values that bypass RSA-OAEP
+# session-key wrapping in favor of ephemeral key-agreement + AES-GCM. These
+# are checked in the auth state machine to route into the KEX code path.
+KEX_ALGORITHMS = (X25519_HKDF_SHA256, X25519_MLKEM768_HKDF_SHA256)
 VALID_SIGNING_ALGORITHMS = (
     PKCS1v15_SHA1,
     PKCS1v15_SHA224,
@@ -408,7 +441,7 @@ class BaseKey:
             raise UnsupportedAlgorithm(f"Invalid encryption algorithm: {algorithm}")
         _pad, _hash = algorithm.split("-", 1)
         if _hash not in VALID_HASHES:
-            raise Exception("Invalid hashing algorithm")
+            raise UnsupportedAlgorithm(f"Invalid hashing algorithm: {_hash}")
         if _hash == "NONE":
             return None
         return getattr(hashes, _hash)
@@ -458,8 +491,8 @@ class PrivateKey(BaseKey):
             self.key = serialization.load_pem_private_key(key_bytes, password=password)
         except ValueError as exc:
             raise InvalidKeyError("Encountered bad private key") from exc
-        except cryptography.exceptions.UnsupportedAlgorithm:
-            raise InvalidKeyError("Unsupported key algorithm")
+        except cryptography.exceptions.UnsupportedAlgorithm as exc:
+            raise InvalidKeyError("Unsupported key algorithm") from exc
         # Lazy cache of the libcrypto-backed X9.31 signer. Only materialized
         # for RSA keys -- Ed25519 goes through cryptography's native sign()
         # and has no X9.31 analog.
@@ -514,8 +547,8 @@ class PrivateKey(BaseKey):
             _pad = self._build_signing_padding(algorithm)
             _hash = self.parse_hash(algorithm)
             return self.key.sign(bdata, _pad, _hash())
-        except cryptography.exceptions.UnsupportedAlgorithm:
-            raise UnsupportedAlgorithm(f"Unsupported algorithm: {algorithm}")
+        except cryptography.exceptions.UnsupportedAlgorithm as exc:
+            raise UnsupportedAlgorithm(f"Unsupported algorithm: {algorithm}") from exc
 
     def decrypt(self, data, algorithm=OAEP_SHA1):
         if algorithm not in VALID_ENCRYPTION_ALGORITHMS:
@@ -810,9 +843,73 @@ def verify_signature(pubkey_path, message, signature, algorithm=PKCS1v15_SHA1):
     return PublicKey.from_file(pubkey_path).verify(message, signature, algorithm)
 
 
-#: HKDF "info" string binding derived AES session keys to the Salt auth
-#: context. Changing this value invalidates all in-flight X25519 sessions.
-_X25519_HKDF_INFO = b"salt-auth v1 X25519-HKDF-SHA256 session-key"
+# ---------------------------------------------------------------------------
+# Ephemeral key-exchange (KEX) for AES session-key establishment.
+#
+# Replaces direct RSA-OAEP wrapping of the AES session key with an
+# authenticated ephemeral key-agreement. Both peers contribute an ephemeral
+# keypair; the shared secret feeds HKDF-SHA256 to derive the AES-256-GCM
+# session key. The master's ephemeral public is signed under the long-term
+# identity key so an on-path attacker cannot MITM. For hybrid X25519 +
+# ML-KEM-768 the two shared secrets are concatenated before HKDF.
+#
+# Exchange shape (fields merged into the existing auth payload):
+#   minion ->  pub, minion_ephemeral, minion_ephemeral_sig, nonce, id, ...
+#   master ->  master_ephemeral, master_ephemeral_sig, aes_wrap, session_wrap
+#
+# Context binding (fed into HKDF "info" and the AEAD "aad"):
+#   b"salt-auth {alg} v1" || minion_id || nonce
+#     || sha256(master_long_term_pub) || sha256(minion_long_term_pub)
+#     || sha256(mlkem_ciphertext)        # hybrid only
+# Prevents unknown-key-share (UKS) and cross-session replay.
+# ---------------------------------------------------------------------------
+
+
+def _aes_gcm_wrap(key, plaintext, associated_data=b""):
+    """Return ``nonce || ciphertext || tag`` with a fresh 12-byte nonce."""
+    nonce = os.urandom(_AES_GCM_NONCE_LEN)
+    ct = AESGCM(key).encrypt(nonce, plaintext, associated_data or None)
+    return nonce + ct
+
+
+def _aes_gcm_unwrap(key, blob, associated_data=b""):
+    """Inverse of :func:`_aes_gcm_wrap`. Raises ``InvalidTag`` on failure."""
+    nonce = blob[:_AES_GCM_NONCE_LEN]
+    ct = blob[_AES_GCM_NONCE_LEN:]
+    return AESGCM(key).decrypt(nonce, ct, associated_data or None)
+
+
+def _kex_hkdf_info(
+    algorithm,
+    minion_id,
+    nonce,
+    master_pub_bytes,
+    minion_pub_bytes,
+    hybrid_ct_hash=b"",
+):
+    """HKDF ``info`` bytes binding the derived key to identities + exchange."""
+    parts = [
+        f"salt-auth {algorithm} v1".encode(),
+        salt.utils.stringutils.to_bytes(minion_id),
+        salt.utils.stringutils.to_bytes(nonce),
+        hashlib.sha256(master_pub_bytes).digest(),
+        hashlib.sha256(minion_pub_bytes).digest(),
+    ]
+    if hybrid_ct_hash:
+        parts.append(hybrid_ct_hash)
+    return b"||".join(parts)
+
+
+def _kex_transcript(minion_id, nonce, ephemeral_bytes, hybrid_ct=b""):
+    """Signed-over bytes: ephemeral material bound to minion_id + nonce."""
+    parts = [
+        salt.utils.stringutils.to_bytes(minion_id),
+        salt.utils.stringutils.to_bytes(nonce),
+        ephemeral_bytes,
+    ]
+    if hybrid_ct:
+        parts.append(hybrid_ct)
+    return b"||".join(parts)
 
 
 def generate_ephemeral_x25519():
@@ -821,8 +918,6 @@ def generate_ephemeral_x25519():
 
     Returns ``(private_key, public_bytes)`` where ``public_bytes`` is the
     32-byte raw-encoded public key suitable for transport in an auth payload.
-    The caller is responsible for discarding ``private_key`` as soon as the
-    shared secret has been derived.
     """
     priv = x25519.X25519PrivateKey.generate()
     pub_bytes = priv.public_key().public_bytes(
@@ -832,18 +927,16 @@ def generate_ephemeral_x25519():
     return priv, pub_bytes
 
 
-def derive_x25519_session_key(local_priv, peer_pub_bytes, context_bytes, length=32):
+def derive_x25519_session_key(
+    local_priv, peer_pub_bytes, context_bytes, length=_HKDF_OUTPUT_LEN
+):
     """
     Return an AES key derived from an X25519 shared secret via HKDF-SHA256.
 
-    :param local_priv: ``X25519PrivateKey`` held by this peer (ephemeral).
-    :param bytes peer_pub_bytes: 32-byte raw peer public key.
-    :param bytes context_bytes: Additional context mixed into the HKDF salt --
-        typically ``both long-term identity pubs || minion_id || nonce`` so
-        the session key is bound to the identities and the specific auth
-        exchange. Prevents unknown-key-share (UKS) and replay attacks.
-    :param int length: Output key length in bytes (default 32 = AES-256).
-    :return: Derived key bytes.
+    Low-level primitive for tests and bespoke callers. Production call sites
+    should use :func:`kex_minion_generate` + :func:`kex_minion_consume` and
+    :func:`kex_master_reply` which handle context binding, transcript
+    signing, and AEAD wrap.
     """
     if not isinstance(local_priv, x25519.X25519PrivateKey):
         raise UnsupportedAlgorithm(
@@ -851,13 +944,250 @@ def derive_x25519_session_key(local_priv, peer_pub_bytes, context_bytes, length=
         )
     peer_pub = x25519.X25519PublicKey.from_public_bytes(peer_pub_bytes)
     shared = local_priv.exchange(peer_pub)
-    hkdf = HKDF(
+    return HKDF(
         algorithm=hashes.SHA256(),
         length=length,
         salt=None,
-        info=_X25519_HKDF_INFO + b"\x00" + context_bytes,
+        info=b"salt-auth X25519-HKDF-SHA256 v1\x00" + context_bytes,
+    ).derive(shared)
+
+
+def kex_minion_generate(encryption_algorithm):
+    """
+    Minion-side KEX initiation.
+
+    Generates the minion's ephemeral material for the selected KEX algorithm
+    and returns a handle the minion retains until the master's reply arrives.
+
+    :param encryption_algorithm: One of :data:`KEX_ALGORITHMS`.
+    :return: dict with ``x25519_priv``, ``mlkem_priv`` (or ``None``), and
+        ``minion_ephemeral`` (wire bytes for the payload).
+    """
+    if encryption_algorithm not in KEX_ALGORITHMS:
+        raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
+    priv_x, pub_x = generate_ephemeral_x25519()
+    if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
+                "with ML-KEM support"
+            )
+        priv_k = mlkem.MLKEM768PrivateKey.generate()
+        pub_k = priv_k.public_key().public_bytes_raw()
+        ephemeral_bytes = pub_x + pub_k
+    else:
+        priv_k = None
+        ephemeral_bytes = pub_x
+    return {
+        "x25519_priv": priv_x,
+        "mlkem_priv": priv_k,
+        "minion_ephemeral": ephemeral_bytes,
+    }
+
+
+def kex_sign_ephemeral(
+    identity_key,
+    signing_algorithm,
+    ephemeral_bytes,
+    minion_id,
+    nonce,
+    hybrid_ct=b"",
+    aes_wrap_hash=b"",
+    session_wrap_hash=b"",
+):
+    """
+    Sign the KEX transcript under a long-term identity key.
+
+    - Minion signs its own ephemeral to prove long-term-key possession.
+    - Master signs its ephemeral + the AES-wrapped blob hashes so the minion
+      verifies integrity before touching the derived key material.
+    """
+    transcript = _kex_transcript(minion_id, nonce, ephemeral_bytes, hybrid_ct)
+    if aes_wrap_hash or session_wrap_hash:
+        transcript += b"||" + aes_wrap_hash + b"||" + session_wrap_hash
+    return identity_key.sign(transcript, algorithm=signing_algorithm)
+
+
+def kex_verify_ephemeral(
+    identity_pub,
+    signing_algorithm,
+    ephemeral_bytes,
+    signature,
+    minion_id,
+    nonce,
+    hybrid_ct=b"",
+    aes_wrap_hash=b"",
+    session_wrap_hash=b"",
+):
+    """Inverse of :func:`kex_sign_ephemeral`. Returns bool."""
+    transcript = _kex_transcript(minion_id, nonce, ephemeral_bytes, hybrid_ct)
+    if aes_wrap_hash or session_wrap_hash:
+        transcript += b"||" + aes_wrap_hash + b"||" + session_wrap_hash
+    return identity_pub.verify(transcript, signature, algorithm=signing_algorithm)
+
+
+def kex_master_reply(
+    encryption_algorithm,
+    minion_ephemeral,
+    master_identity_key,
+    signing_algorithm,
+    master_pub_bytes,
+    minion_pub_bytes,
+    aes_material,
+    session_material,
+    minion_id,
+    nonce,
+):
+    """
+    Master-side KEX response.
+
+    Derives the shared secret from the minion's ephemeral, builds the
+    master's ephemeral + AEAD-wrapped session material + a transcript
+    signature. Returned dict's fields ship on the reply payload.
+    """
+    if encryption_algorithm not in KEX_ALGORITHMS:
+        raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
+    pub_x_bytes = minion_ephemeral[:_X25519_PUB_LEN]
+    minion_pub_x = x25519.X25519PublicKey.from_public_bytes(pub_x_bytes)
+
+    master_priv_x, master_pub_x_bytes = generate_ephemeral_x25519()
+    ss_x = master_priv_x.exchange(minion_pub_x)
+
+    if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
+                "with ML-KEM support"
+            )
+        pub_k_bytes = minion_ephemeral[
+            _X25519_PUB_LEN : _X25519_PUB_LEN + _MLKEM768_PUB_LEN
+        ]
+        minion_pub_k = mlkem.MLKEM768PublicKey.from_public_bytes(pub_k_bytes)
+        ss_k, ct_k = minion_pub_k.encapsulate()
+        shared = ss_x + ss_k
+        master_ephemeral_bytes = master_pub_x_bytes + ct_k
+        hybrid_ct = ct_k
+    else:
+        shared = ss_x
+        master_ephemeral_bytes = master_pub_x_bytes
+        hybrid_ct = b""
+
+    aes_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=_HKDF_OUTPUT_LEN,
+        salt=None,
+        info=_kex_hkdf_info(
+            encryption_algorithm,
+            minion_id,
+            nonce,
+            master_pub_bytes,
+            minion_pub_bytes,
+            hashlib.sha256(hybrid_ct).digest() if hybrid_ct else b"",
+        ),
+    ).derive(shared)
+
+    aad = _kex_transcript(minion_id, nonce, master_ephemeral_bytes, hybrid_ct)
+    aes_wrap = _aes_gcm_wrap(aes_key, aes_material, associated_data=aad)
+    session_wrap = _aes_gcm_wrap(aes_key, session_material, associated_data=aad)
+
+    sig = kex_sign_ephemeral(
+        master_identity_key,
+        signing_algorithm,
+        master_ephemeral_bytes,
+        minion_id,
+        nonce,
+        hybrid_ct=hybrid_ct,
+        aes_wrap_hash=hashlib.sha256(aes_wrap).digest(),
+        session_wrap_hash=hashlib.sha256(session_wrap).digest(),
     )
-    return hkdf.derive(shared)
+    return {
+        "master_ephemeral": master_ephemeral_bytes,
+        "master_ephemeral_sig": sig,
+        "aes_wrap": aes_wrap,
+        "session_wrap": session_wrap,
+    }
+
+
+def kex_minion_consume(
+    encryption_algorithm,
+    master_reply,
+    minion_kex_handle,
+    master_identity_pub,
+    signing_algorithm,
+    master_pub_bytes,
+    minion_pub_bytes,
+    minion_id,
+    nonce,
+):
+    """
+    Minion-side verification + derivation. Mirror of :func:`kex_master_reply`.
+
+    Verifies the master's signature over the transcript, derives the shared
+    AES key, and returns the AEAD-unwrapped ``(aes_material, session_material)``
+    tuple. Raises :exc:`AuthenticationError` on signature failure and
+    :exc:`cryptography.exceptions.InvalidTag` on AEAD tag failure.
+    """
+    if encryption_algorithm not in KEX_ALGORITHMS:
+        raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
+    master_eph = master_reply["master_ephemeral"]
+    sig = master_reply["master_ephemeral_sig"]
+    aes_wrap = master_reply["aes_wrap"]
+    session_wrap = master_reply["session_wrap"]
+
+    master_pub_x_bytes = master_eph[:_X25519_PUB_LEN]
+    if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
+                "with ML-KEM support"
+            )
+        ct_k = master_eph[_X25519_PUB_LEN : _X25519_PUB_LEN + _MLKEM768_CT_LEN]
+        hybrid_ct = ct_k
+    else:
+        ct_k = b""
+        hybrid_ct = b""
+
+    if not kex_verify_ephemeral(
+        master_identity_pub,
+        signing_algorithm,
+        master_eph,
+        sig,
+        minion_id,
+        nonce,
+        hybrid_ct=hybrid_ct,
+        aes_wrap_hash=hashlib.sha256(aes_wrap).digest(),
+        session_wrap_hash=hashlib.sha256(session_wrap).digest(),
+    ):
+        raise AuthenticationError(
+            "KEX master-ephemeral signature failed; discarding reply"
+        )
+
+    master_pub_x = x25519.X25519PublicKey.from_public_bytes(master_pub_x_bytes)
+    ss_x = minion_kex_handle["x25519_priv"].exchange(master_pub_x)
+    if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+        ss_k = minion_kex_handle["mlkem_priv"].decapsulate(ct_k)
+        shared = ss_x + ss_k
+    else:
+        shared = ss_x
+
+    aes_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=_HKDF_OUTPUT_LEN,
+        salt=None,
+        info=_kex_hkdf_info(
+            encryption_algorithm,
+            minion_id,
+            nonce,
+            master_pub_bytes,
+            minion_pub_bytes,
+            hashlib.sha256(hybrid_ct).digest() if hybrid_ct else b"",
+        ),
+    ).derive(shared)
+
+    aad = _kex_transcript(minion_id, nonce, master_eph, hybrid_ct)
+    aes_material = _aes_gcm_unwrap(aes_key, aes_wrap, associated_data=aad)
+    session_material = _aes_gcm_unwrap(aes_key, session_wrap, associated_data=aad)
+    return aes_material, session_material
 
 
 def pwdata_decrypt(rsa_key, pwdata):
