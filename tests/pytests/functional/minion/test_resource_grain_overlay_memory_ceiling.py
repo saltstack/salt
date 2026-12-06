@@ -32,6 +32,7 @@ import pytest
 import salt.config
 import salt.loader.context
 import salt.minion
+import salt.utils.files
 import salt.utils.yaml
 
 pytestmark = [pytest.mark.slow_test]
@@ -83,7 +84,7 @@ def _seed_overlay(cachedir, rid):
     overlay_dir = os.path.join(cachedir, "resources", _RTYPE, rid)
     os.makedirs(overlay_dir, exist_ok=True)
     overlay_path = os.path.join(overlay_dir, "grains.yaml")
-    with open(overlay_path, "w", encoding="utf-8") as fp_:
+    with salt.utils.files.fopen(overlay_path, "w", encoding="utf-8") as fp_:
         fp_.write(salt.utils.yaml.safe_dump(_OVERLAY_GRAIN))
 
 

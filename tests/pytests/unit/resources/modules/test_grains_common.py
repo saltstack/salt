@@ -14,6 +14,7 @@ import os
 import pytest
 
 import salt.resources.modules.grains as grains
+import salt.utils.files
 import salt.utils.yaml
 from salt.exceptions import SaltCacheError, SaltInvocationError
 from tests.support.mock import MagicMock, patch
@@ -73,7 +74,7 @@ def test_setval_creates_overlay_file(grains_module, tmp_path):
     assert os.path.isfile(overlay_path)
     import salt.utils.yaml
 
-    with open(overlay_path, "rb") as fp_:
+    with salt.utils.files.fopen(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     assert parsed == {"owner": "alice"}
 
@@ -221,7 +222,7 @@ def test_corrupt_overlay_yaml_raises_saltcacheerror_on_load(grains_module, tmp_p
     """
     overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
     os.makedirs(os.path.dirname(overlay_path), exist_ok=True)
-    with open(overlay_path, "w") as fp_:
+    with salt.utils.files.fopen(overlay_path, "w", encoding="utf-8") as fp_:
         fp_.write(":\n  invalid")
     with pytest.raises(SaltCacheError):
         grains_module._load_overlay(grains_module.__opts__, _RTYPE, _RID)
@@ -238,7 +239,7 @@ def test_delval_non_destructive_return_shape(grains_module, tmp_path):
     result = grains_module.delval("foo")
     assert result == {"foo": None}
     overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
-    with open(overlay_path, "rb") as fp_:
+    with salt.utils.files.fopen(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     # Key stays in overlay with None sentinel (non-destructive).
     assert parsed == {"foo": None}
@@ -254,7 +255,7 @@ def test_delval_destructive_return_shape(grains_module, tmp_path):
     result = grains_module.delval("foo", destructive=True)
     assert result == {}
     overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
-    with open(overlay_path, "rb") as fp_:
+    with salt.utils.files.fopen(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     # Overlay YAML no longer contains the key at all.
     assert parsed == {} or parsed is None or "foo" not in parsed
@@ -272,7 +273,7 @@ def test_append_duplicate_is_noop(grains_module, tmp_path):
     second = grains_module.append("roles", "web")
     assert second == {"roles": ["web"]}
     overlay_path = os.path.join(str(tmp_path), "resources", _RTYPE, _RID, "grains.yaml")
-    with open(overlay_path, "rb") as fp_:
+    with salt.utils.files.fopen(overlay_path, "rb") as fp_:
         parsed = salt.utils.yaml.safe_load(fp_)
     assert parsed == {"roles": ["web"]}
     assert grains_module.get("roles") == ["web"]

@@ -10,12 +10,9 @@ restores the framework behavior.
 
 import os
 import pathlib
-import textwrap
 import time
 
 import pytest
-
-from tests.pytests.integration.resources.conftest import MINION_ID
 
 pytestmark = [pytest.mark.slow_test, pytest.mark.timeout(240)]
 
@@ -29,7 +26,7 @@ _SENTINEL_BASENAME = "dummy_override_called"
 # Mirrors the framework setval() shape (returns a dict keyed by resource
 # id) without creating the framework overlay YAML — the whole point of
 # the override.
-_OVERRIDE_SOURCE = f'''\
+_OVERRIDE_SOURCE = '''\
 """
 Per-type grains override for the dummy resource type.
 

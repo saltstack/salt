@@ -91,7 +91,8 @@ def test_sys_list_functions_pattern_filter(salt_minion, salt_cli):
     ret = salt_cli.run("sys.list_functions", "grains.*", minion_tgt=sr_id)
     assert ret.returncode == 0, ret
     payload = _single_salt_resource_payload(ret, sr_id)
-    assert isinstance(payload, list) and payload, ret.data
+    assert isinstance(payload, list), ret.data
+    assert payload, ret.data
     assert all(fn.startswith("grains.") for fn in payload), payload
     assert "grains.setval" in payload, payload
 
