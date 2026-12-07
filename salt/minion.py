@@ -4887,6 +4887,38 @@ class Minion(MinionBase):
                     )
         return resource_grains
 
+    def _refresh_resource_loaders(self):
+        """
+        Force every per-resource-type :class:`LazyLoader` to re-scan
+        its probe directories on the next access.
+
+        Called from the :event:`resource_refresh` event handler before
+        re-registering with the master so a prior
+        ``saltutil.sync_resources`` that added, removed, or modified
+        per-type modules is actually reflected in the loader.  A
+        long-lived minion otherwise keeps the stale module cache
+        indefinitely -- e.g. a hot-removed per-type ``grains.py``
+        continues to shadow the common cross-type module.
+
+        :class:`LazyLoader.clear` wipes ``loaded_files``,
+        ``missing_modules``, ``missing_virtualnames``,
+        ``loaded_modules`` and the ``_dict`` cache, then calls
+        ``_refresh_file_mapping`` so the next function lookup
+        re-walks the probed directories.
+        """
+        loaders = getattr(self, "resource_loaders", None)
+        if not isinstance(loaders, dict):
+            return
+        for rtype, loader in loaders.items():
+            try:
+                loader.clear()
+            except Exception as exc:  # pylint: disable=broad-except
+                log.warning(
+                    "Failed to refresh resource loader for type %s: %s",
+                    rtype,
+                    exc,
+                )
+
     async def _register_resources_with_master(self):
         """
         Register this minion's resources with the master.
@@ -5529,6 +5561,15 @@ class Minion(MinionBase):
         elif tag.startswith("matchers_refresh"):
             _minion.matchers_refresh()
         elif tag.startswith("resource_refresh"):
+            # Rebuild resource loaders FIRST so a prior
+            # ``saltutil.sync_resources`` that added / removed /
+            # modified per-type modules is reflected in the loader
+            # before the re-register call collects grains through it.
+            # Without this, a hot-removed per-type ``grains.py`` stays
+            # in the LazyLoader's module cache and continues to shadow
+            # the common module -- the minion-is-a-long-lived-process
+            # trap.
+            _minion._refresh_resource_loaders()
             _minion._spawn_background(_minion._register_resources_with_master())
         elif tag.startswith("manage_schedule"):
             _minion.manage_schedule(tag, data)
@@ -6342,7 +6383,13 @@ class Minion(MinionBase):
 
     # Functions that are internal Salt plumbing and should never be dispatched
     # to managed resources.  Resources don't participate in job-status queries,
-    # module refreshes, or other minion-only housekeeping calls.
+    # minion-pillar refreshes, or other minion-only housekeeping calls.
+    #
+    # ``saltutil.refresh_grains`` is INTENTIONALLY NOT in this set -- it has
+    # a resource-context implementation in
+    # ``salt/resources/modules/saltutil.py`` that re-ships the resource's
+    # overlay to the master.  The managing-minion stock version is reached
+    # via ``__minion__`` from inside the resource module.
     _NO_RESOURCE_FUNS = frozenset(
         {
             "saltutil.find_job",
@@ -6351,7 +6398,6 @@ class Minion(MinionBase):
             "saltutil.kill_job",
             "saltutil.signal_job",
             "saltutil.term_job",
-            "saltutil.refresh_grains",
             "saltutil.sync_all",
             "saltutil.sync_grains",
             "saltutil.sync_modules",
