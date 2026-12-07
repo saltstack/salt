@@ -1457,15 +1457,16 @@ class EventReturn(salt.utils.process.SignalHandlingProcess):
 
         Returns True if event should be stored, else False.
 
-        Any event that has a "__peer_id" id key defined are denied outright
-        because they did not originate from this master in a clustered
+        Any event whose data has a "__peer_id" key defined is denied outright
+        because it did not originate from this master in a clustered
         configuration.
 
         If no allow or deny lists are given the event is allowed. Otherwise the
         event's tag will be checked against the allow list. Then the deny list.
         """
 
-        if "__peer_id" in event:
+        data = event.get("data")
+        if isinstance(data, MutableMapping) and "__peer_id" in data:
             return False
 
         if allow is None:
