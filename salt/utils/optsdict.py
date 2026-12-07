@@ -687,6 +687,10 @@ class OptsDict(dict):
         """
         if isinstance(value, DictProxy):
             target = object.__getattribute__(value, "_target")
+            # target itself may be a DictProxy (nested) or an OrderedDict.
+            # Recurse to unwrap fully, then preserve the concrete dict type.
+            if isinstance(target, DictProxy):
+                return OptsDict._plain_value(target)
             return type(target)(target)
         if isinstance(value, OptsDict):
             return value.to_dict()

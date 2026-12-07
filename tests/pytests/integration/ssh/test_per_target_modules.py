@@ -7,12 +7,8 @@ This validates the full pipeline: mod_data() -> deploy_ext() -> remote exec.
 """
 
 import shutil
-from pathlib import Path
 
 import pytest
-
-import salt.utils.files
-import salt.utils.yaml
 
 pytestmark = [
     pytest.mark.slow_test,

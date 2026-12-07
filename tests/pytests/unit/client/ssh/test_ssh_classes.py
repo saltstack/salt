@@ -126,5 +126,3 @@ def test_single_init_with_minion_opts_no_ext_pillar():
     assert (
         single.minion_opts["ext_pillar"] == []
     ), "ext_pillar should default to [] when absent from minion opts"
-
-

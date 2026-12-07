@@ -5,6 +5,7 @@ import salt.config
 import salt.utils.files
 import salt.utils.network
 import salt.utils.platform
+import salt.utils.thin
 import salt.utils.yaml
 from salt.client import ssh
 from tests.support.mock import ANY, MagicMock, Mock, patch
@@ -18,7 +19,7 @@ pytestmark = [
 
 
 @pytest.fixture
-def opts(tmp_path):
+def ssh_opts(tmp_path):
     opts = salt.config.DEFAULT_MASTER_OPTS.copy()
     opts["optimization_order"] = [0]
     opts["extension_modules"] = ""
@@ -44,6 +45,16 @@ def opts(tmp_path):
     opts["selected_target_option"] = "glob"
     opts["argv"] = ["test.ping"]
     return opts
+
+
+@pytest.fixture
+def opts(ssh_opts, monkeypatch):
+    monkeypatch.setattr(
+        salt.utils.thin,
+        "gen_thin",
+        Mock(return_value=salt.utils.thin.thin_path(ssh_opts["cachedir"])),
+    )
+    return ssh_opts
 
 
 @pytest.fixture
@@ -79,6 +90,15 @@ def test_ssh_kwargs(opts, roster):
         assert client.defaults["identities_only"] is True
 
 
+def test_ssh_generates_thin_archive(ssh_opts, tmp_path):
+    with patch("salt.roster.get_roster_file", return_value=""):
+        client = ssh.SSH(ssh_opts)
+
+    archive = tmp_path / "cache" / "thin" / "thin.tgz"
+    assert client.thin == str(archive)
+    assert archive.is_file()
+
+
 def test_ssh_fsclient_refreshes_fileserver(opts):
     """
     Regression test for #66148.
@@ -97,9 +117,7 @@ def test_ssh_fsclient_refreshes_fileserver(opts):
 
     with patch("salt.roster.get_roster_file", MagicMock(return_value="")), patch(
         "salt.client.ssh.shell.gen_key"
-    ), patch("salt.utils.thin.gen_thin"), patch(
-        "salt.fileserver.Fileserver"
-    ) as fileserver_mock:
+    ), patch("salt.fileserver.Fileserver"):
         client = ssh.SSH(opts)
 
     assert client.fsclient.channel.fs.update.call_count == 1
