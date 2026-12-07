@@ -3,7 +3,7 @@ Unit coverage for the common ``salt.resources.modules.saltutil``.
 
 This module exposes resource-context versions of a narrow subset of
 :mod:`salt.modules.saltutil` verbs. Tests exercise the module in isolation
-with ``__resource__`` / ``__salt__`` patched manually -- no minion, no loader.
+with ``__resource__`` / ``__minion__`` patched manually -- no minion, no loader.
 """
 
 import pytest
@@ -43,13 +43,14 @@ def test_module_has_no_virtual_gate():
 
 def test_refresh_grains_delegates_to_refresh_resources(resource_ctx):
     """
-    ``refresh_grains`` fires the minion's ``saltutil.refresh_resources``
-    hook and returns ``True`` on success.
+    ``refresh_grains`` fires the managing minion's
+    ``saltutil.refresh_resources`` hook (looked up via ``__minion__``,
+    not ``__salt__``) and returns ``True`` on success.
     """
     refresh_resources = MagicMock(return_value=True)
     with patch.object(
         saltutil_mod,
-        "__salt__",
+        "__minion__",
         {"saltutil.refresh_resources": refresh_resources},
         create=True,
     ):
@@ -60,29 +61,30 @@ def test_refresh_grains_delegates_to_refresh_resources(resource_ctx):
 
 def test_refresh_grains_returns_false_when_hook_missing(resource_ctx):
     """
-    When ``saltutil.refresh_resources`` is unavailable (e.g. a stripped
-    minion or a test harness that didn't pack a full ``__salt__``),
-    ``refresh_grains`` logs a warning and returns ``False`` rather than
-    raising -- the on-disk overlay is still persisted; the operator just
-    doesn't get an automatic master-bank refresh.
+    When ``saltutil.refresh_resources`` is unavailable on the
+    managing-minion loader (e.g. a stripped minion or a test harness
+    that didn't pack ``__minion__``), ``refresh_grains`` logs a warning
+    and returns ``False`` rather than raising -- the on-disk overlay
+    is still persisted; the operator just doesn't get an automatic
+    master-bank refresh.
     """
-    with patch.object(saltutil_mod, "__salt__", {}, create=True):
+    with patch.object(saltutil_mod, "__minion__", {}, create=True):
         result = saltutil_mod.refresh_grains()
     assert result is False
 
 
 def test_refresh_grains_survives_hook_exception(resource_ctx):
     """
-    If ``saltutil.refresh_resources`` raises, ``refresh_grains`` catches
-    it, logs, and returns ``False``. The overlay is on disk regardless
-    of refresh success; a raised exception would surface to the operator
-    as a dispatch-level error, masking the actual fact that the write
-    succeeded.
+    If ``saltutil.refresh_resources`` raises, ``refresh_grains``
+    catches it, logs, and returns ``False``.  The overlay is on disk
+    regardless of refresh success; a raised exception would surface to
+    the operator as a dispatch-level error, masking the actual fact
+    that the write succeeded.
     """
     refresh_resources = MagicMock(side_effect=RuntimeError("boom"))
     with patch.object(
         saltutil_mod,
-        "__salt__",
+        "__minion__",
         {"saltutil.refresh_resources": refresh_resources},
         create=True,
     ):

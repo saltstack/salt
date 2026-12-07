@@ -74,11 +74,18 @@ def refresh_grains():
     :returns: ``True`` when the refresh signal was accepted, ``False`` if
               the ``saltutil.refresh_resources`` hook is unavailable.
     """
-    refresh = __salt__.get("saltutil.refresh_resources")  # noqa: F821
+    # ``saltutil.refresh_resources`` is a managing-minion function.  Look
+    # it up through ``__minion__`` (the managing-minion escape-hatch
+    # loader packed by :func:`salt.loader.resource_modules`), NOT
+    # ``__salt__`` (the resource execution loader, which is
+    # deny-by-default and only carries resource-scoped verbs).
+    dunder_minion = globals().get("__minion__") or {}
+    refresh = dunder_minion.get("saltutil.refresh_resources")
     if refresh is None:
         log.warning(
-            "saltutil.refresh_grains: saltutil.refresh_resources not available; "
-            "overlay write persisted to disk but master bank was not refreshed."
+            "saltutil.refresh_grains: saltutil.refresh_resources not available "
+            "on managing-minion loader; overlay write persisted to disk but "
+            "master bank was not refreshed."
         )
         return False
     try:

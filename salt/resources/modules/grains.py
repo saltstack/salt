@@ -270,16 +270,25 @@ def _ensure_overlay_parent(opts, resource_type, resource_id):
 
 def _refresh_resources():
     """
-    Fire ``saltutil.refresh_resources`` on the minion so it re-ships updated
-    salt resource grains to the master. Deliberately avoids ``refresh_pillar`` and
-    ``refresh_grains`` -- resource registry data is not pillar data.
+    Fire ``saltutil.refresh_resources`` on the managing minion so it
+    re-ships updated salt resource grains to the master.  Deliberately
+    avoids ``refresh_pillar`` and ``refresh_grains`` -- resource
+    registry data is not pillar data.
+
+    ``saltutil.refresh_resources`` is a *managing-minion* function, so
+    the lookup goes through the ``__minion__`` escape-hatch loader (the
+    managing minion's module loader, packed into every resource
+    execution module by :func:`salt.loader.resource_modules`), NOT
+    through ``__salt__`` (the resource execution loader, which is
+    deny-by-default and only contains resource-scoped modules).
     """
-    dunder_salt = globals().get("__salt__") or {}
-    refresher = dunder_salt.get("saltutil.refresh_resources")
+    dunder_minion = globals().get("__minion__") or {}
+    refresher = dunder_minion.get("saltutil.refresh_resources")
     if refresher is None:
         log.debug(
-            "saltutil.refresh_resources unavailable; salt resource grains overlay "
-            "persisted but minion will re-ship only on next natural refresh"
+            "saltutil.refresh_resources unavailable on managing minion "
+            "loader; salt resource grains overlay persisted but minion "
+            "will re-ship only on next natural refresh"
         )
         return
     try:

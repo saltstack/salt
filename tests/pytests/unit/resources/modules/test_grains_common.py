@@ -282,18 +282,23 @@ def test_append_duplicate_is_noop(grains_module, tmp_path):
 def test_setval_does_not_refresh_pillar_or_grains(grains_module):
     """
     ``setval`` must fire ``saltutil.refresh_resources`` ONLY. Resource
-    registry data is not pillar data; the common grains module
-    must never trigger ``refresh_pillar`` or ``refresh_grains``.
+    registry data is not pillar data; the common grains module must
+    never trigger ``refresh_pillar`` or ``refresh_grains``.
+
+    ``saltutil.refresh_resources`` is looked up on the managing-minion
+    loader (``__minion__``), not the resource execution loader
+    (``__salt__``) which is deny-by-default and does not carry stock
+    saltutil verbs.
     """
     refresh_pillar = MagicMock()
     refresh_grains = MagicMock()
     refresh_resources = MagicMock()
-    dunder_salt = {
+    dunder_minion = {
         "saltutil.refresh_pillar": refresh_pillar,
         "saltutil.refresh_grains": refresh_grains,
         "saltutil.refresh_resources": refresh_resources,
     }
-    with patch.object(grains_module, "__salt__", dunder_salt, create=True):
+    with patch.object(grains_module, "__minion__", dunder_minion, create=True):
         grains_module.setval("owner", "alice")
     assert refresh_pillar.call_count == 0
     assert refresh_grains.call_count == 0
