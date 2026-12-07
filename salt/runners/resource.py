@@ -42,8 +42,8 @@ def show_grains(type, id):  # noqa: A002 — keep CLI-friendly param names
     Return the per-resource grain dict the master has cached for one
     resource, or ``None`` if no entry exists.
 
-    The resource is addressed by the same composite SRN the registry
-    uses internally: ``"<type>:<id>"``.
+    The resource is addressed by the same composite ``"<type>:<id>"``
+    key the registry uses internally.
 
     CLI Example:
 
@@ -68,8 +68,9 @@ def show_grains(type, id):  # noqa: A002 — keep CLI-friendly param names
 
 def list_grains():
     """
-    Return every SRN currently in the master's ``resource_grains`` cache
-    bank along with a short summary (top-level grain keys, count).
+    Return every ``<type>:<id>`` composite key currently in the master's
+    ``resource_grains`` cache bank along with a short summary (top-level
+    grain keys, count).
 
     Useful for sanity-checking that a minion's last
     ``_register_resources`` actually landed.
