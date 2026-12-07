@@ -6,6 +6,7 @@ import tornado.gen
 
 import salt.crypt as crypt
 import salt.exceptions
+import salt.payload
 import salt.utils.crypt
 from tests.conftest import FIPS_TESTRUN
 from tests.support.mock import mock_open, patch
@@ -1686,8 +1687,8 @@ def pinned_auth(minion_root, io_loop, _clear_pub_key_cache):
         "signing_algorithm": _fips_safe_sig_algorithm(),
     }
     crypt.write_keys(str(pki_dir), "minion", opts["keysize"])
-    pinned_pub = crypt.gen_keys(2048)[1]
-    other_pub = crypt.gen_keys(2048)[1]
+    pinned_priv, pinned_pub = crypt.gen_keys(2048)
+    other_priv, other_pub = crypt.gen_keys(2048)
     opts["master_finger"] = salt.utils.crypt.pem_finger(
         key=pinned_pub, sum_type="sha256"
     )
@@ -1696,7 +1697,9 @@ def pinned_auth(minion_root, io_loop, _clear_pub_key_cache):
         "auth": auth,
         "m_pub_fn": pki_dir / auth.mpub,
         "pinned_pub": pinned_pub,
+        "pinned_priv": pinned_priv,
         "other_pub": other_pub,
+        "other_priv": other_priv,
     }
 
 
@@ -1704,6 +1707,19 @@ def _first_contact(auth, pub_key):
     payload = {"enc": "pub", "pub_key": pub_key, "aes": "ignored"}
     with patch.object(auth, "extract_aes", return_value="aes-key"):
         return auth.verify_master(payload, master_pub=False)
+
+
+def _signin_response(auth, master_priv, sign_in_payload, **load):
+    """
+    A sign-in response signed with ``master_priv``, as the master sends it.
+    """
+    load = salt.payload.dumps(
+        {"nonce": sign_in_payload["nonce"], "publish_port": 4505, **load}
+    )
+    sig = crypt.PrivateKey(master_priv.encode()).sign(
+        load, algorithm=auth.opts["signing_algorithm"]
+    )
+    return {"load": load, "sig": sig}
 
 
 def test_verify_master_does_not_store_key_failing_master_finger(pinned_auth):
@@ -1802,3 +1818,137 @@ def test_sign_in_payload_keeps_stored_key_without_master_finger(pinned_auth):
 
     assert m_pub_fn.exists()
     assert "token" in payload
+
+
+_FINGER_FORMATS = {
+    "uppercase": str.upper,
+    "no-colons": lambda finger: finger.replace(":", ""),
+    "uppercase-no-colons": lambda finger: finger.replace(":", "").upper(),
+    "surrounding-whitespace": lambda finger: f"  {finger} \n",
+}
+
+
+@pytest.mark.parametrize("fmt", list(_FINGER_FORMATS))
+def test_master_finger_format_is_normalized(pinned_auth, fmt):
+    """
+    ``master_finger`` matches whatever its case, colons or surrounding
+    whitespace, on first contact, at the next sign-in and in the check after
+    sign-in.
+    """
+    auth = pinned_auth["auth"]
+    auth.opts["master_finger"] = _FINGER_FORMATS[fmt](auth.opts["master_finger"])
+
+    assert _first_contact(auth, pinned_auth["pinned_pub"]) == "aes-key"
+    sign_in = auth.minion_sign_in_payload()
+    assert pinned_auth["m_pub_fn"].exists()
+    assert "token" in sign_in
+    response = _signin_response(auth, pinned_auth["pinned_priv"], sign_in)
+    assert auth.handle_signin_response(sign_in, response)["publish_port"] == 4505
+
+
+@pytest.mark.parametrize("fmt", list(_FINGER_FORMATS))
+def test_master_finger_format_still_refuses_other_key(pinned_auth, fmt):
+    auth = pinned_auth["auth"]
+    auth.opts["master_finger"] = _FINGER_FORMATS[fmt](auth.opts["master_finger"])
+    with pytest.raises(SystemExit) as exc:
+        _first_contact(auth, pinned_auth["other_pub"])
+    assert exc.value.code == 42
+    assert not pinned_auth["m_pub_fn"].exists()
+
+
+def test_signed_master_key_is_checked_after_sign_in(pinned_auth):
+    """
+    With ``verify_master_pubkey_sign`` a master key with a valid signature is
+    stored without the first-contact ``master_finger`` check. The check after
+    sign-in still refuses it, and the next sign-in removes it.
+    """
+    auth = pinned_auth["auth"]
+    auth.opts.update(master="master1", verify_master_pubkey_sign=True)
+    m_pub_fn = pinned_auth["m_pub_fn"]
+    payload = {
+        "enc": "pub",
+        "pub_key": pinned_auth["other_pub"],
+        "pub_sig": "signature",
+        "aes": "ignored",
+    }
+    with patch.object(auth, "verify_pubkey_sig", return_value=True), patch.object(
+        auth, "extract_aes", return_value="aes-key"
+    ):
+        assert auth.verify_master(payload, master_pub=False) == "aes-key"
+    assert crypt.clean_key(m_pub_fn.read_text()) == crypt.clean_key(
+        pinned_auth["other_pub"]
+    )
+
+    sign_in = {"nonce": "nonce"}
+    response = _signin_response(auth, pinned_auth["other_priv"], sign_in)
+    with pytest.raises(SystemExit) as exc:
+        auth.handle_signin_response(sign_in, response)
+    assert exc.value.code == 42
+
+    assert "token" not in auth.minion_sign_in_payload()
+    assert not m_pub_fn.exists()
+
+
+def test_failover_master_with_other_key_is_refused(pinned_auth):
+    """
+    With ``master_type: failover``, each master the minion fails over to is
+    checked against the stored, pinned key. A master with another key fails
+    sign-in with SaltClientError, which makes the minion try the next master,
+    and the pinned key stays stored. A master that shares the pinned key signs
+    in.
+    """
+    auth = pinned_auth["auth"]
+    auth.opts.update(
+        master_type="failover", master="master2", local_masters=["master1", "master2"]
+    )
+    m_pub_fn = pinned_auth["m_pub_fn"]
+    m_pub_fn.write_text(crypt.clean_key(pinned_auth["pinned_pub"]))
+    sign_in = auth.minion_sign_in_payload()
+    assert "token" in sign_in
+
+    response = _signin_response(
+        auth,
+        pinned_auth["other_priv"],
+        sign_in,
+        pub_key=pinned_auth["other_pub"],
+        session=b"session",
+    )
+    with pytest.raises(salt.exceptions.SaltClientError, match="Invalid master key"):
+        auth.handle_signin_response(sign_in, response)
+    assert m_pub_fn.read_text() == crypt.clean_key(pinned_auth["pinned_pub"])
+
+    response = _signin_response(
+        auth,
+        pinned_auth["pinned_priv"],
+        sign_in,
+        pub_key=pinned_auth["pinned_pub"],
+        session=b"session",
+    )
+    with patch.object(auth, "extract_aes", return_value="aes-key"), patch.object(
+        auth, "get_keys"
+    ) as get_keys:
+        get_keys.return_value.decrypt.return_value = "session-key"
+        result = auth.handle_signin_response(sign_in, response)
+    assert result["aes"] == "aes-key"
+    assert result["session"] == "session-key"
+
+
+def test_sign_in_payload_survives_failed_key_removal(pinned_auth, caplog):
+    """
+    If a stored key that fails ``master_finger`` cannot be removed, sign-in
+    logs a warning and goes on, and the next attempt removes the key.
+    """
+    auth = pinned_auth["auth"]
+    m_pub_fn = pinned_auth["m_pub_fn"]
+    m_pub_fn.write_text(crypt.clean_key(pinned_auth["other_pub"]))
+
+    with patch.object(
+        crypt.os, "remove", side_effect=PermissionError("file is locked")
+    ), caplog.at_level(logging.WARNING, logger="salt.crypt"):
+        payload = auth.minion_sign_in_payload()
+    assert payload["id"] == "minion"
+    assert m_pub_fn.exists()
+    assert "file is locked" in caplog.text
+
+    assert "token" not in auth.minion_sign_in_payload()
+    assert not m_pub_fn.exists()

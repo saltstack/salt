@@ -1065,6 +1065,20 @@ def _auth_singleton_key(opts):
     )
 
 
+def _finger_matches(finger, configured):
+    """
+    Whether ``finger``, as returned by ``salt.utils.crypt.pem_finger``, is the
+    fingerprint ``configured`` names. Case, colons and surrounding whitespace
+    in ``configured`` are ignored, so ``AB:CD``, ``abcd`` and ``ab:cd `` all
+    match ``ab:cd``.
+    """
+
+    def _normalize(value):
+        return str(value).strip().replace(":", "").lower()
+
+    return _normalize(finger) == _normalize(configured)
+
+
 class AsyncAuth:
     """
     Set up an Async object to maintain authentication with the salt master
@@ -1738,27 +1752,12 @@ class AsyncAuth:
                 )
                 return "retry"
 
-        if self.opts.get("syndic_master", False):  # Is syndic
-            syndic_finger = self.opts.get(
-                "syndic_finger", self.opts.get("master_finger", False)
-            )
-            if syndic_finger:
-                if (
-                    salt.utils.crypt.pem_finger(
-                        path=m_pub_fn, sum_type=self.opts["hash_type"]
-                    )
-                    != syndic_finger
-                ):
-                    self._finger_fail(syndic_finger, m_pub_fn)
-        else:
-            if self.opts.get("master_finger", False):
-                if (
-                    salt.utils.crypt.pem_finger(
-                        path=m_pub_fn, sum_type=self.opts["hash_type"]
-                    )
-                    != self.opts["master_finger"]
-                ):
-                    self._finger_fail(self.opts["master_finger"], m_pub_fn)
+        finger = self._pinned_master_finger()
+        if finger and not _finger_matches(
+            salt.utils.crypt.pem_finger(path=m_pub_fn, sum_type=self.opts["hash_type"]),
+            finger,
+        ):
+            self._finger_fail(finger, m_pub_fn)
 
         auth["publish_port"] = payload["publish_port"]
         return auth
@@ -2119,7 +2118,7 @@ class AsyncAuth:
                         offered = salt.utils.crypt.pem_finger(
                             key=payload_pub_key, sum_type=self.opts["hash_type"]
                         )
-                        if offered != finger:
+                        if not _finger_matches(offered, finger):
                             log.critical(
                                 "The specified fingerprint in the master "
                                 "configuration file:\n%s\nDoes not match the "
@@ -2167,7 +2166,7 @@ class AsyncAuth:
         if not finger or not os.path.isfile(m_pub_fn):
             return
         stored = salt.utils.crypt.pem_finger(m_pub_fn, sum_type=self.opts["hash_type"])
-        if stored != finger:
+        if not _finger_matches(stored, finger):
             log.warning(
                 "The stored master key %s has fingerprint %s, which does not "
                 "match the configured fingerprint %s; removing it",
@@ -2175,7 +2174,12 @@ class AsyncAuth:
                 stored,
                 finger,
             )
-            os.remove(m_pub_fn)
+            try:
+                os.remove(m_pub_fn)
+            except OSError as exc:
+                # A file lock on Windows, or another process removing the
+                # file first. The next sign-in attempt checks the key again.
+                log.warning("Could not remove %s: %s", m_pub_fn, exc)
 
     def _finger_fail(self, finger, master_key):
         log.critical(
