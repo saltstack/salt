@@ -14,6 +14,8 @@ import time
 
 import pytest
 
+from tests.pytests.integration.resources.conftest import DUMMY_RESOURCES
+
 pytestmark = [pytest.mark.slow_test, pytest.mark.timeout(240)]
 
 
@@ -105,55 +107,59 @@ def per_type_grains_override(salt_master, salt_minion):
     # Pre-clean any stale sentinel / framework overlays from a prior test
     # in this module — the module-scoped minion fixture shares cachedir.
     _remove_if_exists(sentinel)
-    for rid in ("dummy-01", "dummy-02", "dummy-03"):
+    for rid in (DUMMY_RESOURCES[0], DUMMY_RESOURCES[1], DUMMY_RESOURCES[2]):
         _remove_if_exists(_framework_overlay_path(salt_minion, "dummy", rid))
 
-    with salt_master.state_tree.base.temp_file(
-        "_resources/dummy/modules/grains.py", _OVERRIDE_SOURCE
-    ):
-        # Sync the override from master → minion's extmods.
-        ret = salt_call_cli.run("saltutil.sync_resources", _timeout=120)
-        assert ret.returncode == 0, ret
-        # Let the background _register_resources land after sync.
-        time.sleep(2)
-        try:
+    try:
+        with salt_master.state_tree.base.temp_file(
+            "_resources/dummy/modules/grains.py", _OVERRIDE_SOURCE
+        ):
+            # Sync the override from master → minion's extmods.
+            ret = salt_call_cli.run("saltutil.sync_resources", _timeout=120)
+            assert ret.returncode == 0, ret
+            # Let the background _register_resources land after sync.
+            time.sleep(2)
             # Yield (sentinel, salt_master) so tests can drive the
             # master's state_tree + runner without duplicating fixture
             # requests in every signature (skeleton preserved).
             yield sentinel, salt_master
-        finally:
-            # temp_file exit removes the override source from file_roots;
-            # re-sync drops the cached copy on the minion.
-            try:
-                salt_call_cli.run("saltutil.sync_resources", _timeout=120)
-                time.sleep(2)
-            except Exception:  # pylint: disable=broad-except
-                pass
-            # Best-effort removal of any sentinel / overlay files the
-            # test or framework may have created.
-            _remove_if_exists(sentinel)
-            for rid in ("dummy-01", "dummy-02", "dummy-03"):
-                _remove_if_exists(_framework_overlay_path(salt_minion, "dummy", rid))
+    finally:
+        # The ``with temp_file(...)`` context has now exited so the
+        # override source is gone from the master's file_roots.
+        # Re-sync drops the cached copy on the minion AND triggers
+        # resource_refresh so the resource loader stops shadowing
+        # the common module.  This MUST run OUTSIDE the temp_file
+        # context -- running it inside reinstalls the override.
+        try:
+            salt_call_cli.run("saltutil.sync_resources", _timeout=120)
+            time.sleep(2)
+        except Exception:  # pylint: disable=broad-except
+            pass
+        # Best-effort removal of any sentinel / overlay files the
+        # test or framework may have created.
+        _remove_if_exists(sentinel)
+        for rid in (DUMMY_RESOURCES[0], DUMMY_RESOURCES[1], DUMMY_RESOURCES[2]):
+            _remove_if_exists(_framework_overlay_path(salt_minion, "dummy", rid))
 
 
 def test_per_type_grains_override_wins_over_framework(
     salt_minion, salt_cli, per_type_grains_override
 ):
     """
-    With the per-type override installed, ``salt dummy-01 grains.setval
+    With the per-type override installed, ``salt dummy-0000001 grains.setval
     foo bar`` must dispatch to the override (observable via the
     sentinel marker the override writes). The framework's overlay file
     must NOT be created for this call.
     """
     sentinel, _salt_master = per_type_grains_override
-    overlay = _framework_overlay_path(salt_minion, "dummy", "dummy-01")
+    overlay = _framework_overlay_path(salt_minion, "dummy", DUMMY_RESOURCES[0])
 
     # Precondition: sentinel from any previous test run is gone.
     assert not sentinel.exists(), f"Stale sentinel present at {sentinel}"
     assert not overlay.exists(), f"Stale framework overlay at {overlay}"
 
     ret = salt_cli.run(
-        "grains.setval", "foo", "bar", minion_tgt="dummy-01", _timeout=60
+        "grains.setval", "foo", "bar", minion_tgt=DUMMY_RESOURCES[0], _timeout=60
     )
     assert ret.returncode == 0, ret
 
@@ -163,7 +169,7 @@ def test_per_type_grains_override_wins_over_framework(
         f"appears to have handled the call."
     )
     body = sentinel.read_text(encoding="utf-8").strip()
-    assert "dummy:dummy-01" in body, body
+    assert f"dummy:{DUMMY_RESOURCES[0]}" in body, body
 
     # Framework overlay must NOT exist — the override does not write it,
     # and the framework was shadowed out of the dispatch path.
@@ -177,19 +183,25 @@ def test_framework_returns_after_per_type_override_removed(
     salt_minion, salt_cli, per_type_grains_override
 ):
     """
-    After the per-type override is removed and ``sync_resources`` runs
-    a second time, the next ``grains.setval`` against a dummy SR must
-    dispatch to the framework module and produce the overlay file at
-    the framework-standard path.
+    After the per-type override module is removed from the minion's
+    extmods directory, the next ``grains.setval`` against a dummy SR
+    must dispatch to the framework module and produce the overlay
+    file at the framework-standard path.
+
+    LazyLoader is first-seen-wins at the MODULE level, not per
+    function.  An empty-but-present ``grains.py`` would still
+    shadow the common module (no fall-through to common setval);
+    the honest way to exercise "framework takes over" is to
+    actually delete the override file on the minion's extmods path
+    + refresh the loader.
     """
     sentinel, salt_master = per_type_grains_override
-    salt_call_cli = salt_minion.salt_call_cli(timeout=120)
-    overlay = _framework_overlay_path(salt_minion, "dummy", "dummy-02")
+    overlay = _framework_overlay_path(salt_minion, "dummy", DUMMY_RESOURCES[1])
 
     # First, confirm the override is in place by calling setval and
     # seeing the sentinel.
     ret = salt_cli.run(
-        "grains.setval", "foo", "bar", minion_tgt="dummy-02", _timeout=60
+        "grains.setval", "foo", "bar", minion_tgt=DUMMY_RESOURCES[1], _timeout=60
     )
     assert ret.returncode == 0, ret
     assert sentinel.exists(), f"Override did not run; sentinel missing: {sentinel}"
@@ -199,42 +211,47 @@ def test_framework_returns_after_per_type_override_removed(
     _remove_if_exists(sentinel)
     _remove_if_exists(overlay)
 
-    # NOTE: the fixture's teardown is what removes the override file from
-    # master file_roots and re-syncs the minion. The test can't easily
-    # exit the ``temp_file`` context from here without restructuring the
-    # fixture. Instead we open a transient empty-file write that shadows
-    # the override with an empty module, then re-sync; that effectively
-    # restores framework behaviour because an empty grains.py exposes no
-    # ``setval`` and the loader falls back to the framework module.
-    #
-    # (Shadowing-with-empty is sufficient to exercise the "framework
-    # returns" code path; the full file-absent case is covered implicitly
-    # by every other test in this package that uses setval without the
-    # override fixture.)
-    empty_override = (
-        '"""Empty override — forces fallback to framework grains module."""\n'
+    # Remove the override module directly from the minion's extmods
+    # tree (``opts["extension_modules"]`` -- NOT ``cachedir``; the
+    # minion config resolves ``extension_modules`` to
+    # ``<cachedir>/var/cache/salt/minion/extmods`` by default).
+    override_mod = (
+        pathlib.Path(salt_minion.config["extension_modules"])
+        / "resources"
+        / "dummy"
+        / "modules"
+        / "grains.py"
     )
-    with salt_master.state_tree.base.temp_file(
-        "_resources/dummy/modules/grains.py", empty_override
-    ):
-        ret = salt_call_cli.run("saltutil.sync_resources", _timeout=120)
-        assert ret.returncode == 0, ret
-        time.sleep(2)
+    _remove_if_exists(override_mod)
+    # Also drop any .pyc caches that might keep the module alive.
+    pycache = override_mod.parent / "__pycache__"
+    if pycache.is_dir():
+        for cached in pycache.iterdir():
+            _remove_if_exists(cached)
+    # Fire resource_refresh directly (NOT saltutil.sync_resources --
+    # that would re-pull the override from master, where the fixture's
+    # ``temp_file`` context still holds it).  The resource_refresh
+    # handler calls ``_refresh_resource_loaders`` which clears each
+    # per-type LazyLoader so the next dispatch re-scans the extmods
+    # tree and no longer finds the just-deleted override.
+    salt_call_cli = salt_minion.salt_call_cli(timeout=60)
+    salt_call_cli.run("saltutil.refresh_resources", _timeout=60)
+    time.sleep(2)
 
-        ret = salt_cli.run(
-            "grains.setval", "foo", "bar2", minion_tgt="dummy-02", _timeout=60
-        )
-        assert ret.returncode == 0, ret
+    ret = salt_cli.run(
+        "grains.setval", "foo", "bar2", minion_tgt=DUMMY_RESOURCES[1], _timeout=60
+    )
+    assert ret.returncode == 0, ret
 
-    # Framework overlay must now exist — proving the framework module
-    # handled the setval.
+    # Framework overlay must now exist -- proving the framework
+    # module handled the setval.
     assert overlay.exists(), (
         f"Framework overlay at {overlay} was NOT created after override "
-        f"removal — the framework module did not handle the call."
+        f"removal -- the framework module did not handle the call."
     )
 
     # And the sentinel must NOT have been re-written (override didn't fire).
     assert not sentinel.exists(), (
-        f"Override sentinel reappeared at {sentinel} — the override "
+        f"Override sentinel reappeared at {sentinel} -- the override "
         f"was not fully removed."
     )

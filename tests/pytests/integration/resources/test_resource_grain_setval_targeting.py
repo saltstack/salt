@@ -91,28 +91,30 @@ def test_setval_then_grain_target_matches_only_that_sr(
     salt_minion, salt_cli, clean_overlay
 ):
     """
-    After ``salt dummy-01 grains.setval marker yes`` succeeds, the
-    subsequent ``salt -G 'marker:yes' test.ping`` response must contain
+    After ``salt dummy-01 grains.setval marker primary`` succeeds, the
+    subsequent ``salt -G 'marker:primary' test.ping`` response must contain
     exactly ``dummy-01`` — not the other dummy SRs, not the managing
     minion. This is the operator-facing contract of the feature.
     """
     target = DUMMY_RESOURCES[0]  # dummy-01
     salt_master = clean_overlay  # fixture yields the master factory
-    ret = salt_cli.run("grains.setval", "marker", "yes", minion_tgt=target, _timeout=60)
+    ret = salt_cli.run(
+        "grains.setval", "marker", "primary", minion_tgt=target, _timeout=60
+    )
     assert ret.returncode == 0, ret
 
     # Wait for the master's resource_grains bank to see the overlay
     # propagated by the minion's background _register_resources_with_master.
     assert _poll_for_grain(
-        salt_master, f"dummy:{target}", "marker", "yes", timeout=30
-    ), f"Master never saw marker=yes on {target} within 30s"
+        salt_master, f"dummy:{target}", "marker", "primary", timeout=30
+    ), f"Master never saw marker=primary on {target} within 30s"
 
-    ret = salt_cli.run("-G", "test.ping", minion_tgt="marker:yes", _timeout=60)
+    ret = salt_cli.run("-G", "test.ping", minion_tgt="marker:primary", _timeout=60)
     assert ret.returncode == 0, ret
     data = ret.data
     assert isinstance(data, dict), f"Expected dict, got: {data!r}"
 
-    assert target in data, f"{target!r} missing from -G marker:yes: {list(data)}"
+    assert target in data, f"{target!r} missing from -G marker:primary: {list(data)}"
     assert data[target] is True
 
     # Other dummy SRs must NOT be in the response — they never had the
@@ -120,7 +122,7 @@ def test_setval_then_grain_target_matches_only_that_sr(
     for rid in DUMMY_RESOURCES:
         if rid == target:
             continue
-        assert rid not in data, f"Unexpected {rid!r} in -G marker:yes: {list(data)}"
+        assert rid not in data, f"Unexpected {rid!r} in -G marker:primary: {list(data)}"
 
     # The managing minion is not an SR; it must not match a per-resource
     # grain overlay.
@@ -132,9 +134,9 @@ def test_setval_then_grain_target_matches_only_that_sr(
 
 def test_destructive_setval_removes_match(salt_minion, salt_cli, clean_overlay):
     """
-    After a prior ``setval marker yes`` on ``dummy-01``, running
+    After a prior ``setval marker primary`` on ``dummy-01``, running
     ``grains.setval marker None destructive=True`` must drop the key
-    and the next ``-G 'marker:yes'`` must not include ``dummy-01``.
+    and the next ``-G 'marker:primary'`` must not include ``dummy-01``.
     Overlay removal propagates to the master's bank, not just the
     minion's in-memory view.
     """
@@ -142,14 +144,16 @@ def test_destructive_setval_removes_match(salt_minion, salt_cli, clean_overlay):
     salt_master = clean_overlay  # fixture yields the master factory
 
     # Seed: set the overlay and confirm it lands in the master's bank.
-    ret = salt_cli.run("grains.setval", "marker", "yes", minion_tgt=target, _timeout=60)
+    ret = salt_cli.run(
+        "grains.setval", "marker", "primary", minion_tgt=target, _timeout=60
+    )
     assert ret.returncode == 0, ret
     assert _poll_for_grain(
-        salt_master, f"dummy:{target}", "marker", "yes", timeout=30
-    ), f"Master never saw marker=yes on {target} within 30s"
+        salt_master, f"dummy:{target}", "marker", "primary", timeout=30
+    ), f"Master never saw marker=primary on {target} within 30s"
 
     # Confirm the -G match hits dummy-01.
-    ret = salt_cli.run("-G", "test.ping", minion_tgt="marker:yes", _timeout=60)
+    ret = salt_cli.run("-G", "test.ping", minion_tgt="marker:primary", _timeout=60)
     assert ret.returncode == 0, ret
     assert isinstance(ret.data, dict), ret.data
     assert target in ret.data, ret.data
@@ -170,13 +174,13 @@ def test_destructive_setval_removes_match(salt_minion, salt_cli, clean_overlay):
         salt_master, f"dummy:{target}", "marker", _ABSENT, timeout=30
     ), f"Master still shows marker key on {target} after destructive delete"
 
-    # -G 'marker:yes' must no longer return dummy-01.
-    ret = salt_cli.run("-G", "test.ping", minion_tgt="marker:yes", _timeout=60)
+    # -G 'marker:primary' must no longer return dummy-01.
+    ret = salt_cli.run("-G", "test.ping", minion_tgt="marker:primary", _timeout=60)
     # Zero-match targets commonly exit non-zero; what we care about is
     # the absence of ``target`` from any returned payload.
     data = ret.data if isinstance(ret.data, dict) else {}
     assert target not in data, (
-        f"{target!r} still matches -G marker:yes after destructive delete: "
+        f"{target!r} still matches -G marker:primary after destructive delete: "
         f"{list(data)}"
     )
 
