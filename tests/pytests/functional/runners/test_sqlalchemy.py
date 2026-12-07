@@ -1,3 +1,4 @@
+import json
 import multiprocessing
 import os
 
@@ -7,7 +8,11 @@ import salt.exceptions
 import salt.runners.sqlalchemy
 import salt.sqlalchemy
 import salt.sqlalchemy.migrations
-from tests.support.pytest.database import available_databases
+from salt.sqlalchemy import terms
+from tests.support.mock import patch
+from tests.support.pytest.database import available_databases, database_backend
+
+__all__ = ["database_backend"]
 
 sqlalchemy = pytest.importorskip("sqlalchemy")
 autogenerate = pytest.importorskip("alembic.autogenerate")
@@ -31,6 +36,8 @@ pytestmark = [
         indirect=True,
     ),
 ]
+
+HEAD = "0002"
 
 TABLES = (
     "jid_minions",
@@ -132,7 +139,7 @@ def _tables(schema=None):
 
 
 def test_upgrade_matches_models(configured):
-    assert salt.sqlalchemy.migrations.upgrade() == ["0001"]
+    assert salt.sqlalchemy.migrations.upgrade() == [HEAD]
     assert _schema_diff() == []
     with _engine().connect() as connection:
         settings = connection.exec_driver_sql(
@@ -142,8 +149,8 @@ def test_upgrade_matches_models(configured):
 
 
 def test_upgrade_is_idempotent(configured):
-    assert salt.sqlalchemy.migrations.upgrade() == ["0001"]
-    assert salt.sqlalchemy.migrations.upgrade() == ["0001"]
+    assert salt.sqlalchemy.migrations.upgrade() == [HEAD]
+    assert salt.sqlalchemy.migrations.upgrade() == [HEAD]
 
 
 def test_downgrade_removes_schema(configured):
@@ -154,7 +161,7 @@ def test_downgrade_removes_schema(configured):
 
 def test_runner_create_and_drop_all(configured):
     assert salt.runners.sqlalchemy.create_all() is True
-    assert salt.runners.sqlalchemy.current() == ["0001"]
+    assert salt.runners.sqlalchemy.current() == [HEAD]
     assert {"cache", "jids", "returns"} <= _tables()
     assert salt.runners.sqlalchemy.drop_all() is True
     assert salt.runners.sqlalchemy.current() == []
@@ -163,8 +170,8 @@ def test_runner_create_and_drop_all(configured):
 
 def test_history_and_stamp(configured):
     history = salt.sqlalchemy.migrations.history()
-    assert [revision["revision"] for revision in history] == ["0001"]
-    assert salt.sqlalchemy.migrations.stamp("head") == ["0001"]
+    assert [revision["revision"] for revision in history] == [HEAD, "0001"]
+    assert salt.sqlalchemy.migrations.stamp("head") == [HEAD]
     assert "cache" not in _tables()
     assert salt.sqlalchemy.migrations.stamp("base") == []
 
@@ -204,7 +211,7 @@ def test_structural_setting_change(configured, database_backend):
             salt.sqlalchemy.migrations.upgrade()
     else:
         # The setting has no structural effect outside PostgreSQL.
-        assert salt.sqlalchemy.migrations.upgrade() == ["0001"]
+        assert salt.sqlalchemy.migrations.upgrade() == [HEAD]
 
 
 def test_configured_schema(configured, database_backend):
@@ -214,7 +221,7 @@ def test_configured_schema(configured, database_backend):
     opts = {**configured, "sqlalchemy.schema": schema}
     _reset(opts, schema=schema)
     try:
-        assert salt.sqlalchemy.migrations.upgrade() == ["0001"]
+        assert salt.sqlalchemy.migrations.upgrade() == [HEAD]
         tables = _tables(schema)
         assert {"cache", "cache_grains", "jids", "alembic_version"} <= tables
         assert not _tables() & {"cache", "jids", "alembic_version"}
@@ -242,4 +249,177 @@ def test_concurrent_upgrade_waits_for_lock(configured, database_backend):
             assert salt.sqlalchemy.migrations.current() == []
         child.join(120)
     assert child.exitcode == 0
+    assert salt.sqlalchemy.migrations.current() == [HEAD]
+
+
+def test_terms_backfill(configured, database_backend):
+    if database_backend.dialect != "postgresql":
+        pytest.skip("Cache terms are PostgreSQL-only")
+    salt.sqlalchemy.migrations.upgrade("0001")
+    grains = {"os": "Ubuntu", "roles": ["web"]}
+    with _engine().begin() as connection:
+        connection.execute(
+            sqlalchemy.text(
+                "INSERT INTO cache (bank, key, cluster, data) VALUES "
+                "('grains', 'minion', 'c', CAST(:data AS jsonb)), "
+                "('mine', 'minion', 'c', CAST(:data AS jsonb))"
+            ),
+            {"data": json.dumps(grains)},
+        )
+    assert salt.sqlalchemy.migrations.upgrade() == [HEAD]
+    with _engine().connect() as connection:
+        rows = {
+            bank: (stored, config)
+            for bank, stored, config in connection.exec_driver_sql(
+                "SELECT bank, terms, terms_config FROM cache"
+            )
+        }
+        indexes = {
+            row[0]
+            for row in connection.exec_driver_sql(
+                "SELECT indexname FROM pg_indexes WHERE tablename = 'cache_grains'"
+            )
+        }
+    assert rows == {
+        "grains": (terms.flatten(grains), terms.ALL.fingerprint),
+        "mine": (None, None),
+    }
+    assert {"ix_cache_grains_terms", "ix_cache_grains_terms_config"} <= indexes
+    assert _guard_triggers() == {"cache_grains", "cache_pillar"}
+    assert _fillfactors() == {"cache_grains": "80", "cache_pillar": "80"}
+    assert salt.sqlalchemy.migrations.downgrade("0001") == ["0001"]
+    with _engine().connect() as connection:
+        columns = {
+            row[0]
+            for row in connection.exec_driver_sql(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'cache'"
+            )
+        }
+    assert "terms" not in columns
+    assert _guard_triggers() == set()
+    assert _fillfactors() == {"cache_grains": None, "cache_pillar": None}
+
+
+def _fillfactors():
+    with _engine().connect() as connection:
+        return {
+            name: (dict(o.split("=") for o in options) if options else {}).get(
+                "fillfactor"
+            )
+            for name, options in connection.exec_driver_sql(
+                "SELECT relname, reloptions FROM pg_class "
+                "WHERE relname IN ('cache_grains', 'cache_pillar')"
+            )
+        }
+
+
+def _guard_triggers():
+    with _engine().connect() as connection:
+        return {
+            row[0]
+            for row in connection.exec_driver_sql(
+                "SELECT event_object_table FROM information_schema.triggers "
+                f"WHERE trigger_name = '{terms.GUARD}'"
+            )
+        }
+
+
+def test_rebuild_terms(configured, database_backend):
+    salt.sqlalchemy.migrations.upgrade()
+    if database_backend.dialect != "postgresql":
+        assert salt.runners.sqlalchemy.rebuild_terms() == {}
+        return
+    grains = {"os": "Ubuntu", "bb": {"bbcpu": "x"}}
+    with _engine().begin() as connection:
+        # Rows an offline upgrade or an older master left without terms.
+        connection.execute(
+            sqlalchemy.text(
+                "INSERT INTO cache (bank, key, cluster, data) VALUES "
+                "('grains', 'minion', 'c', CAST(:data AS jsonb))"
+            ),
+            {"data": json.dumps(grains)},
+        )
+
+    def stored():
+        with _engine().connect() as connection:
+            return tuple(
+                connection.exec_driver_sql(
+                    "SELECT terms, terms_config FROM cache WHERE key = 'minion'"
+                ).one()
+            )
+
+    assert salt.runners.sqlalchemy.rebuild_terms() == {"grains": 1, "pillar": 0}
+    assert stored() == (terms.flatten(grains), terms.ALL.fingerprint)
+    assert salt.runners.sqlalchemy.rebuild_terms() == {"grains": 0, "pillar": 0}
+    config = salt.sqlalchemy.ENGINE_REGISTRY["default"]["config"]
+    with patch.dict(config, {"term_exclude": ["bb"]}):
+        excluded = terms.paths(config)
+        assert salt.runners.sqlalchemy.rebuild_terms(batch=1) == {
+            "grains": 1,
+            "pillar": 0,
+        }
+        assert stored() == (terms.flatten(grains, excluded), excluded.fingerprint)
+        assert salt.runners.sqlalchemy.rebuild_terms(full=True) == {
+            "grains": 1,
+            "pillar": 0,
+        }
+
+
+def _term_index_validity():
+    with _engine().connect() as connection:
+        return dict(
+            connection.execute(
+                sqlalchemy.text(
+                    "SELECT c.relname, i.indisvalid FROM pg_index i "
+                    "JOIN pg_class c ON c.oid = i.indexrelid "
+                    "WHERE c.relname LIKE :pattern"
+                ),
+                {"pattern": "ix_cache_%terms%"},
+            ).all()
+        )
+
+
+def test_interrupted_terms_upgrade_resumes(configured, database_backend):
+    if database_backend.dialect != "postgresql":
+        pytest.skip("Cache terms are PostgreSQL-only")
+    salt.sqlalchemy.migrations.upgrade("0001")
+    grains = {"os": "Ubuntu"}
+    with _engine().begin() as connection:
+        connection.execute(
+            sqlalchemy.text(
+                "INSERT INTO cache (bank, key, cluster, data) VALUES "
+                "('grains', 'minion', 'c', CAST(:data AS jsonb))"
+            ),
+            {"data": json.dumps(grains)},
+        )
+    # Interrupted during the backfill, after the columns were committed.
+    with patch.object(terms, "rebuild", side_effect=RuntimeError("interrupted")):
+        with pytest.raises(RuntimeError):
+            salt.sqlalchemy.migrations.upgrade()
     assert salt.sqlalchemy.migrations.current() == ["0001"]
+    assert salt.sqlalchemy.migrations.upgrade() == [HEAD]
+    with _engine().connect() as connection:
+        stored = connection.exec_driver_sql(
+            "SELECT terms FROM cache WHERE bank = 'grains'"
+        ).scalar()
+    assert stored == terms.flatten(grains)
+    # Interrupted during a concurrent index build, which leaves it invalid.
+    salt.sqlalchemy.migrations.downgrade("0001")
+    with patch.object(
+        terms, "index_statements", side_effect=RuntimeError("interrupted")
+    ):
+        with pytest.raises(RuntimeError):
+            salt.sqlalchemy.migrations.upgrade()
+    preparer = _engine().dialect.identifier_preparer
+    with _engine().begin() as connection:
+        for statement in terms.index_statements(preparer, None, ("grains",)):
+            connection.exec_driver_sql(statement)
+        connection.exec_driver_sql(
+            "UPDATE pg_index SET indisvalid = false "
+            "WHERE indexrelid = 'ix_cache_grains_terms'::regclass"
+        )
+    assert _term_index_validity()["ix_cache_grains_terms"] is False
+    assert salt.sqlalchemy.migrations.upgrade() == [HEAD]
+    validity = _term_index_validity()
+    assert len(validity) == 4 and all(validity.values()), validity
