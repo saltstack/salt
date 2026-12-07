@@ -36,6 +36,24 @@ def aioloop(io_loop, warn=False):
         raise RuntimeError("Loop must be AbstractEventLoop (prefered) or IOLoop")
 
 
+def _task_is_cancelling(task):
+    """
+    Return True if ``task`` has been asked to cancel.
+
+    ``asyncio.Task.cancelling()`` is Python 3.11+.  On 3.10 and earlier the
+    task object has no cancelling counter -- fall back to "not asked to
+    cancel", so the drain only waits on the ``roots`` we explicitly cancel.
+    Salt still supports Python 3.10 (see classifiers in ``pyproject.toml``),
+    and letting the ``AttributeError`` propagate here aborts the whole drain
+    on clean minion shutdown and leaves REQ sockets open -- the exact
+    cleanup regression that ``cancel_and_drain`` was introduced to fix.
+    """
+    try:
+        return task.cancelling()
+    except AttributeError:
+        return False
+
+
 async def _wait_for_unwinding_tasks(roots, timeout):
     """
     Wait until every task that is one of ``roots`` or has been asked to cancel
@@ -47,7 +65,7 @@ async def _wait_for_unwinding_tasks(roots, timeout):
         pending = [
             task
             for task in asyncio.all_tasks()
-            if not task.done() and (task in roots or task.cancelling())
+            if not task.done() and (task in roots or _task_is_cancelling(task))
         ]
         seen.update(pending)
         remaining = deadline - time.monotonic()
