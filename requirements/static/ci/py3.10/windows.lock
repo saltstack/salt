@@ -9,7 +9,10 @@ aiohttp==3.14.5
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
     #   -r requirements/static/ci/common.txt
+    #   aiohttp-retry
     #   kubernetes
+aiohttp-retry==2.9.1
+    # via kubernetes
 aiosignal==1.4.0
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
@@ -20,6 +23,8 @@ annotated-doc==0.0.4
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   typer
+annotated-types==0.8.0
+    # via pydantic
 apache-libcloud==3.9.1
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
@@ -48,11 +53,11 @@ bcrypt==4.0.1
     # via -r requirements/static/ci/common.txt
 boto==2.49.0
     # via -r requirements/static/ci/common.txt
-boto3==1.43.25
+boto3==1.44.15
     # via
     #   -r requirements/static/ci/common.txt
     #   moto
-botocore==1.43.25
+botocore==1.44.15
     # via
     #   -r requirements/static/ci/common.txt
     #   boto3
@@ -105,7 +110,7 @@ colorama==0.4.6
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   click
     #   pytest
-cryptography==50.0.1
+cryptography==50.0.2
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -130,9 +135,9 @@ dmidecode==0.9.0
     # via -r requirements/static/ci/windows.txt
 dnspython==2.6.1
     # via -r requirements/static/ci/common.txt
-docker==7.1.0
+docker==7.2.0
     # via -r requirements/pytest.txt
-durationpy==0.10
+durationpy==0.12
     # via kubernetes
 etcd3gw==2.7.0
     # via -r requirements/static/ci/common.txt
@@ -142,6 +147,7 @@ exceptiongroup==1.1.1
     #   pytest
 filelock==3.29.1
     # via
+    #   -c requirements/constraints.txt
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
     #   -r requirements/static/ci/common.txt
@@ -165,7 +171,7 @@ gitdb==4.0.12
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   gitpython
-gitpython==3.2.0
+gitpython==3.2.1
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -177,7 +183,7 @@ greenlet==3.5.6
     # via sqlalchemy
 hypothesis==6.130.13
     # via -r requirements/pytest.txt
-idna==3.18
+idna==3.20
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -203,7 +209,7 @@ jaraco-context==6.1.2
     #   -r requirements/base.txt
     #   jaraco-text
     #   keyring
-jaraco-functools==4.4.0
+jaraco-functools==4.6.0
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -211,7 +217,7 @@ jaraco-functools==4.4.0
     #   jaraco-text
     #   keyring
     #   tempora
-jaraco-text==4.2.0
+jaraco-text==4.3.0
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -233,13 +239,13 @@ junit-xml==1.9
     # via -r requirements/static/ci/common.txt
 keyring==25.7.0
     # via -r requirements/static/ci/common.txt
-kubernetes==36.0.2
+kubernetes==37.0.3
     # via -r requirements/static/ci/common.txt
 looseversion==1.3.0
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
-lxml==6.1.1
+lxml==6.2.1
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -253,7 +259,7 @@ markdown-it-py==3.0.0
     #   -c requirements/constraints.txt
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   rich
-markupsafe==3.0.3
+markupsafe==3.0.4
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -274,21 +280,23 @@ more-itertools==11.1.0
     #   jaraco-classes
     #   jaraco-functools
     #   jaraco-text
-moto==5.2.2
+moto==5.2.6
     # via -r requirements/static/ci/common.txt
 msgpack==1.2.4
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
     #   pytest-salt-factories
-multidict==6.7.1
+multidict==7.1.0
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
     #   aiohttp
     #   yarl
-oauthlib==3.3.1
-    # via requests-oauthlib
+oauthlib==4.0.1
+    # via
+    #   kubernetes
+    #   requests-oauthlib
 opentelemetry-api==1.45.2
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
@@ -355,7 +363,7 @@ platformdirs==4.9.2
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   virtualenv
-pluggy==1.5.0
+pluggy==1.7.0
     # via pytest
 portend==3.2.1
     # via
@@ -389,7 +397,7 @@ psycopg-binary==3.3.9
     # via psycopg
 py-cpuinfo==9.0.0
     # via pytest-benchmark
-pyasn1==0.6.4
+pyasn1==0.6.5
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -398,12 +406,16 @@ pycparser==3.0
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
     #   cffi
-pycryptodomex==3.23.0
+pycryptodomex==3.24.2
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
     #   -r requirements/crypto.txt
     #   -r requirements/static/ci/common.txt
+pydantic==2.14.4
+    # via kubernetes
+pydantic-core==2.50.5
+    # via pydantic
 pyfakefs==5.3.1
     # via -r requirements/pytest.txt
 pygit2==1.17.0
@@ -417,7 +429,7 @@ pymssql==2.3.11
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
-pynacl==1.5.0
+pynacl==1.6.2
     # via -r requirements/static/ci/common.txt
 pyopenssl==26.4.0
     # via
@@ -427,7 +439,7 @@ pyrsistent==0.19.3
     # via jsonschema
 pyspnego==0.12.0
     # via requests-ntlm
-pytest==8.4.2
+pytest==9.2.0
     # via
     #   -r requirements/pytest.txt
     #   pytest-benchmark
@@ -479,7 +491,7 @@ python-discovery==1.6.1
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   virtualenv
-python-gnupg==0.5.6
+python-gnupg==0.5.7
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -509,7 +521,7 @@ pyyaml==6.0.3
     #   pytest-salt-factories
     #   responses
     #   yamllint
-pyzmq==27.1.0
+pyzmq==27.3.0
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/zeromq.txt
@@ -543,11 +555,11 @@ rich==14.3.3
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   typer
-s3transfer==0.18.0
+s3transfer==0.19.3
     # via boto3
 sed==0.3.1
     # via -r requirements/static/ci/windows.txt
-setproctitle==1.3.7
+setproctitle==1.3.8
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt
@@ -560,7 +572,6 @@ six==1.17.0
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   jsonschema
     #   junit-xml
-    #   kubernetes
     #   python-dateutil
     #   pyvmomi
     #   rfc3339-validator
@@ -575,7 +586,7 @@ sqlalchemy==2.0.57
     # via
     #   -r requirements/static/ci/common.txt
     #   alembic
-sqlparse==0.5.5
+sqlparse==0.6.1
     # via -r requirements/static/ci/common.txt
 sspilib==0.5.0
     # via pyspnego
@@ -624,16 +635,22 @@ typing-extensions==4.16.0
     #   aiosignal
     #   alembic
     #   cryptography
+    #   kubernetes
     #   multidict
     #   opentelemetry-api
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
     #   psycopg
+    #   pydantic
+    #   pydantic-core
     #   pyopenssl
     #   pytest-system-statistics
     #   sqlalchemy
+    #   typing-inspection
     #   virtualenv
+typing-inspection==0.4.5
+    # via pydantic
 tzdata==2026.2
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
@@ -656,13 +673,13 @@ virtualenv==21.15.6
     #   pytest-salt-factories
 watchdog==6.0.0
     # via -r requirements/static/ci/common.txt
-websocket-client==1.9.0
+websocket-client==1.9.2
     # via
     #   -r requirements/static/ci/common.txt
     #   kubernetes
 wempy==0.2.1
     # via -r requirements/static/ci/common.txt
-werkzeug==3.1.8
+werkzeug==3.1.9
     # via
     #   -r requirements/static/ci/common.txt
     #   moto
@@ -673,7 +690,7 @@ wmi==1.5.1
     #   -r requirements/base.txt
 wrapt==2.5.2
     # via debtcollector
-xmldiff==2.7.0
+xmldiff==3.0
     # via -r requirements/static/ci/common.txt
 xmltodict==1.0.4
     # via
@@ -695,7 +712,7 @@ zc-lockfile==4.0
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   cherrypy
-zipp==4.1.0
+zipp==4.1.2
     # via
     #   -c requirements/static/pkg/py3.10/windows.lock
     #   -r requirements/base.txt

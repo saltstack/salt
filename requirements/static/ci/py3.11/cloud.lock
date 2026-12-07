@@ -11,6 +11,11 @@ aiohttp==3.14.5
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   -r requirements/base.txt
     #   -r requirements/static/ci/common.txt
+    #   aiohttp-retry
+    #   kubernetes
+aiohttp-retry==2.9.1
+    # via
+    #   -c requirements/static/ci/py3.11/linux.lock
     #   kubernetes
 aiosignal==1.4.0
     # via
@@ -26,6 +31,10 @@ annotated-doc==0.0.4
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   typer
+annotated-types==0.8.0
+    # via
+    #   -c requirements/static/ci/py3.11/linux.lock
+    #   pydantic
 apache-libcloud==3.9.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
@@ -65,12 +74,12 @@ boto==2.49.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-boto3==1.43.25
+boto3==1.44.15
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
     #   moto
-botocore==1.43.25
+botocore==1.44.15
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
@@ -124,12 +133,12 @@ clustershell==1.9.3
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-croniter==6.2.2
+croniter==7.0.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   -r requirements/base.txt
-cryptography==50.0.1
+cryptography==50.0.2
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -164,11 +173,11 @@ dnspython==2.8.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-docker==7.1.0
+docker==7.2.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/pytest.txt
-durationpy==0.10
+durationpy==0.12
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   kubernetes
@@ -178,6 +187,7 @@ etcd3gw==2.7.0
     #   -r requirements/static/ci/common.txt
 filelock==4.2.6
     # via
+    #   -c requirements/constraints.txt
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   -r requirements/base.txt
@@ -208,7 +218,7 @@ gitdb==4.0.12
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   gitpython
-gitpython==3.2.0
+gitpython==3.2.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -222,7 +232,7 @@ hypothesis==6.130.13
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/pytest.txt
-idna==3.18
+idna==3.20
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -230,7 +240,7 @@ idna==3.18
     #   requests
     #   trustme
     #   yarl
-importlib-metadata==9.0.0
+importlib-metadata==10.2.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -261,7 +271,7 @@ jaraco-context==6.1.2
     #   -r requirements/base.txt
     #   jaraco-text
     #   keyring
-jaraco-functools==4.5.0
+jaraco-functools==4.6.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -270,7 +280,7 @@ jaraco-functools==4.5.0
     #   jaraco-text
     #   keyring
     #   tempora
-jaraco-text==4.2.0
+jaraco-text==4.3.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -321,10 +331,15 @@ keyring==25.7.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-kubernetes==36.0.2
+kubernetes==37.0.3
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
+lazy-importer==0.1.0
+    # via
+    #   -c requirements/static/ci/py3.11/linux.lock
+    #   -c requirements/static/pkg/py3.11/linux.lock
+    #   importlib-metadata
 libnacl==2.1.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
@@ -350,7 +365,7 @@ markdown-it-py==4.2.0
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   rich
-markupsafe==3.0.3
+markupsafe==3.0.4
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -375,7 +390,7 @@ more-itertools==11.1.0
     #   jaraco-classes
     #   jaraco-functools
     #   jaraco-text
-moto==5.2.2
+moto==5.2.6
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
@@ -385,7 +400,7 @@ msgpack==1.2.4
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   -r requirements/base.txt
     #   pytest-salt-factories
-multidict==6.7.1
+multidict==7.2.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -402,9 +417,10 @@ netaddr==1.3.0
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/cloud.txt
     #   junos-eznc
-oauthlib==3.3.1
+oauthlib==4.0.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
+    #   kubernetes
     #   requests-oauthlib
 opentelemetry-api==1.45.2
     # via
@@ -493,7 +509,7 @@ platformdirs==4.5.1
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   virtualenv
-pluggy==1.5.0
+pluggy==1.7.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   pytest
@@ -546,7 +562,7 @@ py-cpuinfo==9.0.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   pytest-benchmark
-pyasn1==0.6.4
+pyasn1==0.6.5
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -558,13 +574,21 @@ pycparser==3.0
     #   -r requirements/base.txt
     #   -r requirements/static/pkg/linux.txt
     #   cffi
-pycryptodomex==3.23.0
+pycryptodomex==3.24.2
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   -r requirements/base.txt
     #   -r requirements/crypto.txt
     #   -r requirements/static/ci/common.txt
+pydantic==2.14.4
+    # via
+    #   -c requirements/static/ci/py3.11/linux.lock
+    #   kubernetes
+pydantic-core==2.50.5
+    # via
+    #   -c requirements/static/ci/py3.11/linux.lock
+    #   pydantic
 pyfakefs==5.3.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
@@ -579,7 +603,7 @@ pyinotify==0.9.6
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-pynacl==1.6.2
+pynacl==1.5.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
@@ -609,7 +633,7 @@ pyspnego==0.9.0
     #   -r requirements/static/ci/cloud.txt
     #   requests-ntlm
     #   smbprotocol
-pytest==8.4.2
+pytest==9.2.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/pytest.txt
@@ -683,7 +707,7 @@ python-discovery==1.6.1
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   virtualenv
-python-gnupg==0.5.6
+python-gnupg==0.5.7
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -711,7 +735,7 @@ pyyaml==6.0.3
     #   pytest-salt-factories
     #   responses
     #   yamlordereddictloader
-pyzmq==27.1.0
+pyzmq==27.3.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -758,7 +782,7 @@ rich==15.0.0
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   typer
-s3transfer==0.18.0
+s3transfer==0.19.3
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   boto3
@@ -770,7 +794,7 @@ secretstorage==3.5.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   keyring
-setproctitle==1.3.7
+setproctitle==1.3.8
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -788,7 +812,6 @@ six==1.16.0
     #   jsonschema
     #   junit-xml
     #   junos-eznc
-    #   kubernetes
     #   profitbricks
     #   python-dateutil
     #   pywinrm
@@ -813,7 +836,7 @@ sqlalchemy==2.1.8
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
     #   alembic
-sqlparse==0.5.5
+sqlparse==0.6.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
@@ -840,7 +863,7 @@ toml==0.10.2
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-tornado==6.5.10
+tornado==6.6.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -868,21 +891,29 @@ typer-slim==0.24.0
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   jaraco-text
-typing-extensions==4.14.1
+typing-extensions==4.16.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   aiohttp
     #   aiosignal
     #   alembic
+    #   kubernetes
     #   opentelemetry-api
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
     #   psycopg
+    #   pydantic
+    #   pydantic-core
     #   pyopenssl
     #   pytest-system-statistics
     #   sqlalchemy
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via
+    #   -c requirements/static/ci/py3.11/linux.lock
+    #   pydantic
 urllib3==2.8.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
@@ -908,7 +939,7 @@ watchdog==6.0.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-websocket-client==1.9.0
+websocket-client==1.9.2
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
@@ -917,7 +948,7 @@ wempy==0.2.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-werkzeug==3.1.8
+werkzeug==3.1.9
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
@@ -927,7 +958,7 @@ wrapt==2.5.2
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   debtcollector
-xmldiff==2.7.0
+xmldiff==3.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
@@ -956,7 +987,7 @@ zc-lockfile==3.0.post1
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   cherrypy
-zipp==4.1.0
+zipp==4.1.2
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
