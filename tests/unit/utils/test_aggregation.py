@@ -35,6 +35,13 @@ class TestAggregation(TestCase):
             }
             assert aggregate(c, d, level=level) == ["first", "second"]
 
+    def test_negative_level(self):
+        a = {"foo": {"bar": {"left": 1}}}
+        b = {"foo": {"bar": {"right": 2}}}
+
+        with self.assertRaises(ValueError):
+            aggregate(a, b, level=-1)
+
     def test_nested(self):
         a = {"foo": {"bar": "first"}}
         b = {"foo": {"bar": "second"}}
