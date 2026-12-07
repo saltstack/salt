@@ -162,6 +162,12 @@ class DictProxy(dict):
         dict.setdefault(self, key, default)
         return result
 
+    def clear(self):
+        self._ensure_copied()
+        object.__getattribute__(self, "_target").clear()
+        # Also update underlying dict
+        dict.clear(self)
+
     def __deepcopy__(self, memo):
         """Return a deep copy of the underlying dict, not the proxy."""
         target = object.__getattribute__(self, "_target")
