@@ -7,7 +7,7 @@ import salt.utils.network
 import salt.utils.platform
 import salt.utils.yaml
 from salt.client import ssh
-from tests.support.mock import ANY, MagicMock, patch
+from tests.support.mock import ANY, MagicMock, Mock, patch
 
 pytestmark = [
     pytest.mark.skipif(
