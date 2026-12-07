@@ -51,7 +51,7 @@ With these settings a minion waits up to 1, 2, 4, 8, 16 and 32 seconds after
 its first six failures in a row, and up to 60 seconds after every failure
 that follows.
 
-.. versionchanged:: 3008.6
+.. versionchanged:: 3008.7
 
     Earlier releases waited tcp_reconnect_backoff seconds between every
     attempt, and retried at once when the master closed the publish connection

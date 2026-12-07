@@ -1424,7 +1424,7 @@ Short example:
     - reconnect 5: value from previous interval * 2
     - reconnect x: if value >= recon_max, it starts again with recon_default
 
-.. versionchanged:: 3008.6
+.. versionchanged:: 3008.7
 
     With the TCP transport, a minion waits :conf_minion:`tcp_reconnect_backoff`
     seconds after its first failed connection to the master and doubles the
@@ -1453,7 +1453,7 @@ the same values and the setup is quite large (several thousand minions), they wi
 still flood the master. The desired behavior is to have time-frame within all
 minions try to reconnect.
 
-.. versionchanged:: 3008.6
+.. versionchanged:: 3008.7
 
     With the TCP transport, each wait between failed connections to the master
     (see :conf_minion:`recon_max`) is a random time between half the wait and
@@ -3925,7 +3925,7 @@ Default: ``1``
 The time in seconds to wait before attempting another connection with salt master
 when the previous connection fails while on TCP transport.
 
-.. versionchanged:: 3008.6
+.. versionchanged:: 3008.7
 
     This is the wait after the first failed connection to the master. The
     wait doubles after each further failure in a row, up to
