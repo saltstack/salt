@@ -1455,27 +1455,40 @@ class Single:
         Deploy salt-thin
         """
         if self.opts.get("relenv"):
-            self.shell.send(
+            ret = self.shell.send(
                 self.thin,
                 os.path.join(self.thin_dir, "salt-relenv.tar.xz"),
             )
         else:
-            self.shell.send(
+            ret = self.shell.send(
                 self.thin,
                 os.path.join(self.thin_dir, "salt-thin.tgz"),
             )
-        self.deploy_ext()
-        return True
+        if ret[2]:
+            log.error(
+                "Failed to transfer thin tarball to %s: %s",
+                self.target["host"],
+                ret[1] or ret[0],
+            )
+            return False
+        return self.deploy_ext()
 
     def deploy_ext(self):
         """
         Deploy the ext_mods tarball
         """
         if self.mods.get("file"):
-            self.shell.send(
+            ret = self.shell.send(
                 self.mods["file"],
                 os.path.join(self.thin_dir, "salt-ext_mods.tgz"),
             )
+            if ret[2]:
+                log.error(
+                    "Failed to transfer ext_mods tarball to %s: %s",
+                    self.target["host"],
+                    ret[1] or ret[0],
+                )
+                return False
         return True
 
     def run(self, deploy_attempted=False):
