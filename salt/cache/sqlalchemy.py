@@ -11,11 +11,11 @@ from typing import TYPE_CHECKING
 
 import salt.sqlalchemy
 from salt.exceptions import SaltCacheError
-from salt.sqlalchemy import model_for
+from salt.sqlalchemy import model_for, terms
 
 try:
     import sqlalchemy.exc
-    from sqlalchemy import delete, func, insert, or_, select, tuple_, update
+    from sqlalchemy import case, delete, func, insert, or_, select, tuple_, update
     from sqlalchemy.dialects.mysql import insert as mysql_insert
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -122,6 +122,13 @@ def store(bank, key, data, expires=None, cluster_id=None, engine_name=None):
         "expires_at": expires_at,
     }
     with salt.sqlalchemy.Session(engine_name) as session:
+        if session.bind.dialect.name == "postgresql" and bank in terms.BANKS:
+            name = salt.sqlalchemy._engine_name(engine_name)
+            paths = terms.paths(salt.sqlalchemy.ENGINE_REGISTRY[name]["config"])
+            values["terms"] = terms.flatten(data, paths)
+            values["terms_config"] = paths.fingerprint
+            # Tell the guard trigger these terms describe the new data.
+            session.execute(select(func.set_config(terms.WRITER_SETTING, "on", True)))
         stmt = _upsert_statement(Cache, session.bind.dialect.name, values)
         if stmt is None:
             _store_fallback(session, Cache, values)
@@ -144,11 +151,20 @@ def _upsert_statement(Cache, dialect, values):
     stmt = make_insert(Cache).values(**values)
     mysql = dialect in {"mysql", "mariadb"}
     incoming = stmt.inserted if mysql else stmt.excluded
+    data_changed = Cache.data.is_distinct_from(incoming.data)
     changes = {
-        "data": incoming.data,
+        # Keep the stored value when it is unchanged. On PostgreSQL that
+        # reuses the TOASTed value and lets the update skip index maintenance.
+        "data": case((data_changed, incoming.data), else_=Cache.data),
         "expires_at": incoming.expires_at,
         "created_at": utcnow(),
     }
+    if "terms" in values:
+        # Compare the terms themselves: data outside the indexed paths can
+        # change without changing them, and the update can then stay HOT.
+        terms_changed = Cache.terms.is_distinct_from(incoming.terms)
+        changes["terms"] = case((terms_changed, incoming.terms), else_=Cache.terms)
+        changes["terms_config"] = incoming.terms_config
     if mysql:
         return stmt.on_duplicate_key_update(**changes)
     return stmt.on_conflict_do_update(
