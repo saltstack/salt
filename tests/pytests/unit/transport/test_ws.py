@@ -1,7 +1,7 @@
 import asyncio
-from unittest.mock import AsyncMock
 
 from salt.transport.ws import RequestClient
+from tests.support.mock import AsyncMock
 
 
 def _client(loop):
