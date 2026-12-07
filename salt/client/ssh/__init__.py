@@ -1445,7 +1445,9 @@ class Single:
         """
         check if the thindir exists on the remote machine
         """
-        stdout, stderr, retcode = self.shell.exec_cmd(f"test -d {self.thin_dir}")
+        stdout, stderr, retcode = self.shell.exec_cmd(
+            f"test -d {shlex.quote(self.thin_dir)}"
+        )
         if retcode != 0:
             return False
         return True
@@ -1602,6 +1604,12 @@ class Single:
             )
 
             opts_pkg = pre_wrapper["test.opts_pkg"]()  # pylint: disable=E1102
+
+            if "_error" in opts_pkg:
+                # Refresh failed
+                retcode = opts_pkg["retcode"]
+                ret = salt.utils.json.dumps({"local": opts_pkg})
+                return ret, retcode
 
             opts_pkg["file_roots"] = self.opts["file_roots"]
             opts_pkg["pillar_roots"] = self.opts["pillar_roots"]
@@ -2132,7 +2140,10 @@ ARGS = {arguments}\n'''.format(
 
             # Check if config file already exists on remote (for nested/wrapper calls)
             # This avoids ARG_MAX issues when wrappers create nested Single instances
-            check_cmd = f"test -f {remote_config_path} && echo exists || echo missing"
+            check_cmd = (
+                f"test -f {shlex.quote(remote_config_path)} "
+                "&& echo exists || echo missing"
+            )
             check_result = self.shell.exec_cmd(check_cmd)
 
             config_exists = (
@@ -2196,9 +2207,22 @@ ARGS = {arguments}\n'''.format(
         log.debug("Regenerating extension modules tarball before command execution")
         self.mods = _target_mod_data(self.fsclient, self.id)
 
-        # Deploy the fresh tarball to the remote system
-        log.debug("Deploying extension modules tarball to remote system")
-        self.deploy_ext()
+        # Deploy the fresh tarball only if the remote thin dir already exists;
+        # otherwise the subsequent shim invocation will trigger a full
+        # ``deploy()`` which uploads the thin (creating the dir) and then
+        # ``deploy_ext()`` using the regenerated ``self.mods`` from above.
+        # Skipping this when the dir is missing avoids an scp failure on
+        # OpenSSH 9+ clients, whose scp uses SFTP by default and refuses to
+        # upload into a non-existent remote directory.
+        if self.check_thin_dir():
+            log.debug("Deploying extension modules tarball to remote system")
+            self.deploy_ext()
+        else:
+            log.debug(
+                "Remote thin dir %s does not exist yet; deferring ext_mods "
+                "deployment to the full deploy() triggered by the shim.",
+                self.thin_dir,
+            )
 
         cmd_str = self._cmd_str()
         trace_carrier = {}
@@ -2224,7 +2248,12 @@ ARGS = {arguments}\n'''.format(
                 while re.search(RSTR_RE, stderr):
                     stderr = re.split(RSTR_RE, stderr, maxsplit=1)[1].strip()
             elif error == "Undefined SHIM state":
-                self.deploy()
+                if not self.deploy():
+                    return (
+                        "ERROR: Failure deploying thin, undefined state: transfer failed",
+                        stderr,
+                        retcode,
+                    )
                 stdout, stderr, retcode = self.shim_cmd(cmd_str)
                 if not re.search(RSTR_RE, stdout) or not re.search(RSTR_RE, stderr):
                     # If RSTR is not seen in both stdout and stderr then there
@@ -2263,7 +2292,27 @@ ARGS = {arguments}\n'''.format(
                 retcode == salt.defaults.exitcodes.EX_THIN_DEPLOY
                 or "deploy" == shim_command
             ):
-                self.deploy()
+                if is_retry:
+                    log.error(
+                        "ERROR: Failure deploying thin, already retried once:\n"
+                        "STDOUT:\n%s\nSTDERR:\n%s\nRETCODE: %s",
+                        stdout,
+                        stderr,
+                        retcode,
+                    )
+                    return (
+                        "ERROR: Failure deploying thin, already retried once: {}".format(
+                            stdout
+                        ),
+                        stderr,
+                        retcode,
+                    )
+                if not self.deploy():
+                    return (
+                        "ERROR: Failure deploying thin: transfer failed",
+                        stderr,
+                        retcode,
+                    )
                 stdout, stderr, retcode = self.shim_cmd(cmd_str)
                 if not re.search(RSTR_RE, stdout) or not re.search(RSTR_RE, stderr):
                     if not self.tty:
@@ -2276,7 +2325,7 @@ ARGS = {arguments}\n'''.format(
                             stderr,
                             retcode,
                         )
-                        return self.cmd_block()
+                        return self.cmd_block(is_retry=True)
                     elif not re.search(RSTR_RE, stdout):
                         # If RSTR is not seen in stdout with tty, then there
                         # was a thin deployment problem.
