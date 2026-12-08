@@ -3048,6 +3048,13 @@ before the initial key exchange. The master fingerprint can be found as ``master
 
    master_finger: 'ba:30:65:2a:d6:9e:20:4f:d8:b2:f3:a7:d4:65:11:13'
 
+.. versionchanged:: 3008.7
+
+    The minion checks the fingerprint before it stores the master's key, and
+    removes a stored key that does not match. Case, colons and surrounding
+    whitespace in the fingerprint are ignored, so
+    ``BA30652AD69E204FD8B2F3A7D4651113`` matches the example above.
+
 .. conf_minion:: discovery
 
 ``discovery``
