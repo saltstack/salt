@@ -57,6 +57,37 @@ def test_signal_safe_log_drops_message_when_write_in_progress(handler, stream, l
 
 
 def test_signal_safe_log_ignores_handlers_without_a_lock(handler, stream, logger):
-    handler.lock = None
-    salt.utils.process.signal_safe_log(logger, logging.INFO, "no lock")
-    assert "no lock" in stream.getvalue()
+    """
+    ``_log_write_in_progress`` must tolerate handlers whose ``lock`` is not an
+    ``RLock`` (and therefore has no ``_is_owned`` method), or whose ``lock``
+    attribute is missing entirely. In that case the handler is treated as "not
+    writing", so ``signal_safe_log`` logs normally via other handlers.
+    """
+
+    class _NoLockHandler(logging.Handler):
+        """A handler whose ``lock`` is not an ``RLock`` (has no ``_is_owned``)."""
+
+        def __init__(self):
+            super().__init__(level=logging.DEBUG)
+            # Overwrite the ``RLock`` that ``Handler.__init__`` installed with a
+            # plain object. ``_log_write_in_progress`` must treat this as "not
+            # currently writing" instead of raising.
+            self.lock = object()
+
+        def handle(self, record):  # bypass stdlib's ``with self.lock:``
+            self.emit(record)
+            return record
+
+        def emit(self, record):
+            # Don't write anywhere; this handler exists solely to exercise the
+            # "unusual lock" code path in ``_log_write_in_progress``.
+            pass
+
+    extra_handler = _NoLockHandler()
+    root = logging.getLogger()
+    root.addHandler(extra_handler)
+    try:
+        salt.utils.process.signal_safe_log(logger, logging.INFO, "no lock")
+        assert "no lock" in stream.getvalue()
+    finally:
+        root.removeHandler(extra_handler)
