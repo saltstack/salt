@@ -71,8 +71,10 @@ fi
 MINION_IDS="${MINION_IDS:-}"
 if [ -n "$MINION_IDS" ]; then
     TARGET_ARGS=("-L" "$MINION_IDS")
+    RUNNER_ARGS=("manage.status" "tgt=${MINION_IDS}" "tgt_type=list")
 else
     TARGET_ARGS=("*")
+    RUNNER_ARGS=("manage.status")
 fi
 
 : "${PING_INTERVAL:=5}"
@@ -132,7 +134,7 @@ wlog "state loop pid=$!"
 # ---- loop 4: async runner manage.status (runner + job-cache path) ----
 (
     while true; do
-        docker exec "$PRIMARY_MASTER" salt-run --async manage.status >/dev/null 2>&1 || true
+        docker exec "$PRIMARY_MASTER" salt-run --async "${RUNNER_ARGS[@]}" >/dev/null 2>&1 || true
         sleep "$RUNNER_INTERVAL"
     done
 ) &
