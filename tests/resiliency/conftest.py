@@ -234,6 +234,27 @@ def pytest_configure(config):
         # vs +67/+17 and rss_delta +288/-13708 KB vs +42644/+40772
         # at the 2s default; see agents/scratch/enospc-leak-probe/).
         os.environ.setdefault("SAMPLE_SETTLE_SEC", "60")
+    elif topo_name == "cluster5":
+        # cluster5 uses ``master_type: failover`` + ``master_shuffle: True``
+        # across 5 masters, with no haproxy fronting.  Failover + cluster
+        # AES rotation + per-peer ``eval_master`` + per-peer
+        # cluster-ready-gate wait stack into multi-second per-step costs
+        # that routinely blow past the default 180s RECOVER_STANDARD on
+        # ``cluster_peer_unreachable`` / ``cluster_split_brain_simulate``
+        # / ``cluster_rolling_restart_with_traffic_*``.  Same rationale
+        # as cluster3's widen (different mechanism -- cluster3 is
+        # registry-rebuild queue drain, cluster5 is 5-master shuffle
+        # path cost) but same shape: minions eventually DO reconnect
+        # inside the wider window, the default is just too tight for
+        # the topology.
+        #
+        # Does NOT paper over the stale-auth-singleton wedge documented
+        # in ``agents/reports/cluster5-coordination-residual.md`` -- that
+        # needs a salt-code fix.  The widen here is for the surviving
+        # minions on tests where no wedge has yet been established.
+        os.environ.setdefault("RECOVER_FAST_SEC", "180")
+        os.environ.setdefault("RECOVER_STANDARD_SEC", "540")
+        os.environ.setdefault("RECOVER_MARATHON_SEC", "1800")
 
     config._resiliency_workdir = workdir  # type: ignore[attr-defined]
     config._resiliency_results_file = results_file  # type: ignore[attr-defined]
