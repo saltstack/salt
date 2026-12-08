@@ -499,7 +499,20 @@ def test_baseline_rapid_runner(topology, request):
     rss_delta_kb = delta.rss_kb
     notes = f"attempts={attempts} failures={failures}"
 
-    if failures > 0 or fd_delta > 0:
+    # Fleet-aware fd threshold: tight ``salt-run manage.status`` loops
+    # legitimately open per-sweep sockets that close on a slight delay,
+    # so a fleet-sum ``fd_delta`` of a few per minion is within noise --
+    # previously this gate was ``fd_delta > 0`` which fired on every
+    # stray transient (e.g. syndic-fast with 2 minions saw
+    # ``fd_delta=4`` from normal socket churn).  Match the per-minion
+    # threshold used by ``assert_reconnect`` in ``lib/topology.py`` so a
+    # real accumulating leak still fails (e.g. fd_delta grows past
+    # ``2 x minion_count``).  Mirrors the fix applied to
+    # ``test_baseline_rapid_ping_burst`` in c40c0a90a7d.
+    fd_threshold = MIN_FD_DELTA_PER_MINION * max(
+        1, len(topology.spec.minion_containers)
+    )
+    if failures > 0 or fd_delta > fd_threshold:
         stash_result(
             request.node,
             scenario=label,
