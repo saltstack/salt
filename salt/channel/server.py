@@ -4156,6 +4156,32 @@ class MasterPubServerChannel:
         self._discover_retry_pc = pc
         pc.start()
 
+    def _schedule_aes_key_reannounce(self, delay=2.0):
+        """
+        Schedule one ``send_aes_key_event`` call ``delay`` seconds from now,
+        unless one is already pending.
+
+        ``publish_payload`` calls this for every forward that fails with
+        ``StreamClosedError``.  ``send_aes_key_event`` itself fans out to
+        every peer, so scheduling one call per failure made each round
+        spawn one new round per unreachable peer: with *k* peers down the
+        number of pending announcements grew by a factor of *k* every
+        ``delay`` seconds, and every failed regular event started another
+        chain.  The synchronous ``fire_event`` in ``send_aes_key_event``
+        then starved the io_loop until the master stopped accepting
+        connections.  Coalescing to a single pending call keeps the
+        re-announce at one per ``delay`` while peers are down, which is
+        all a reconnecting peer needs.
+        """
+        if getattr(self, "_aes_reannounce_handle", None) is not None:
+            return
+
+        def _reannounce():
+            self._aes_reannounce_handle = None
+            self.send_aes_key_event()
+
+        self._aes_reannounce_handle = self.io_loop.call_later(delay, _reannounce)
+
     def send_aes_key_event(self):
         log.debug("Sending AES key event")
         # ``cluster_peers`` is documented to hold bare master names so the
@@ -4214,6 +4240,12 @@ class MasterPubServerChannel:
         self._raft_service = None
 
     def close(self):
+        # Do not let a pending AES-key re-announcement fire into a closing
+        # channel.
+        handle = getattr(self, "_aes_reannounce_handle", None)
+        if handle is not None:
+            self.io_loop.remove_timeout(handle)
+            self._aes_reannounce_handle = None
         self.transport.close()
 
     def pre_fork(self, process_manager, *args, **kwargs):
@@ -5832,13 +5864,21 @@ class MasterPubServerChannel:
                     name=self.opts["id"],
                 )
             ]
+        # Map each forward task to the pusher it uses, so a failure resets
+        # exactly that pusher.  Matching on the task name is not enough: the
+        # name cannot tell two peers on the same host (different
+        # ``pull_port``) apart, a peer whose ``pull_host`` equals our own id
+        # would be mistaken for the local IPC task, and tasks created
+        # without a name get asyncio's default ``Task-N``, so their dead
+        # stream was never reset at all.
+        peer_tasks = {}
         for pusher in self.pushers:
             log.debug("Publish event to peer %s:%s", pusher.pull_host, pusher.pull_port)
             if tag.startswith("cluster/peer"):
                 # log.info("Send %s %r", tag, load)
-                tasks.append(
-                    asyncio.create_task(pusher.publish(load), name=pusher.pull_host)
-                )
+                task = asyncio.create_task(pusher.publish(load), name=pusher.pull_host)
+                peer_tasks[task] = pusher
+                tasks.append(task)
                 continue
             crypticle = _get_crypticle(
                 self.opts, salt.master.SMaster.secrets["aes"]["secret"].value
@@ -5848,35 +5888,39 @@ class MasterPubServerChannel:
                 salt.utils.event.tagify(tag, self.opts["id"], "cluster/event"),
                 crypticle.dumps(load),
             )
-            tasks.append(asyncio.create_task(pusher.publish(event_data)))
+            task = asyncio.create_task(
+                pusher.publish(event_data), name=pusher.pull_host
+            )
+            peer_tasks[task] = pusher
+            tasks.append(task)
         await asyncio.gather(*tasks, return_exceptions=True)
         for task in tasks:
             try:
                 task.result()
             # XXX This error is transport specific and should be something else
             except tornado.iostream.StreamClosedError:
-                if task.get_name() == self.opts["id"]:
+                pusher = peer_tasks.get(task)
+                if pusher is None:
                     log.error("Unable to forward event to local ipc bus")
                 else:
-                    peer = task.get_name()
                     log.warning(
-                        "Unable to forward event to cluster peer %s; "
+                        "Unable to forward event to cluster peer %s:%s; "
                         "resetting pusher for reconnect",
-                        peer,
+                        pusher.pull_host,
+                        pusher.pull_port,
                     )
                     # Reset the broken pub_sock so the next publish attempt
                     # triggers a fresh TCP connection rather than reusing a
                     # dead stream.
-                    for pusher in self.pushers:
-                        if pusher.pull_host == peer and pusher.pub_sock is not None:
-                            try:
-                                pusher.pub_sock.close()
-                            except Exception:  # pylint: disable=broad-except
-                                pass
-                            pusher.pub_sock = None
+                    if pusher.pub_sock is not None:
+                        try:
+                            pusher.pub_sock.close()
+                        except Exception:  # pylint: disable=broad-except
+                            pass
+                        pusher.pub_sock = None
                     # Schedule an AES-key re-announcement so the peer
                     # learns our key after it reconnects.
-                    self.io_loop.call_later(2.0, self.send_aes_key_event)
+                    self._schedule_aes_key_reannounce()
             except Exception:  # pylint: disable=broad-except
                 log.error(
                     "Unhandled error sending task %s", task.get_name(), exc_info=True
