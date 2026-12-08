@@ -131,9 +131,10 @@ def test_clean_join_symlinked_subdir_realpath_false(tmp_path):
     (root / "minions").symlink_to(external)
 
     expected = str(root / "minions" / "minion1")
-    assert salt.utils.verify.clean_join(
-        str(root), "minions", "minion1", realpath=False
-    ) == expected
+    assert (
+        salt.utils.verify.clean_join(str(root), "minions", "minion1", realpath=False)
+        == expected
+    )
     # Default behavior still resolves links and rejects the escape
     with pytest.raises(salt.exceptions.SaltValidationError):
         salt.utils.verify.clean_join(str(root), "minions", "minion1")

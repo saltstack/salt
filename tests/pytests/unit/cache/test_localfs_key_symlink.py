@@ -5,6 +5,7 @@ Minion keys stored behind a symlinked ``pki_dir/minions`` must stay readable.
 import pytest
 
 import salt.cache.localfs_key as localfs_key
+from salt.exceptions import SaltCacheError
 
 pytestmark = [
     pytest.mark.skip_on_windows(reason="Symlinks are not reliable on Windows"),
@@ -44,5 +45,5 @@ def test_fetch_and_contains_follow_symlinked_minions_dir(pki_dir):
 
 
 def test_traversal_id_still_rejected(pki_dir):
-    with pytest.raises(Exception):
+    with pytest.raises(SaltCacheError, match="not a valid"):
         localfs_key.fetch("keys", "../outside", str(pki_dir))
