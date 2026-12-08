@@ -56,6 +56,33 @@ import urllib.request
 
 DEFAULT_PROM_URL = "http://127.0.0.1:19090"
 RSS_LEAK_BYTES_PER_SEC = 10240  # same as analyze_stats.py
+# Scenarios that force an MWorker respawn or trigger a fleet-wide auth
+# storm; their aggregate effect is a one-shot step-up in
+# ``salt_master_rss_bytes`` (new child's fresh working set + loader
+# cache warm-up on all surviving MWorkers from the auth burst) that
+# plateaus once the storm quiets.  When one of these ran during the
+# window, a positive ``delta(30m)`` paired with a ~zero ``delta(5m)``
+# tail is the step-and-plateau artefact, not a sustained leak.  See
+# ``agents/reports/single-fast-master-rss-retention.md`` (CI
+# 47928587378: +28 MB net over 30m from the ``signal_kill_*`` +
+# ``clock_master_fwd_60s`` cluster at 22:13-22:14, -73 KB tail delta
+# over the final 5m).
+STEP_INDUCING_SCENARIOS = frozenset(
+    {
+        "signal_kill_mworker",
+        "signal_kill_publisher",
+        "clock_master_fwd_60s",
+        "clock_master_back_3600s",
+    }
+)
+# Tolerance (bytes) for "tail delta is approximately zero" when
+# deciding the plateau case.  5m * 10240 B/s == 3_072_000 B is what
+# the main gate would call "below threshold" if the entire 30m window
+# were continuing to leak at that same rate -- so the tail check is
+# "is the last 5m within the FAIL/sec budget?".  Chosen deliberately
+# to mirror ``RSS_LEAK_BYTES_PER_SEC`` so a signal that would have
+# PASSed a direct 5m slope check also PASSes the plateau guard.
+RSS_TAIL_PLATEAU_BYTES = 5 * 60 * RSS_LEAK_BYTES_PER_SEC
 # Reconnect SLO: a slow-but-recovered run is yellow, not red.
 DEFAULT_RECONNECT_WARN_SEC = int(os.environ.get("RECONNECT_WARN_SEC", "60"))
 # Master fd leak threshold: expressed as fds/min for operator-friendliness
@@ -139,9 +166,36 @@ class PromState:
         case that motivated this check -- analyzer reported +21.7 KB/s
         on a series whose container RSS dropped -33 MB end-to-end.
         """
+        return self._query_scalar(f"delta({metric}[{duration}])", aggregate)
+
+    def get_tail_delta(self, metric, duration="5m", aggregate="max"):
+        """Return ``delta(metric[duration])`` as a tail-window probe.
+
+        Mechanically the same PromQL as :py:meth:`get_net_delta`; the
+        separate name documents the intent at the call site.  Used to
+        answer "is the series STILL growing at the end of the deriv
+        window or has it plateaued?".  A ``get_slope`` FAIL whose
+        30m ``net_delta`` is positive but trailing 5m ``tail_delta`` is
+        approximately zero (or negative) is a **step-and-plateau**
+        artifact: one of the fault tests (``signal_kill_mworker``,
+        ``signal_kill_publisher``, ``clock_master_fwd_60s``,
+        ``clock_master_back_3600s``) forced an MWorker respawn + fleet
+        re-auth burst that moved the baseline, then the series held
+        flat.  Real retention growth keeps climbing past the fault.
+        See ``agents/reports/single-fast-master-rss-retention.md``.
+        """
+        return self._query_scalar(f"delta({metric}[{duration}])", aggregate)
+
+    def _query_scalar(self, promql, aggregate):
+        """Return an aggregated scalar for a one-series PromQL expr.
+
+        Shared backend for :py:meth:`get_net_delta` and
+        :py:meth:`get_tail_delta`: returns 0.0 on any Prom-side
+        unreachability / empty result / malformed response so callers
+        can compare against a threshold without extra guards.
+        """
         if self.unreachable:
             return 0.0
-        promql = f"delta({metric}[{duration}])"
         try:
             data = query_prom(self.url, promql)
         except (urllib.error.URLError, ConnectionError, TimeoutError):
@@ -154,17 +208,17 @@ class PromState:
             return 0.0
         if not results:
             return 0.0
-        deltas = []
+        values = []
         for series in results:
             try:
-                deltas.append(float(series["value"][1]))
+                values.append(float(series["value"][1]))
             except (KeyError, IndexError, ValueError):
                 continue
-        if not deltas:
+        if not values:
             return 0.0
         if aggregate == "min":
-            return min(deltas)
-        return max(deltas)
+            return min(values)
+        return max(values)
 
 
 def load_results(path):
@@ -376,7 +430,7 @@ def main():
                 f"{fd_fail_threshold:.6f}"
             )
         if master_rss_slope > RSS_LEAK_BYTES_PER_SEC:
-            # Three-stage disambiguation: the aggregate
+            # Four-stage disambiguation: the aggregate
             # ``salt_master_rss_bytes`` metric sums RSS over
             # currently-live master PIDs at scrape time, so its
             # value swings with the master's process population --
@@ -404,12 +458,23 @@ def main():
             #     +21.7 KB/s on a series whose container RSS dropped
             #     -33 MB end-to-end
             #     (``agents/reports/single-fast-master-rss-leak.md``).
-            # (3) Else: genuine monotonic growth -- FAIL.
-            restart_scenarios = {
+            # (3) Else if the run included one of the known
+            #     step-inducing fault scenarios AND the trailing 5m
+            #     ``delta()`` is under the FAIL/sec budget (i.e. the
+            #     series has plateaued), it's the step-and-plateau
+            #     artefact: fault-forced MWorker respawn + fleet
+            #     re-auth burst moved the baseline then held flat.
+            #     WARN.  See
+            #     ``agents/reports/single-fast-master-rss-retention.md``
+            #     (CI 47928587378: +28 MB net over 30m from
+            #     ``signal_kill_*`` + ``clock_master_fwd_60s``,
+            #     -73 KB tail delta over the final 5m).
+            # (4) Else: genuine monotonic growth -- FAIL.
+            run_scenarios = {
                 r.get("scenario", "") for r in records if r.get("scenario", "")
             }
             has_marathon_flap = any(
-                s.startswith("marathon_flap_") for s in restart_scenarios
+                s.startswith("marathon_flap_") for s in run_scenarios
             )
             has_long_outage = any(
                 r.get("scenario", "").startswith("marathon_outage_")
@@ -430,14 +495,7 @@ def main():
                     f"is unreliable across master restart cycles",
                     file=sys.stderr,
                 )
-            elif master_rss_net_delta > 0:
-                verdict_fail = True
-                print(
-                    f"FAIL: master rss leak: {master_rss_slope:.2f} bytes/sec > "
-                    f"{RSS_LEAK_BYTES_PER_SEC} "
-                    f"(net_delta={master_rss_net_delta:.0f} bytes)"
-                )
-            else:
+            elif master_rss_net_delta <= 0:
                 print(
                     f"WARN: master rss slope: {master_rss_slope:.2f} bytes/sec > "
                     f"{RSS_LEAK_BYTES_PER_SEC} but net_delta="
@@ -445,6 +503,45 @@ def main():
                     f"mid-window spike; not a monotonic retention signal)",
                     file=sys.stderr,
                 )
+            else:
+                # net_delta is positive -- consider the step-and-plateau
+                # case before failing.  Only trusted when the run
+                # actually contained a known step-inducing fault AND the
+                # 5m tail has stopped climbing.
+                step_scenarios_hit = run_scenarios & STEP_INDUCING_SCENARIOS
+                master_rss_tail_delta = (
+                    prom.get_tail_delta("salt_master_rss_bytes", aggregate=agg)
+                    if step_scenarios_hit
+                    else None
+                )
+                if (
+                    step_scenarios_hit
+                    and master_rss_tail_delta is not None
+                    and master_rss_tail_delta <= RSS_TAIL_PLATEAU_BYTES
+                ):
+                    print(
+                        f"WARN: master rss slope: {master_rss_slope:.2f} bytes/sec > "
+                        f"{RSS_LEAK_BYTES_PER_SEC} (net_delta="
+                        f"{master_rss_net_delta:.0f} bytes) but tail_delta_5m="
+                        f"{master_rss_tail_delta:.0f} bytes "
+                        f"(<= {RSS_TAIL_PLATEAU_BYTES} tolerance); "
+                        f"step-and-plateau artefact of "
+                        f"{','.join(sorted(step_scenarios_hit))}, not a "
+                        f"sustained leak",
+                        file=sys.stderr,
+                    )
+                else:
+                    verdict_fail = True
+                    tail_hint = (
+                        f", tail_delta_5m={master_rss_tail_delta:.0f} bytes"
+                        if master_rss_tail_delta is not None
+                        else ""
+                    )
+                    print(
+                        f"FAIL: master rss leak: {master_rss_slope:.2f} bytes/sec > "
+                        f"{RSS_LEAK_BYTES_PER_SEC} "
+                        f"(net_delta={master_rss_net_delta:.0f} bytes{tail_hint})"
+                    )
 
     if verdict_fail:
         print()
