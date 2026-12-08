@@ -27,7 +27,7 @@ def download_remote(url, dir):
     """
 
     try:
-        rand = hashlib.md5(os.urandom(32)).hexdigest()
+        rand = hashlib.md5(os.urandom(32), usedforsecurity=False).hexdigest()
         remote_filename = urllib.parse.urlparse(url).path.split("/")[-1]
         full_directory = os.path.join(dir, f"{rand}-{remote_filename}")
         with salt.utils.files.fopen(
