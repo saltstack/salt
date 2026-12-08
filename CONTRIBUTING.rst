@@ -17,6 +17,23 @@ ways you can help improve Salt:
 - Submit workarounds, patches, or code (even without tests).
 - Share your experiences and solutions to problems you've solved using Salt.
 
+AI-Assisted Contributions
+=========================
+
+Code written with the help of AI coding tools is held to the same standard
+as any other contribution. The human who opens the pull request is the
+author: tests, documentation, changelog entries, review response, and
+correctness are your responsibility. You are also responsible for
+understanding Salt and the parts of its architecture your change touches
+(the loader, the event bus, master/minion boundaries, pillar, state
+compilation, and so on). AI tools frequently invent Salt APIs, grain
+names, loader conventions, and test fixtures that do not exist; without
+your own grounding in how Salt works you cannot catch this. Run the code
+and read the diff before submitting.
+
+Do not add AI co-author trailers (``Co-Authored-By:``, ``Assisted-By:``,
+``Generated-With:``, and similar) to commits or pull request descriptions.
+
 Choosing the Right Branch for Your Pull Request
 ===============================================
 
