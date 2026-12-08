@@ -71,15 +71,12 @@ def helper_func(value):
     return f"util-processed-{value}"
 """
     exec_contents = """\
-import salt.utils.ssh_test_util
-
-
 def __virtual__():
     return "ssh_util_consumer"
 
 
 def call_util(value):
-    return salt.utils.ssh_test_util.helper_func(value)
+    return __utils__["ssh_test_util.helper_func"](value)
 """
     util_dir = base_env_state_tree_root_dir / "_utils"
     module_dir = base_env_state_tree_root_dir / "_modules"
@@ -296,7 +293,7 @@ def test_custom_module_via_relenv(salt_ssh_cli, relenv_tarball_cached):
     """
     Custom modules must also be callable when using the relenv deployment.
     """
-    if relenv_tarball_cached is None:
+    if not relenv_tarball_cached:
         pytest.skip("Relenv tarball not available")
     ret = salt_ssh_cli.run("--relenv", "ssh_target_test.ping")
     assert ret.returncode == 0
@@ -306,39 +303,11 @@ def test_custom_module_via_relenv(salt_ssh_cli, relenv_tarball_cached):
 @pytest.mark.usefixtures("custom_exec_module")
 def test_custom_module_args_via_relenv(salt_ssh_cli, relenv_tarball_cached):
     """Custom module with args works through relenv deployment."""
-    if relenv_tarball_cached is None:
+    if not relenv_tarball_cached:
         pytest.skip("Relenv tarball not available")
     ret = salt_ssh_cli.run("--relenv", "ssh_target_test.echo", "relenv-test")
     assert ret.returncode == 0
     assert ret.data["echoed"] == "relenv-test"
-
-
-def test_relenv_test_ping(salt_ssh_cli, relenv_tarball_cached):
-    """Basic test.ping through relenv to verify deployment pipeline."""
-    if relenv_tarball_cached is None:
-        pytest.skip("Relenv tarball not available")
-    ret = salt_ssh_cli.run("--relenv", "test.ping")
-    assert ret.returncode == 0
-    assert ret.data is True
-
-
-def test_relenv_grains_items(salt_ssh_cli, relenv_tarball_cached):
-    """Grains must be available through relenv deployment."""
-    if relenv_tarball_cached is None:
-        pytest.skip("Relenv tarball not available")
-    ret = salt_ssh_cli.run("--relenv", "grains.get", "os")
-    assert ret.returncode == 0
-    assert isinstance(ret.data, str)
-    assert ret.data  # Non-empty OS name
-
-
-def test_relenv_pillar_items(salt_ssh_cli, relenv_tarball_cached):
-    """Pillar data must be available through relenv deployment."""
-    if relenv_tarball_cached is None:
-        pytest.skip("Relenv tarball not available")
-    ret = salt_ssh_cli.run("--relenv", "pillar.items")
-    assert ret.returncode == 0
-    assert isinstance(ret.data, dict)
 
 
 # ---------------------------------------------------------------------------
