@@ -3048,6 +3048,61 @@ before the initial key exchange. The master fingerprint can be found as ``master
 
    master_finger: 'ba:30:65:2a:d6:9e:20:4f:d8:b2:f3:a7:d4:65:11:13'
 
+.. versionchanged:: 3008.7
+
+    The minion checks the fingerprint before it stores the master's key, and
+    removes a stored key that does not match. Case, colons and surrounding
+    whitespace in the fingerprint are ignored, so
+    ``BA30652AD69E204FD8B2F3A7D4651113`` matches the example above.
+
+.. conf_minion:: discovery
+
+``discovery``
+--------------
+
+Default: ``False``
+
+Enable SSDP-based discovery of a Salt master on the local network, for cases
+where the master's address isn't known ahead of time. Set to ``True`` to
+enable with default settings, or to a dict to customize:
+
+.. code-block:: yaml
+
+    discovery:
+      attempts: 3      # Number of discovery attempts before giving up
+      pause: 5         # Seconds to wait between attempts
+      port: 4520       # UDP port to listen for master announcements on
+      match: any       # "any" or "all": how many mapping keys must match
+      mapping: {}      # Key/value pairs the discovered master must advertise
+
+SSDP discovery is unauthenticated: any host on the same broadcast domain can
+answer a discovery request and claim to be the master. Because of this,
+``master_finger`` must also be set whenever ``discovery`` is enabled, so the
+minion can verify the discovered master's identity before trusting it. If
+``discovery`` is enabled without ``master_finger``, the minion will refuse to
+start (see ``discovery_insecure_auth`` below to override this).
+
+.. conf_minion:: discovery_insecure_auth
+
+``discovery_insecure_auth``
+----------------------------
+
+Default: ``False``
+
+.. versionadded:: 3006.28
+
+Allows SSDP master discovery (see ``discovery`` above) to proceed even when
+``master_finger`` is not configured, accepting the risk that a rogue responder
+on the network could redirect this minion to an attacker-controlled master.
+
+Only set this to ``True`` if you cannot yet configure ``master_finger`` and
+understand and accept this risk. The recommended fix is to set
+``master_finger`` instead of relying on this option.
+
+.. code-block:: yaml
+
+    discovery_insecure_auth: True
+
 .. conf_minion:: keysize
 
 ``keysize``

@@ -809,12 +809,16 @@ class ParallelState:
                 raise
             clean_context = {}
             for var, val in self.parent._init_kwargs.get("context", {}).items():
-                try:
-                    pickle.dumps(val)
-                except TypeError:
-                    pass
-                else:
-                    clean_context[var] = val
+                # Use safe validation instead of pickle.dumps() to prevent
+                # exploitation via __reduce__/__getstate__ methods (CVE-2026-59384)
+                if self.parent._is_safe_to_pickle(val):
+                    try:
+                        pickle.dumps(val)
+                    except TypeError:
+                        # Even if validation passed, actual pickling might fail
+                        pass
+                    else:
+                        clean_context[var] = val
             init_kwargs = self.parent._init_kwargs.copy()
             init_kwargs["context"] = clean_context
             proc = _make_proc(
@@ -1432,6 +1436,28 @@ class State:
             self.states = salt.loader.thorium(
                 self.opts, self.functions, {}
             )  # TODO: Add runners, proxy?
+        elif self.opts.get("resource_type"):
+            # Resource context: pick state modules from the resource
+            # state loader (per-type ``salt/resources/<type>/states/``
+            # shadowed over common ``salt/resources/states/``) rather
+            # than stock ``salt/states/``. State modules rendered from
+            # an SLS therefore operate on the salt resource's overlay
+            # (e.g. common ``grains.present`` writes to the salt
+            # resource's grain YAML) instead of silently modifying the
+            # managing minion's state.  ``self.functions`` is already
+            # the resource execution-module loader at this point
+            # (built above when ``resource_type`` was set), so the
+            # state modules' ``__salt__`` dispatches resource verbs.
+            self.states = salt.loader.resource_states(
+                self.opts,
+                self.opts["resource_type"],
+                self.functions,
+                utils=self.utils,
+                serializers=self.serializers,
+                context=self.state_con,
+                minion_mods=self.minion_functions,
+                file_client=salt.fileclient.ContextlessFileClient(self.file_client),
+            )
         else:
             self.states = salt.loader.states(
                 self.opts,
@@ -1536,7 +1562,9 @@ class State:
         # ``self.functions`` on loaders that don't expose the inner
         # loader (master-side compile, older salt versions).
         self._trusted_functions = (
-            getattr(self.functions, "_dunder_salt", None) or self.functions
+            getattr(self.functions, "_dunder_salt", None)
+            or self.minion_functions
+            or self.functions
         )
         if isinstance(data, dict):
             if data.get("provider", False):
@@ -2337,6 +2365,80 @@ class State:
                 pass
         with salt.utils.files.fopen(tfile, "wb+") as fp_:
             fp_.write(msgpack_serialize(ret))
+
+    def _is_safe_to_pickle(self, obj):
+        """
+        Check if an object is safe to pickle without executing malicious code.
+
+        This function validates objects before calling pickle.dumps() to prevent
+        exploitation via __reduce__, __getstate__, or __setstate__ methods.
+
+        Returns True if the object is safe to pickle, False otherwise.
+        """
+        # Whitelist of safe builtin types that are always safe to pickle
+        SAFE_TYPES = (
+            type(None),
+            bool,
+            int,
+            float,
+            str,
+            bytes,
+            bytearray,
+            list,
+            tuple,
+            dict,
+            set,
+            frozenset,
+        )
+
+        # Check if it's a safe builtin type
+        obj_type = type(obj)
+        if obj_type in SAFE_TYPES:
+            # For container types, recursively check contents
+            if isinstance(obj, (list, tuple)):
+                return all(self._is_safe_to_pickle(item) for item in obj)
+            elif isinstance(obj, dict):
+                return all(
+                    self._is_safe_to_pickle(k) and self._is_safe_to_pickle(v)
+                    for k, v in obj.items()
+                )
+            elif isinstance(obj, (set, frozenset)):
+                return all(self._is_safe_to_pickle(item) for item in obj)
+            return True
+
+        # Check for dangerous dunder methods that could execute code
+        # These methods are called during pickling/unpickling
+        DANGEROUS_METHODS = (
+            "__reduce__",
+            "__reduce_ex__",
+            "__getstate__",
+            "__setstate__",
+        )
+
+        # Check if the object's class defines any dangerous methods
+        # We check the class __dict__ directly to avoid calling __getattribute__
+        for method in DANGEROUS_METHODS:
+            # Check in the object's class and all parent classes
+            for cls in obj_type.__mro__:
+                if method in cls.__dict__:
+                    # If it's from a trusted builtin module, it's safe
+                    module = cls.__module__
+                    if module and (
+                        module == "builtins" or module.startswith(("_", "salt."))
+                    ):
+                        continue
+                    # Found a custom implementation of a dangerous method
+                    log.warning(
+                        "Refusing to pickle object of type %s with custom %s method. "
+                        "This may be a security risk.",
+                        obj_type.__name__,
+                        method,
+                    )
+                    return False
+
+        # Conservatively return False for unknown types
+        # Better to skip pickling than to execute malicious code
+        return False
 
     def call_parallel(
         self,
