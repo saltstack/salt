@@ -114,7 +114,7 @@ def test_cert_information_generated_cert(tmp_path):
 
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "salt.local")])
-    not_before = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    not_before = datetime.datetime(2020, 1, 1, tzinfo=datetime.UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)
