@@ -102,6 +102,13 @@ def _build_auth(tmp_path, enc_algo):
         _decrypt_aes_kex = crypt.AsyncAuth._decrypt_aes_kex
         extract_aes = crypt.AsyncAuth.extract_aes
 
+        # minion_sign_in_payload calls this to drop a mismatched-fingerprint
+        # master key before building the request. With no ``master_finger``
+        # pin in test opts the real method would short-circuit, so stubbing
+        # as a no-op preserves exact semantics for this test.
+        def _discard_unpinned_master_key(self):
+            return None
+
     shim = _Shim()
     # Pre-load the minion private so get_keys() doesn't try to create it
     # via the cache driver (which needs a full opts setup).
