@@ -2487,7 +2487,15 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
     ):  # pylint: disable=invalid-overridden-method
         """
         Publish "load" to minions
+
+        :param int timeout: Upper bound in seconds for the send on the
+                            local publish channel. A wedged pull side
+                            raises ``TimeoutError`` to the caller instead
+                            of blocking it forever (#69824). Optional;
+                            when omitted the send is unbounded, matching
+                            the other transports' ``publish``.
         """
+        timeout = kwargs.get("timeout")
         # LTS default: sync publish path preserved; async-context bypass is
         # opt-in via ``master_async_mworker``. The bypass exists to avoid a
         # nested-SyncWrapper deadlock that can only happen when async
@@ -2500,7 +2508,10 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
         if not async_mworker:
             if not self.pub_sock:
                 self.connect()
-            self.pub_sock.send(payload)
+            if timeout is None:
+                self.pub_sock.send(payload)
+            else:
+                self.pub_sock.send(payload, timeout=timeout)
             return
         # PATCH: avoid the nested-SyncWrapper deadlock in the
         # ``fire_event`` -> ``PublishServer.publish`` -> ``pub_sock.send``
@@ -2593,7 +2604,10 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
                 current_entry = per_loop.get(loop)
                 active_pub = current_entry[0] if current_entry else pub
                 try:
-                    await active_pub.send(payload)
+                    if timeout is None:
+                        await active_pub.send(payload)
+                    else:
+                        await active_pub.send(payload, timeout=timeout)
                 except tornado.iostream.StreamClosedError:
                     # PATCH: puller closed on us mid-send.  Drop the
                     # cached publisher and rebuild once so the next call
@@ -2635,11 +2649,17 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
                     )
                     await pub.connect()
                     per_loop[loop] = (pub, lock)
-                    await pub.send(payload)
+                    if timeout is None:
+                        await pub.send(payload)
+                    else:
+                        await pub.send(payload, timeout=timeout)
             return
         if not self.pub_sock:
             self.connect()
-        self.pub_sock.send(payload)
+        if timeout is None:
+            self.pub_sock.send(payload)
+        else:
+            self.pub_sock.send(payload, timeout=timeout)
 
     def close(self):
         self._closing = True
@@ -2654,8 +2674,44 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
                     salt.utils.asynchronous.SyncWrapper.close(self.pub_sock)
                 else:
                     self.pub_sock.close()
-            except Exception:  # pylint: disable=broad-except
-                pass
+            except Exception as exc:  # pylint: disable=broad-except
+                # Historically this swallowed silently, then ``self.pub_sock =
+                # None`` ran unconditionally -- orphaning the still-open
+                # SyncWrapper whose only strong reference was
+                # ``PublishServer.pub_sock``.  Because ``self._closing`` is
+                # already True the outer wrapper's ``__del__`` warn is
+                # suppressed, but the orphaned SyncWrapper (and the inner
+                # ``_TCPPubServerPublisher`` it wraps) still get finalized by
+                # GC and emit the two-warnings-without-outer signature seen
+                # on minion daemon-restart retry cycles when the asyncio loop
+                # has already been torn down (typical trigger:
+                # ``RuntimeError: Event loop is closed`` from
+                # ``asyncio.all_tasks()`` / ``run_until_complete()`` inside
+                # ``SyncWrapper.close``).  Log the raising exception with a
+                # traceback and best-effort close the wrapped
+                # ``_TCPPubServerPublisher`` directly so its socket FD +
+                # msgpack ``Unpacker`` buffer are released even when the
+                # SyncWrapper's loop-teardown machinery fails.
+                # ``_TCPPubServerPublisher.close`` is idempotent
+                # (early-return on ``self._closing``) so this is safe even
+                # if the SyncWrapper's inner ``self.obj.close()`` partially
+                # ran before the exception surfaced.
+                log.error(
+                    "SyncWrapper.close() failed on pub_sock; attempting "
+                    "direct fallback close on the wrapped "
+                    "_TCPPubServerPublisher to avoid orphaning the "
+                    "ResourceWarning cascade at GC: %s",
+                    exc,
+                    exc_info=True,
+                )
+                try:
+                    inner = getattr(self.pub_sock, "obj", None)
+                    if inner is not None and not getattr(inner, "_closing", True):
+                        inner.close()
+                except Exception:  # pylint: disable=broad-except
+                    log.exception(
+                        "Fallback direct close on _TCPPubServerPublisher also failed"
+                    )
             self.pub_sock = None
         # PATCH: Bug 1's async-context bypass caches a raw
         # ``_TCPPubServerPublisher`` per running loop in
@@ -2684,11 +2740,22 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
                 try:
                     pub.close()
                 except Exception:  # pylint: disable=broad-except
-                    pass
+                    # Same rationale as the pub_sock branch above: swallowing
+                    # silently orphans the cached ``_TCPPubServerPublisher``
+                    # and produces a "unclosed publisher client"
+                    # ``ResourceWarning`` at GC.  Log with a traceback so a
+                    # failure here is observable in the operator log.
+                    log.exception(
+                        "Error closing cached _TCPPubServerPublisher during "
+                        "PublishServer.close; the cache entry will still be "
+                        "dropped."
+                    )
             try:
                 per_loop.clear()
             except Exception:  # pylint: disable=broad-except
-                pass
+                log.exception(
+                    "Error clearing _async_pub_by_loop cache during PublishServer.close"
+                )
             self._async_pub_by_loop = None
         if self.pub_server:
             try:
@@ -2794,6 +2861,35 @@ def _socket_family(host):
         return socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)[0][0]
     except socket.gaierror:
         return socket.AF_INET6 if ":" in (host or "") else socket.AF_INET
+
+
+def _observe_late_write(write):
+    """Consume a timed-out write's late outcome.
+
+    ``_TCPPubServerPublisher.send`` stops waiting for a wedged write
+    without cancelling it.  Retrieve the result or exception -- now if
+    the write already settled (a failure completing in the cancellation
+    or timeout race window), otherwise from a done callback -- so the
+    late completion, failure or cancellation produces neither an
+    unretrieved-exception warning nor an unhandled callback error on the
+    loop.
+    """
+
+    def _consume(future):
+        try:
+            future.result()
+        except (Exception, asyncio.CancelledError):  # pylint: disable=broad-except
+            # The caller already stopped waiting for this write; its
+            # late failure or cancellation is expected, not an error.
+            # The catch is deliberately wide: the observer's contract is
+            # to consume ANY late outcome of a write the caller gave up
+            # on, and the stream can surface arbitrary write errors.
+            pass
+
+    if write.done():
+        _consume(write)
+    else:
+        write.add_done_callback(_consume)
 
 
 class _TCPPubServerPublisher:
@@ -3076,7 +3172,6 @@ class _TCPPubServerPublisher:
     def __exit__(self, *args):
         self.close()
 
-    # FIXME timeout unimplemented
     # FIXME tries unimplemented
     async def send(self, msg, timeout=None, tries=None):
         """
@@ -3085,12 +3180,36 @@ class _TCPPubServerPublisher:
         If the socket is not currently connected, a connection will be established.
 
         :param dict msg: The message to be sent
-        :param int timeout: Timeout when sending message (Currently unimplemented)
+        :param int timeout: Timeout in seconds when sending the message. A
+                            write that does not complete within ``timeout``
+                            raises ``TimeoutError`` to the caller instead of
+                            waiting forever (#69824).
         """
         if not self.connected():
             await self.connect()
         pack = salt.transport.frame.frame_msg_ipc(msg, raw_body=True)
-        await self.stream.write(pack)
+        # FIXME tries unimplemented
+        if timeout is None:
+            await self.stream.write(pack)
+            return
+        write = self.stream.write(pack)
+        try:
+            # asyncio.wait does NOT cancel the pending write on timeout:
+            # cancelling could drop bytes the stream may still flush and
+            # races a write completing at the same moment.  The caller
+            # stops waiting; the late completion is observed so it can
+            # neither leak nor warn.
+            done, _ = await asyncio.wait({write}, timeout=timeout)
+        except BaseException:
+            _observe_late_write(write)
+            raise
+        if write not in done:
+            _observe_late_write(write)
+            # ``asyncio.TimeoutError`` is only the builtin ``TimeoutError``
+            # on Python >= 3.11.  Raise the builtin so callers see one
+            # exception type on every supported Python.
+            raise TimeoutError(f"send did not complete within {timeout} seconds")
+        write.result()  # propagate StreamClosedError and friends
 
 
 class RequestClient(salt.transport.base.RequestClient):

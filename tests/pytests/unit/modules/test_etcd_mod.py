@@ -218,8 +218,9 @@ def test_auth(auth_opts):
     when both are present in opts.
     """
     with patch("salt.utils.etcd_util.HAS_ETCD_V3", True), patch(
-        "etcd3.Client"
-    ) as mock_etcd3_client:
+        "salt.utils.etcd_util.etcd3", create=True
+    ) as mock_etcd3:
+        mock_etcd3_client = mock_etcd3.Client
         mock_client_instance = MagicMock()
         mock_etcd3_client.return_value = mock_client_instance
 
