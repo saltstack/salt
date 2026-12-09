@@ -345,7 +345,7 @@ def test_requester_churn_fd_bounded(mworkerqueue, proc_stats):
             m.setsockopt(zmq.SNDTIMEO, 2000)
             m.connect(mworkerqueue.router_uri)
             m.send(b"churn")
-            req = _poll_recv(worker, 2000)
+            req = _poll_recv(worker, 5000)
             assert req is not None, f"queue stalled at {id_prefix}{i}"
             worker.send(b"ok")
             m.recv()

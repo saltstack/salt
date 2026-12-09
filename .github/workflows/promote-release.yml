@@ -1,0 +1,129 @@
+---
+name: Promote salt-priv Release to saltstack/salt
+run-name: "Promote v${{ inputs.salt-version }} artifacts: salt-priv → saltstack/salt"
+
+# Copy the signed release artifacts from a salt-priv release into a draft
+# release on saltstack/salt so the downstream Release workflow on
+# saltstack/salt can pick them up without rebuilding.
+#
+# The source is a fully built, signed salt-priv release (not a staging
+# build), so this is a release-to-release promotion. Workflow is a no-op
+# on any repository other than saltstack/salt-priv; it MUST be dispatched
+# from salt-priv and requires admin.
+
+on:
+  workflow_dispatch:
+    inputs:
+      salt-version:
+        type: string
+        required: true
+        description: >
+          The Salt version whose release artifacts to promote. A release
+          v<salt-version> must exist on saltstack/salt-priv.
+          Good: 3006.31, 3007.18, 3008.6. Bad: v3006.31, 3006.31rc1.
+
+env:
+  COLUMNS: 190
+
+permissions:
+  contents: read
+
+jobs:
+
+  check-requirements:
+    name: Check Requirements
+    runs-on: ubuntu-22.04
+    # Hard-stop if dispatched from anywhere other than salt-priv. This
+    # workflow is only meaningful as a salt-priv → saltstack/salt bridge.
+    if: ${{ github.repository == 'saltstack/salt-priv' }}
+    environment: release-check
+    steps:
+      - name: Check For Admin Permission
+        uses: actions-cool/check-user-permission@c21884f3dda18dafc2f8b402fe807ccc9ec1aa5e # v2
+        with:
+          require: admin
+          username: ${{ github.triggering_actor }}
+
+  promote-artifacts:
+    name: Promote v${{ inputs.salt-version }} Artifacts
+    needs:
+      - check-requirements
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+
+      - name: Validate Version String
+        run: |
+          version="${{ inputs.salt-version }}"
+          if [[ "$version" =~ ^v ]]; then
+            echo "salt-version must not start with 'v'. Got: $version" >&2
+            exit 1
+          fi
+          if [[ "$version" =~ [[:space:]] ]]; then
+            echo "salt-version must not contain whitespace. Got: $version" >&2
+            exit 1
+          fi
+
+      - name: Download Artifacts from salt-priv Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="v${{ inputs.salt-version }}"
+          # Fail if the salt-priv release doesn't exist / is still draft.
+          is_draft=$(gh release view "$version" -R saltstack/salt-priv --json isDraft -q .isDraft)
+          if [ "$is_draft" != "false" ]; then
+            echo "Source release $version on salt-priv is still a draft. Refusing to promote." >&2
+            exit 1
+          fi
+          mkdir -p artifacts
+          gh release download "$version" -D artifacts -R saltstack/salt-priv
+          echo "Downloaded $(find artifacts/ -mindepth 1 -maxdepth 1 | wc -l) artifacts from salt-priv/$version:"
+          ls -la artifacts/
+
+      - name: Check / Create Target Draft Release on saltstack/salt
+        env:
+          # PAT with contents:write on saltstack/salt. Cannot be the salt-priv
+          # GITHUB_TOKEN; that one is scoped to the current repo only.
+          GH_TOKEN: ${{ secrets.SALT_RELEASE_PROMOTE_TOKEN }}
+        run: |
+          version="v${{ inputs.salt-version }}"
+          if gh release view "$version" -R saltstack/salt >/dev/null 2>&1; then
+            is_draft=$(gh release view "$version" -R saltstack/salt --json isDraft -q .isDraft)
+            if [ "$is_draft" = "false" ]; then
+              echo "Target release $version on saltstack/salt is NOT a draft (already published). Refusing to overwrite." >&2
+              exit 1
+            fi
+            echo "Target draft release $version on saltstack/salt already exists; will upload-with-clobber."
+          else
+            echo "Creating draft release $version on saltstack/salt"
+            gh release create "$version" \
+              --draft \
+              --title "$version" \
+              --notes "Release artifacts for $version, promoted from saltstack/salt-priv. Pending publish." \
+              -R saltstack/salt
+          fi
+
+      - name: Upload Artifacts to saltstack/salt Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.SALT_RELEASE_PROMOTE_TOKEN }}
+        run: |
+          version="v${{ inputs.salt-version }}"
+          # --clobber so re-runs on the same version are idempotent.
+          gh release upload "$version" artifacts/* --clobber -R saltstack/salt
+
+      - name: Summary
+        run: |
+          {
+            echo "## Promotion Complete"
+            echo ""
+            echo "Artifacts for v${{ inputs.salt-version }} copied from"
+            echo "**saltstack/salt-priv** → **saltstack/salt** (draft release)."
+            echo ""
+            echo "Artifact count: $(find artifacts/ -mindepth 1 -maxdepth 1 | wc -l)"
+            echo ""
+            echo "### Next (manual) steps:"
+            echo "1. Push patch branch + signed tag from salt-priv to saltstack/salt"
+            echo "2. Dispatch **Release** workflow on saltstack/salt against the pushed branch"
+            echo "   (requires the release.yml idempotency patch to be present on the branch)"
+            echo "3. \`\`publish-pypi\`\` + \`\`publish-draft\`\` run; \`\`virustotal\`\` auto-fires"
+          } >> "$GITHUB_STEP_SUMMARY"
