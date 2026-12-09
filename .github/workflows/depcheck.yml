@@ -445,7 +445,7 @@ jobs:
     with:
       cache-seed: ${{ needs.prepare-workflow.outputs.cache-seed }}
       salt-version: "${{ needs.prepare-workflow.outputs.salt-version }}"
-      relenv-version: "0.19.0"
+      relenv-version: "0.24.3"
       python-version: "3.10.17"
       ci-python-version: "${{ inputs.ci-python-version }}"
       matrix: ${{ toJSON(fromJSON(needs.prepare-workflow.outputs.config)['build-matrix']) }}
@@ -461,7 +461,7 @@ jobs:
     with:
       salt-version: "${{ needs.prepare-workflow.outputs.salt-version }}"
       cache-prefix: ${{ needs.prepare-workflow.outputs.cache-seed }}
-      relenv-version: "0.19.0"
+      relenv-version: "0.24.3"
       python-version: "3.10.17"
       ci-python-version: "${{ inputs.ci-python-version }}"
       source: "onedir"
