@@ -2696,13 +2696,12 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
                 # (early-return on ``self._closing``) so this is safe even
                 # if the SyncWrapper's inner ``self.obj.close()`` partially
                 # ran before the exception surfaced.
-                log.error(
+                log.exception(
                     "SyncWrapper.close() failed on pub_sock; attempting "
                     "direct fallback close on the wrapped "
                     "_TCPPubServerPublisher to avoid orphaning the "
                     "ResourceWarning cascade at GC: %s",
                     exc,
-                    exc_info=True,
                 )
                 try:
                     inner = getattr(self.pub_sock, "obj", None)
