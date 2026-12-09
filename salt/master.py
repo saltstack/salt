@@ -412,17 +412,27 @@ class SMaster:
                 "reload": self.read_or_generate_key,
             }
 
+        # Size the shared aes-key material by the master's configured bulk
+        # cipher. Legacy default (AES-192-CBC + HMAC-SHA256) still produces
+        # the exact same byte layout as pre-PR; the AEAD opt-in produces a
+        # shorter 32-byte key. The rotation callable is a bound partial so
+        # key rotations stay size-coherent.
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
+        _gen_key = functools.partial(
+            salt.crypt.Crypticle.generate_key_string,
+            symmetric_algorithm=_sym_algo,
+        )
         self.secrets["aes"] = {
             "secret": multiprocessing.Array(
                 ctypes.c_char,
-                salt.utils.stringutils.to_bytes(
-                    salt.crypt.Crypticle.generate_key_string()
-                ),
+                salt.utils.stringutils.to_bytes(_gen_key()),
             ),
             "serial": multiprocessing.Value(
                 ctypes.c_longlong, lock=False  # We'll use the lock from 'secret'
             ),
-            "reload": salt.crypt.Crypticle.generate_key_string,
+            "reload": _gen_key,
         }
 
 
@@ -4499,11 +4509,14 @@ class AuthFuncs(TransportMethods):
                 if disk_mtime is not None and disk_mtime <= cached[0]:
                     return cached[1]
 
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
         try:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
-                salt.crypt.Crypticle.write_key(path)
+                salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
         except FileNotFoundError:
-            salt.crypt.Crypticle.write_key(path)
+            salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
 
         entry = (
             path.stat().st_mtime,

@@ -238,12 +238,22 @@ KEX_ALGORITHMS_REQUIRING_MLKEM = (
     MLKEM1024_HKDF_SHA384,
 )
 
+# Bulk (post-auth) symmetric cipher identifiers used by ``Crypticle``. The
+# legacy identifier matches the pre-PR behavior bytewise (AES-192-CBC +
+# HMAC-SHA256 integrity) and is the 3008.x default. ``AES256_GCM_SHA384`` is
+# the opt-in CNSA 2.0-compliant variant: AES-256-GCM AEAD, no separate HMAC,
+# HKDF uses SHA-384 wherever the cipher selector appears in a derivation.
+AES192_CBC_HMAC_SHA256 = "aes-192-cbc-hmac-sha256"
+AES256_GCM_SHA384 = "aes-256-gcm-sha384"
+VALID_SYMMETRIC_ALGORITHMS = (AES192_CBC_HMAC_SHA256, AES256_GCM_SHA384)
+
 # CNSA 2.0 compliant combinations. Operators building systems under NSA's
 # CNSA 2.0 guidance (mandatory for new NSS acquisitions after 2027-01-01)
 # must pick from these: Category-5 PQ primitives + SHA-384 + AES-256.
 CNSA2_ENCRYPTION_ALGORITHMS = (MLKEM1024_HKDF_SHA384,)
 CNSA2_SIGNING_ALGORITHMS = (MLDSA87_NONE,)
 CNSA2_KEY_TYPES = (KEY_TYPE_MLDSA87,)
+CNSA2_SYMMETRIC_ALGORITHMS = (AES256_GCM_SHA384,)
 
 # KEX algorithms whose session-establishment path touches X25519. Standalone
 # X25519 is not FIPS-approved (NIST policy); the FIPS-approved
@@ -3369,29 +3379,78 @@ class SAuth(AsyncAuth):
 
 class Crypticle:
     """
-    Authenticated encryption class
+    Authenticated encryption class.
 
-    Encryption algorithm: AES-CBC
-    Signing algorithm: HMAC-SHA256
+    Legacy (default) algorithm pair: AES-192-CBC + HMAC-SHA256.
+    Opt-in CNSA 2.0 pair: AES-256-GCM (AEAD, no separate HMAC) with
+    SHA-384 used wherever a hash enters the derivation.
+
+    The algorithm is selected via ``opts["symmetric_algorithm"]`` (default
+    :data:`AES192_CBC_HMAC_SHA256`) or the explicit ``symmetric_algorithm``
+    constructor kwarg. The default preserves byte-for-byte compatibility
+    with pre-PR behavior.
     """
 
     PICKLE_PAD = b"pickle::"
     AES_BLOCK_SIZE = 16
     SIG_SIZE = hashlib.sha256().digest_size
+    _GCM_NONCE_LEN = 12
+    _GCM_KEY_BYTES = 32  # AES-256
 
-    def __init__(self, opts, key_string, key_size=192, serial=0):
+    def __init__(
+        self, opts, key_string, key_size=None, serial=0, symmetric_algorithm=None
+    ):
+        if symmetric_algorithm is None:
+            symmetric_algorithm = (opts or {}).get(
+                "symmetric_algorithm", AES192_CBC_HMAC_SHA256
+            )
+        if symmetric_algorithm not in VALID_SYMMETRIC_ALGORITHMS:
+            raise UnsupportedAlgorithm(
+                f"Invalid symmetric_algorithm: {symmetric_algorithm}"
+            )
+        self.symmetric_algorithm = symmetric_algorithm
         self.key_string = key_string
-        self.keys = self.extract_keys(self.key_string, key_size)
-        self.key_size = key_size
         self.serial = serial
+        if symmetric_algorithm == AES256_GCM_SHA384:
+            self.key_size = 256
+            self.keys = self._extract_keys_gcm(key_string)
+        else:
+            # Legacy CBC + HMAC. Preserve 192-bit default when caller omits
+            # key_size (matches pre-PR behavior exactly).
+            if key_size is None:
+                key_size = 192
+            self.key_size = key_size
+            self.keys = self.extract_keys(key_string, key_size)
 
     @classmethod
-    def generate_key_string(cls, key_size=192, **kwargs):
-        key = os.urandom(key_size // 8 + cls.SIG_SIZE)
-        b64key = base64.b64encode(key)
-        b64key = b64key.decode("utf-8")
-        # Return data must be a base64-encoded string, not a unicode type
+    def generate_key_string(
+        cls, key_size=192, symmetric_algorithm=AES192_CBC_HMAC_SHA256, **kwargs
+    ):
+        """
+        Generate the raw per-session key material for a ``Crypticle``.
+
+        For the default legacy algorithm, emits ``AES key || HMAC key`` sized
+        to ``key_size // 8 + SIG_SIZE`` (pre-PR behavior, unchanged). For
+        ``AES256_GCM_SHA384``, emits a single 32-byte AES-256 key (GCM
+        handles integrity via the AEAD tag, no HMAC key needed).
+        """
+        if symmetric_algorithm == AES256_GCM_SHA384:
+            key = os.urandom(cls._GCM_KEY_BYTES)
+        else:
+            key = os.urandom(key_size // 8 + cls.SIG_SIZE)
+        b64key = base64.b64encode(key).decode("utf-8")
         return b64key.replace("\n", "")
+
+    @classmethod
+    def _extract_keys_gcm(cls, key_string):
+        key = salt.utils.stringutils.to_bytes(base64.b64decode(key_string))
+        if len(key) != cls._GCM_KEY_BYTES:
+            raise AuthenticationError(
+                f"aes-256-gcm key must be {cls._GCM_KEY_BYTES} bytes, got "
+                f"{len(key)}; peer likely configured for a different "
+                "symmetric_algorithm"
+            )
+        return (key, None)
 
     @classmethod
     def derive_session_key(
@@ -3435,13 +3494,17 @@ class Crypticle:
         return base64.b64encode(key).decode("utf-8").replace("\n", "")
 
     @classmethod
-    def write_key(cls, path, key_size=192):
+    def write_key(cls, path, key_size=192, symmetric_algorithm=AES192_CBC_HMAC_SHA256):
         directory = pathlib.Path(path).parent
         with salt.utils.files.set_umask(0o177):
             fd, tmp = tempfile.mkstemp(dir=directory, prefix="aes")
             os.close(fd)
             with salt.utils.files.fopen(tmp, "w") as fp:
-                fp.write(cls.generate_key_string(key_size))
+                fp.write(
+                    cls.generate_key_string(
+                        key_size=key_size, symmetric_algorithm=symmetric_algorithm
+                    )
+                )
             os.rename(tmp, path)
 
     @classmethod
@@ -3460,8 +3523,13 @@ class Crypticle:
 
     def encrypt(self, data):
         """
-        encrypt data with AES-CBC and sign it with HMAC-SHA256
+        Encrypt ``data`` with the selected symmetric algorithm.
+
+        Legacy path: AES-CBC + HMAC-SHA256 (unchanged pre-PR behavior).
+        AEAD path: AES-256-GCM with a fresh 12-byte nonce.
         """
+        if self.symmetric_algorithm == AES256_GCM_SHA384:
+            return self._encrypt_gcm(data)
         aes_key, hmac_key = self.keys
         pad = self.AES_BLOCK_SIZE - len(data) % self.AES_BLOCK_SIZE
         data = data + salt.utils.stringutils.to_bytes(pad * chr(pad))
@@ -3476,8 +3544,13 @@ class Crypticle:
 
     def decrypt(self, data):
         """
-        verify HMAC-SHA256 signature and decrypt data with AES-CBC
+        Inverse of :meth:`encrypt`.
+
+        Legacy path: HMAC-SHA256 verify then AES-CBC decrypt.
+        AEAD path: AES-256-GCM decrypt (tag check happens inside).
         """
+        if self.symmetric_algorithm == AES256_GCM_SHA384:
+            return self._decrypt_gcm(data)
         aes_key, hmac_key = self.keys
         sig = data[-self.SIG_SIZE :]
         data = data[: -self.SIG_SIZE]
@@ -3499,6 +3572,26 @@ class Crypticle:
         decryptor = cipher.decryptor()
         data = decryptor.update(data) + decryptor.finalize()
         return data[: -data[-1]]
+
+    def _encrypt_gcm(self, data):
+        aes_key, _ = self.keys
+        nonce = os.urandom(self._GCM_NONCE_LEN)
+        ct = AESGCM(aes_key).encrypt(nonce, salt.utils.stringutils.to_bytes(data), None)
+        return nonce + ct
+
+    def _decrypt_gcm(self, data):
+        aes_key, _ = self.keys
+        if not isinstance(data, bytes):
+            data = salt.utils.stringutils.to_bytes(data)
+        nonce = data[: self._GCM_NONCE_LEN]
+        ct = data[self._GCM_NONCE_LEN :]
+        try:
+            return AESGCM(aes_key).decrypt(nonce, ct, None)
+        except cryptography.exceptions.InvalidTag as exc:
+            # Mirror the legacy path's exception type so all Crypticle
+            # auth failures look the same to callers.
+            log.debug("Failed to authenticate GCM message")
+            raise AuthenticationError("message authentication failed") from exc
 
     def dumps(self, obj, nonce=None):
         """

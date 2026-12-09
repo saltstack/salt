@@ -1301,6 +1301,11 @@ VALID_OPTS = immutabletypes.freeze(
         # on an already-deployed master requires regenerating keys and
         # redistributing master.pub to all minions.
         "key_type": str,
+        # Bulk cipher used by Crypticle for post-auth message encryption.
+        # Default "aes-192-cbc-hmac-sha256" preserves pre-PR byte layout.
+        # "aes-256-gcm-sha384" is the CNSA 2.0 opt-in. Must match on master
+        # and minion -- the key material is sized differently per algorithm.
+        "symmetric_algorithm": str,
         # the cache driver to be used to manage keys for both minion and master
         "keys.cache_driver": (type(None), str),
         "request_server_ttl": int,
@@ -1656,6 +1661,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "encryption_algorithm": "OAEP-SHA1",
         "signing_algorithm": "PKCS1v15-SHA1",
         "key_type": "rsa",
+        "symmetric_algorithm": "aes-192-cbc-hmac-sha256",
         "keys.cache_driver": "localfs_key",
         "pillar.cache_driver": None,
         "tracing": {
@@ -2169,6 +2175,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "publish_signing_algorithm": "PKCS1v15-SHA1",
         "cluster_encryption_algorithm": "OAEP-SHA1",
         "key_type": "rsa",
+        "symmetric_algorithm": "aes-192-cbc-hmac-sha256",
         "keys.cache_driver": "localfs_key",
         "request_server_aes_session": 0,
         "request_server_ttl": 0,
@@ -4555,6 +4562,15 @@ def apply_minion_config(
         raise salt.exceptions.SaltConfigurationError(
             f"The key_type '{opts['key_type']}' is not valid. "
             f"Please specify one of {','.join(salt.crypt.VALID_KEY_TYPES)}."
+        )
+    if (
+        opts.get("symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256)
+        not in salt.crypt.VALID_SYMMETRIC_ALGORITHMS
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"The symmetric_algorithm '{opts['symmetric_algorithm']}' is "
+            f"not valid. Please specify one of "
+            f"{','.join(salt.crypt.VALID_SYMMETRIC_ALGORITHMS)}."
         )
     # Cross-check: non-RSA identity keys cannot sign using RSA padding
     # modes, and RSA keys cannot sign using PQ / Ed25519 algorithms. Catch
