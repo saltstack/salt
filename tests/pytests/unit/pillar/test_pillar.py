@@ -505,3 +505,129 @@ base:
     )
     # Should NOT have the conditional module
     assert "10-dostuff.conf" not in modules_without_role
+
+
+@pytest.mark.parametrize(
+    "overwrite_src",
+    [
+        pytest.param(
+            """
+program:
+  modules: null
+""",
+            id="explicit-null",
+        ),
+        pytest.param(
+            """
+program:
+  modules: ~
+""",
+            id="explicit-tilde",
+        ),
+    ],
+)
+def test_issue_33437_explicit_null_still_overwrites(
+    temp_salt_minion, tmp_path, overwrite_src
+):
+    """
+    Counter-test for the #33437 fix: an *explicit* ``null`` / ``~`` written
+    by the user in a later pillar source MUST still overwrite the existing
+    value (replacing it with Python ``None``). Only the *implicit* empty
+    ``key:`` form -- which is typically the accidental result of a Jinja
+    branch producing no content -- is preserved. This proves the fix does
+    not break the behavior that Sxderp flagged in review on PR #68533.
+    """
+    pillar_base = tmp_path / "base"
+    pillar_base.mkdir(parents=True)
+
+    (pillar_base / "common.sls").write_text(
+        """
+program:
+  modules:
+    00-definitions.conf: null
+    01-cleanup.conf: null
+"""
+    )
+    # Explicit null/tilde overwrite - the user wrote this on purpose.
+    (pillar_base / "overwrite.sls").write_text(overwrite_src)
+    (pillar_base / "top.sls").write_text(
+        """
+base:
+  '*':
+    - common
+    - overwrite
+"""
+    )
+
+    opts = temp_salt_minion.config.copy()
+    opts["pillar_roots"] = {"base": [str(pillar_base)]}
+    grains = salt.loader.grains(opts)
+
+    pillar_data = salt.pillar.Pillar(
+        opts, grains, temp_salt_minion.id, "base"
+    ).compile_pillar()
+
+    # The explicit null must have replaced the dict with None.
+    assert "program" in pillar_data
+    assert "modules" in pillar_data["program"]
+    assert pillar_data["program"]["modules"] is None
+
+
+def test_issue_33437_sentinel_does_not_leak_into_compiled_pillar(
+    temp_salt_minion, tmp_path
+):
+    """
+    Regression guard: the ``_ExplicitNone`` sentinel used internally by the
+    pillar YAML loader must never appear in the pillar dict that
+    ``compile_pillar`` returns -- consumers (states, runners, salt-call) only
+    ever see plain Python values. ``compile_pillar`` must unwrap the sentinel
+    back to ``None`` before returning.
+    """
+    import salt.utils.yamlloader
+
+    pillar_base = tmp_path / "base"
+    pillar_base.mkdir(parents=True)
+    (pillar_base / "init.sls").write_text(
+        """
+a:
+  nested: null
+b: ~
+c:
+  deeper:
+    - 1
+    - null
+    - 3
+"""
+    )
+    (pillar_base / "top.sls").write_text(
+        """
+base:
+  '*':
+    - init
+"""
+    )
+
+    opts = temp_salt_minion.config.copy()
+    opts["pillar_roots"] = {"base": [str(pillar_base)]}
+    grains = salt.loader.grains(opts)
+
+    pillar_data = salt.pillar.Pillar(
+        opts, grains, temp_salt_minion.id, "base"
+    ).compile_pillar()
+
+    def _walk(obj):
+        if isinstance(obj, salt.utils.yamlloader._ExplicitNone):
+            return True
+        if isinstance(obj, dict):
+            return any(_walk(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_walk(v) for v in obj)
+        return False
+
+    assert not _walk(pillar_data), (
+        "EXPLICIT_NONE sentinel leaked into compiled pillar: " f"{pillar_data!r}"
+    )
+    # And the explicit nulls should have been unwrapped to plain None.
+    assert pillar_data["a"]["nested"] is None
+    assert pillar_data["b"] is None
+    assert pillar_data["c"]["deeper"][1] is None
