@@ -152,9 +152,7 @@ class SSHModuleTest(ModuleCase):
             self.assertNotEqual(ret, None)
             self.assertEqual(ret[0]["enc"], "ssh-ed25519")
             self.assertEqual(ret[0]["key"], GITHUB_ED25519_KEY)
-            self.assertEqual(
-                ret[0]["fingerprint"], GITHUB_FINGERPRINTS["ssh-ed25519"]
-            )
+            self.assertEqual(ret[0]["fingerprint"], GITHUB_FINGERPRINTS["ssh-ed25519"])
         except AssertionError as exc:
             raise AssertionError(f"AssertionError: {exc}. Function returned: {ret}")
 
