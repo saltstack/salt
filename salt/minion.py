@@ -1434,6 +1434,27 @@ class MinionBase:
                     pub_channel = salt.channel.client.AsyncPubChannel.factory(
                         opts, **factory_kwargs
                     )
+                    if failed:
+                        # Force a fresh sign-in on every failover
+                        # reconnect.  The new master's ``AsyncAuth``
+                        # singleton may hold a stale ``creds_map``
+                        # entry from an earlier auth lifetime (prior
+                        # failover away from this master, or the
+                        # master cluster rotating its shared AES key
+                        # while we were connected to a peer).  Without
+                        # this invalidation, ``AsyncPubChannel.connect``
+                        # reads ``self.auth.authenticated`` as ``True``
+                        # (latched from ``creds_map`` by
+                        # ``AsyncAuth.__singleton_init__``) and skips
+                        # the ``authenticate()`` call -- the channel
+                        # then speaks to the master with a session key
+                        # the master no longer recognises, the REQ
+                        # data plane times out on every call, and the
+                        # transport reconnects the socket without ever
+                        # refreshing auth.  See
+                        # ``agents/reports/cluster-creds-map-fix/design.md``
+                        # for the end-to-end trace.
+                        pub_channel.auth.invalidate()
                     try:
                         await pub_channel.connect()
                         conn = True
