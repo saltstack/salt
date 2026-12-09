@@ -939,6 +939,8 @@ class PoolRoutingChannel:
 
         (pathlib.Path(self.opts["cachedir"]) / "sessions").mkdir(exist_ok=True)
         self.sessions = {}
+        # Read-only session keys to decrypt the ``cmd`` of minion requests.
+        self.routing_session_keys = salt.master.RoutingSessionKeys(self.opts)
 
         # Defer CacheCli/CkMinions construction: ``salt.cache.Cache`` holds locks and
         # breaks pickling ``PoolRoutingChannel`` into ``MWorker`` on Windows (spawn).
@@ -1484,16 +1486,20 @@ class PoolRoutingChannel:
                     if enc == "aes":
                         import salt.master
 
+                        # Version 3 minion requests use the minion's session
+                        # key, not the master AES key.
+                        decrypted = self.routing_session_keys.loads(payload)
                         key = (
                             salt.master.SMaster.secrets.get("aes", {})
                             .get("secret", {})
                             .value
                         )
-                        if key:
+                        if decrypted is None and key:
                             import salt.crypt
 
                             crypticle = salt.crypt.Crypticle(self.opts, key)
                             decrypted = crypticle.loads(load)
+                        if decrypted is not None:
                             if isinstance(decrypted, dict) and "cmd" in decrypted:
                                 cmd = decrypted.get("cmd", "unknown")
                             elif isinstance(decrypted, dict) and "load" in decrypted:

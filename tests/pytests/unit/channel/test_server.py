@@ -1955,3 +1955,52 @@ def test_request_peer_key_is_throttled(cluster_master_opts):
     ):
         channel._request_peer_key("salt-master-2")
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "with_session_key,expected_pool", [(True, "peer"), (False, "default")]
+)
+async def test_pool_routing_channel_routes_v3_request_with_session_key(
+    tmp_path, with_session_key, expected_pool
+):
+    """
+    ``PoolRoutingChannel`` decrypts version 3 minion requests with the
+    minion's session key to find their pool, and falls back to the
+    catchall pool when there is no session key.
+    """
+    (tmp_path / "pki").mkdir()
+    opts = {
+        "cachedir": str(tmp_path),
+        "pki_dir": str(tmp_path / "pki"),
+        "cluster_id": None,
+        "sock_dir": str(tmp_path),
+        "keys.cache_driver": "localfs_key",
+        "con_cache": False,
+    }
+    worker_pools = {
+        "default": {"worker_count": 1, "commands": ["*"]},
+        "peer": {"worker_count": 1, "commands": ["minion_pub"]},
+    }
+    ch = server.PoolRoutingChannel(opts, MagicMock(), worker_pools)
+    ch.pool_clients = {
+        name: [MagicMock(send=AsyncMock(return_value=name))] for name in worker_pools
+    }
+    ch.pool_client_next = dict.fromkeys(worker_pools, 0)
+
+    if with_session_key:
+        path = tmp_path / "sessions" / "minion-1"
+        salt.crypt.Crypticle.write_key(path)
+        key = salt.crypt.Crypticle.read_key(path)
+    else:
+        key = salt.crypt.Crypticle.generate_key_string()
+    payload = {
+        "enc": "aes",
+        "version": 3,
+        "id": "minion-1",
+        "load": salt.crypt.Crypticle(opts, key).dumps(
+            {"cmd": "minion_pub", "id": "minion-1"}
+        ),
+    }
+    master_aes = MagicMock(value=salt.crypt.Crypticle.generate_key_string())
+    with patch.object(SMaster, "secrets", {"aes": {"secret": master_aes}}):
+        assert await ch.handle_and_route_message(payload) == expected_pool
