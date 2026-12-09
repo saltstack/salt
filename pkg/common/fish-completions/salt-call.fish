@@ -1,8 +1,10 @@
 # salt-call completion for fish shell
 # See salt_common.fish in the same folder for the information
 
-# hack to load functions from salt_common completion
-complete --do-complete='salt_common --' >/dev/null
+set -l salt_common (dirname (status filename))/salt_common.fish
+if not functions -q __fish_salt_extract_minion; and test -f $salt_common
+	source $salt_common
+end
 
 # salt-call general options (from --help)
 complete -c salt-call        -r      -l file-root            -d "Set this directory as the base file root."
