@@ -12,9 +12,7 @@ import os
 import os.path
 import pathlib
 import re
-import shlex
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -37,166 +35,6 @@ PACKAGED_PIP_VERSION = "26.3"
 # urllib3 version overlaid onto them (None when no overlay applies). Reused
 # across all build steps in the same process.
 _DOWNLOADED_PIP_WHEELS: dict[str | None, pathlib.Path] = {}
-
-
-_LIBBSD_SHIM_HEADER = """\
-#ifndef RELENV_FAKE_BSD_STRING_H
-#define RELENV_FAKE_BSD_STRING_H
-
-#include <stddef.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-size_t strlcpy(char *dst, const char *src, size_t siz);
-size_t strlcat(char *dst, const char *src, size_t siz);
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif  /* RELENV_FAKE_BSD_STRING_H */
-"""
-
-_LIBBSD_SHIM_SOURCE = """\
-#include <stddef.h>
-#include <string.h>
-
-static size_t relenv_strlen(const char *s) {
-    size_t len = 0;
-    if (s == NULL) {
-        return 0;
-    }
-    while (s[len] != '\\0') {
-        ++len;
-    }
-    return len;
-}
-
-static size_t relenv_strnlen(const char *s, size_t maxlen) {
-    size_t len = 0;
-    if (s == NULL) {
-        return 0;
-    }
-    while (len < maxlen && s[len] != '\\0') {
-        ++len;
-    }
-    return len;
-}
-
-size_t strlcpy(char *dst, const char *src, size_t siz) {
-    size_t src_len = relenv_strlen(src);
-    if (siz == 0 || dst == NULL) {
-        return src_len;
-    }
-    size_t copy = src_len;
-    if (copy >= siz) {
-        copy = siz - 1;
-    }
-    if (copy > 0 && src != NULL) {
-        memcpy(dst, src, copy);
-    }
-    dst[copy] = '\\0';
-    return src_len;
-}
-
-size_t strlcat(char *dst, const char *src, size_t siz) {
-    size_t dst_len = relenv_strnlen(dst, siz);
-    size_t src_len = relenv_strlen(src);
-    size_t initial_len = dst_len;
-    if (dst == NULL || dst_len >= siz) {
-        return initial_len + src_len;
-    }
-    size_t space = (siz > dst_len + 1) ? siz - dst_len - 1 : 0;
-    size_t copy = 0;
-    if (space > 0 && src != NULL) {
-        copy = src_len;
-        if (copy > space) {
-            copy = space;
-        }
-        if (copy > 0) {
-            memcpy(dst + dst_len, src, copy);
-        }
-        dst_len += copy;
-    }
-    dst[dst_len] = '\\0';
-    return initial_len + src_len;
-}
-"""
-
-
-def _install_libbsd_shim(
-    ctx: Context, python_bin: pathlib.Path, work_dir: pathlib.Path, env: dict[str, str]
-) -> None:
-    """
-    Build a static ``libbsd.a`` providing ``strlcpy`` / ``strlcat`` and point
-    CFLAGS / LDFLAGS at it so libzmq's bundled source build finds them via
-    ``<bsd/string.h>``.
-
-    The relenv toolchain's sysroot does not include libbsd, and glibc has no
-    BSD-style bounded string copies. Without this shim libzmq's CMake probe
-    reports ``strlcpy - not found`` and the build falls back to libzmq's
-    internal implementation; the resulting ``_zmq.cpython-*.so`` has been
-    observed to fail to load on older glibcs (Rocky Linux 9, Photon OS 4,
-    Amazon Linux 2) with ``ELF load command address/offset not properly
-    aligned`` after ``relenv relocate`` patches its RPATH. Mirrors the pattern
-    already used in relenv's own ``tests/test_verify_build.py::test_pip_install_pyzmq``.
-    """
-    fake_bsd_root = work_dir / "fake_libbsd"
-    (fake_bsd_root / "bsd").mkdir(parents=True, exist_ok=True)
-    (fake_bsd_root / "bsd" / "string.h").write_text(_LIBBSD_SHIM_HEADER)
-    (fake_bsd_root / "string.c").write_text(_LIBBSD_SHIM_SOURCE)
-    ctx.info(f"Building libbsd strlcpy/strlcat shim at {fake_bsd_root}")
-
-    # Pull CC / AR from relenv's buildenv so the shim's archive is produced by
-    # the same toolchain that will source-build libzmq moments later.
-    buildenv_proc = subprocess.run(
-        [str(python_bin), "-m", "relenv", "buildenv", "--json"],
-        capture_output=True,
-        check=True,
-    )
-    buildenv = json.loads(buildenv_proc.stdout)
-    compile_env = env.copy()
-    for key, value in buildenv.items():
-        compile_env[key] = value
-    cc_value = compile_env.get("CC")
-    if cc_value:
-        cc_args: list[str] = shlex.split(cc_value)
-    else:
-        cc_path = shutil.which("cc") or shutil.which("gcc")
-        assert cc_path, "C compiler not found for libbsd shim"
-        cc_args = [cc_path]
-    obj_path = fake_bsd_root / "string.o"
-    subprocess.run(
-        cc_args
-        + ["-c", "-O2", "-fPIC", "-o", str(obj_path), str(fake_bsd_root / "string.c")],
-        env=compile_env,
-        check=True,
-    )
-    ar_value = compile_env.get("AR")
-    if ar_value:
-        ar_args: list[str] = shlex.split(ar_value)
-    else:
-        ar_path = shutil.which("ar")
-        assert ar_path, "Archiver not found for libbsd shim"
-        ar_args = [ar_path]
-    libbsd_static = fake_bsd_root / "libbsd.a"
-    subprocess.run(
-        ar_args + ["rcs", str(libbsd_static), str(obj_path)],
-        env=compile_env,
-        check=True,
-    )
-
-    include_flag = f"-I{fake_bsd_root}"
-    for key in ("CFLAGS", "CXXFLAGS", "CPPFLAGS"):
-        env[key] = " ".join(filter(None, [env.get(key, ""), include_flag])).strip()
-    env["CPATH"] = ":".join(filter(None, [str(fake_bsd_root), env.get("CPATH", "")]))
-    for key in ("C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"):
-        env[key] = ":".join(filter(None, [str(fake_bsd_root), env.get(key, "")]))
-    env["LDFLAGS"] = " ".join(
-        filter(None, [f"-L{fake_bsd_root}", env.get("LDFLAGS", "")])
-    ).strip()
 
 
 def _set_pip_constraint_env(env: dict[str, str]) -> None:
@@ -1014,18 +852,6 @@ def onedir_dependencies(
         # both macOS (runner CMake) and Linux source-package builds (the
         # cmake wheel pulled in by --only-binary now ships CMake 4.x).
         env["CMAKE_POLICY_VERSION_MINIMUM"] = "3.5"
-        # Give libzmq's CMake probe a strlcpy/strlcat it can find; without
-        # this libzmq uses its internal fallback and the resulting _zmq.so
-        # fails to load on older glibcs (Rocky 9, Photon 4, Amazon 2) with
-        # "ELF load command address/offset not properly aligned" after
-        # relenv patches its RPATH. See the helper's docstring and the same
-        # shim in relenv's tests/test_verify_build.py::test_pip_install_pyzmq.
-        _install_libbsd_shim(
-            ctx,
-            python_bin,
-            pathlib.Path(tempfile.mkdtemp(prefix="salt-libbsd-shim-")),
-            env,
-        )
 
     # Cryptography needs openssl dir set to link to the proper openssl libs.
     if platform == "macos":
