@@ -599,6 +599,13 @@ class Fileserver:
                     kwargs[args[0]] = args[1]
 
         fnd = {"path": "", "rel": ""}
+        # Collapse repeated separators (e.g. salt://foo//bar) before the
+        # isabs/traversal checks below. Left uncollapsed, a component that
+        # starts with a leading separator surviving a "//" can cause
+        # backends to silently escape their root via os.path.join()
+        # (CVE-2026-41868). Normalizing instead of rejecting avoids breaking
+        # any path that merely has an accidental double separator.
+        path = re.sub(r"[/\\]{2,}", lambda match: os.sep, path)
         if os.path.isabs(path) or "../" in path:
             return fnd
 

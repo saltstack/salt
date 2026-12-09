@@ -43,6 +43,7 @@ import salt.utils.event
 import salt.utils.metrics
 import salt.utils.minions
 import salt.utils.platform
+import salt.utils.process
 import salt.utils.stringutils
 import salt.utils.tracing
 from salt.exceptions import SaltDeserializationError
@@ -774,7 +775,9 @@ class ReqServerChannel:
             else:
                 pki_dir = self.opts.get("pki_dir", "")
             try:
-                pub_path = salt.utils.verify.clean_join(pki_dir, "minions", id_)
+                pub_path = salt.utils.verify.clean_join(
+                    pki_dir, "minions", id_, realpath=False
+                )
             except salt.exceptions.SaltValidationError:
                 log.warning("Invalid minion id: %s", id_)
                 return False
@@ -938,6 +941,8 @@ class PoolRoutingChannel:
 
         (pathlib.Path(self.opts["cachedir"]) / "sessions").mkdir(exist_ok=True)
         self.sessions = {}
+        # Read-only session keys to decrypt the ``cmd`` of minion requests.
+        self.routing_session_keys = salt.master.RoutingSessionKeys(self.opts)
 
         # Defer CacheCli/CkMinions construction: ``salt.cache.Cache`` holds locks and
         # breaks pickling ``PoolRoutingChannel`` into ``MWorker`` on Windows (spawn).
@@ -1483,16 +1488,20 @@ class PoolRoutingChannel:
                     if enc == "aes":
                         import salt.master
 
+                        # Version 3 minion requests use the minion's session
+                        # key, not the master AES key.
+                        decrypted = self.routing_session_keys.loads(payload)
                         key = (
                             salt.master.SMaster.secrets.get("aes", {})
                             .get("secret", {})
                             .value
                         )
-                        if key:
+                        if decrypted is None and key:
                             import salt.crypt
 
                             crypticle = salt.crypt.Crypticle(self.opts, key)
                             decrypted = crypticle.loads(load)
+                        if decrypted is not None:
                             if isinstance(decrypted, dict) and "cmd" in decrypted:
                                 cmd = decrypted.get("cmd", "unknown")
                             elif isinstance(decrypted, dict) and "load" in decrypted:
@@ -1570,7 +1579,9 @@ class PoolRoutingChannel:
         """
         Close all resources: pool clients, pool servers, event manager, and external transport.
         """
-        log.info("Closing PoolRoutingChannel")
+        salt.utils.process.signal_safe_log(
+            log, logging.INFO, "Closing PoolRoutingChannel"
+        )
 
         # Close all pool clients (RequestClients to pool RequestServers)
         # PATCH: iterate the per-pool list rather than treating each
@@ -1825,23 +1836,21 @@ class PubServerChannel:
 
         int_payload = {"payload": salt.payload.dumps(payload)}
 
-        # If topics are upported, target matching has to happen master side
+        # If topics are supported, target matching has to happen master side
         match_targets = ["pcre", "glob", "list"]
         if self.transport.topic_support() and load["tgt_type"] in match_targets:
-            # add some targeting stuff for lists only (for now)
-            if load["tgt_type"] == "list":
-                int_payload["topic_lst"] = load["tgt"]
-            if isinstance(load["tgt"], str):
-                # Fetch a list of minions that match
-                _res = self.ckminions.check_minions(
-                    load["tgt"], tgt_type=load["tgt_type"]
-                )
-                match_ids = _res["minions"]
-                log.debug("Publish Side Match: %s", match_ids)
-                # Send list of miions thru so zmq can target them
-                int_payload["topic_lst"] = match_ids
-            else:
-                int_payload["topic_lst"] = load["tgt"]
+            topics = load["tgt"]
+            if isinstance(topics, str):
+                topics = self.ckminions.check_minions(
+                    topics, tgt_type=load["tgt_type"]
+                )["minions"]
+            # The encrypted target remains the original expression. Only the
+            # transport topics gain the managers that can dispatch it locally.
+            topics = self.ckminions.get_publish_topics(
+                topics, load.get("resource_owners")
+            )
+            log.debug("Publish Side Match: %s", topics)
+            int_payload["topic_lst"] = topics
 
         return int_payload
 
@@ -4155,6 +4164,32 @@ class MasterPubServerChannel:
         self._discover_retry_pc = pc
         pc.start()
 
+    def _schedule_aes_key_reannounce(self, delay=2.0):
+        """
+        Schedule one ``send_aes_key_event`` call ``delay`` seconds from now,
+        unless one is already pending.
+
+        ``publish_payload`` calls this for every forward that fails with
+        ``StreamClosedError``.  ``send_aes_key_event`` itself fans out to
+        every peer, so scheduling one call per failure made each round
+        spawn one new round per unreachable peer: with *k* peers down the
+        number of pending announcements grew by a factor of *k* every
+        ``delay`` seconds, and every failed regular event started another
+        chain.  The synchronous ``fire_event`` in ``send_aes_key_event``
+        then starved the io_loop until the master stopped accepting
+        connections.  Coalescing to a single pending call keeps the
+        re-announce at one per ``delay`` while peers are down, which is
+        all a reconnecting peer needs.
+        """
+        if getattr(self, "_aes_reannounce_handle", None) is not None:
+            return
+
+        def _reannounce():
+            self._aes_reannounce_handle = None
+            self.send_aes_key_event()
+
+        self._aes_reannounce_handle = self.io_loop.call_later(delay, _reannounce)
+
     def send_aes_key_event(self):
         log.debug("Sending AES key event")
         # ``cluster_peers`` is documented to hold bare master names so the
@@ -4213,6 +4248,12 @@ class MasterPubServerChannel:
         self._raft_service = None
 
     def close(self):
+        # Do not let a pending AES-key re-announcement fire into a closing
+        # channel.
+        handle = getattr(self, "_aes_reannounce_handle", None)
+        if handle is not None:
+            self.io_loop.remove_timeout(handle)
+            self._aes_reannounce_handle = None
         self.transport.close()
 
     def pre_fork(self, process_manager, *args, **kwargs):
@@ -5831,13 +5872,21 @@ class MasterPubServerChannel:
                     name=self.opts["id"],
                 )
             ]
+        # Map each forward task to the pusher it uses, so a failure resets
+        # exactly that pusher.  Matching on the task name is not enough: the
+        # name cannot tell two peers on the same host (different
+        # ``pull_port``) apart, a peer whose ``pull_host`` equals our own id
+        # would be mistaken for the local IPC task, and tasks created
+        # without a name get asyncio's default ``Task-N``, so their dead
+        # stream was never reset at all.
+        peer_tasks = {}
         for pusher in self.pushers:
             log.debug("Publish event to peer %s:%s", pusher.pull_host, pusher.pull_port)
             if tag.startswith("cluster/peer"):
                 # log.info("Send %s %r", tag, load)
-                tasks.append(
-                    asyncio.create_task(pusher.publish(load), name=pusher.pull_host)
-                )
+                task = asyncio.create_task(pusher.publish(load), name=pusher.pull_host)
+                peer_tasks[task] = pusher
+                tasks.append(task)
                 continue
             crypticle = _get_crypticle(
                 self.opts, salt.master.SMaster.secrets["aes"]["secret"].value
@@ -5847,35 +5896,39 @@ class MasterPubServerChannel:
                 salt.utils.event.tagify(tag, self.opts["id"], "cluster/event"),
                 crypticle.dumps(load),
             )
-            tasks.append(asyncio.create_task(pusher.publish(event_data)))
+            task = asyncio.create_task(
+                pusher.publish(event_data), name=pusher.pull_host
+            )
+            peer_tasks[task] = pusher
+            tasks.append(task)
         await asyncio.gather(*tasks, return_exceptions=True)
         for task in tasks:
             try:
                 task.result()
             # XXX This error is transport specific and should be something else
             except tornado.iostream.StreamClosedError:
-                if task.get_name() == self.opts["id"]:
+                pusher = peer_tasks.get(task)
+                if pusher is None:
                     log.error("Unable to forward event to local ipc bus")
                 else:
-                    peer = task.get_name()
                     log.warning(
-                        "Unable to forward event to cluster peer %s; "
+                        "Unable to forward event to cluster peer %s:%s; "
                         "resetting pusher for reconnect",
-                        peer,
+                        pusher.pull_host,
+                        pusher.pull_port,
                     )
                     # Reset the broken pub_sock so the next publish attempt
                     # triggers a fresh TCP connection rather than reusing a
                     # dead stream.
-                    for pusher in self.pushers:
-                        if pusher.pull_host == peer and pusher.pub_sock is not None:
-                            try:
-                                pusher.pub_sock.close()
-                            except Exception:  # pylint: disable=broad-except
-                                pass
-                            pusher.pub_sock = None
+                    if pusher.pub_sock is not None:
+                        try:
+                            pusher.pub_sock.close()
+                        except Exception:  # pylint: disable=broad-except
+                            pass
+                        pusher.pub_sock = None
                     # Schedule an AES-key re-announcement so the peer
                     # learns our key after it reconnects.
-                    self.io_loop.call_later(2.0, self.send_aes_key_event)
+                    self._schedule_aes_key_reannounce()
             except Exception:  # pylint: disable=broad-except
                 log.error(
                     "Unhandled error sending task %s", task.get_name(), exc_info=True

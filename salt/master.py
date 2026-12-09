@@ -1710,6 +1710,118 @@ class EventMonitor(salt.utils.process.SignalHandlingProcess):
                 io_loop.close()
 
 
+class RoutingSessionKeys:
+    """
+    Read-only lookup of minion session keys for the request routers.
+
+    Since protocol version 3, a minion encrypts its requests with its own
+    session key instead of the shared master AES key.  The routers
+    (:class:`RequestRouter` and
+    :class:`salt.channel.server.PoolRoutingChannel`) need to decrypt the load
+    to read its ``cmd``, so they need the same key the workers use in
+    ``ReqServerChannel._decode_payload``.
+
+    This class never creates or rotates a session key; that stays with the
+    workers (``ReqServerChannel.session_key``).  When no usable key is found,
+    :meth:`loads` returns ``None`` and the caller keeps its old behaviour.
+
+    :param dict opts: Master configuration dictionary.
+    :param dict secrets: Optional master secrets dictionary.  Defaults to
+        :attr:`SMaster.secrets`; only used for the derived session keys of
+        isolated-filesystem clusters.
+    """
+
+    def __init__(self, opts, secrets=None):
+        self.opts = opts
+        self.secrets = secrets
+        # minion id -> (mtime of sessions/<id>, key)
+        self._keys = {}
+        # (cluster_aes, cluster.pem bytes)
+        self._cluster_pem = None
+
+    def get(self, minion_id):
+        """
+        Return the current session key for ``minion_id``, or ``None``.
+        """
+        if not isinstance(minion_id, str) or not salt.utils.verify.valid_id(
+            self.opts, minion_id
+        ):
+            return None
+        if self.opts.get("cluster_id") and self.opts.get("cluster_isolated_filesystem"):
+            return self._derived_key(minion_id)
+
+        path = pathlib.Path(self.opts["cachedir"]) / "sessions" / minion_id
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            self._keys.pop(minion_id, None)
+            return None
+        cached = self._keys.get(minion_id)
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
+        key = salt.crypt.Crypticle.read_key(path)
+        if not key:
+            return None
+        self._keys[minion_id] = (mtime, key)
+        return key
+
+    def _derived_key(self, minion_id):
+        """
+        Same derivation as ``ReqServerChannel.session_key`` on an
+        isolated-filesystem cluster.  Only ``cluster.pem`` is cached, so ids
+        sent by unauthenticated peers do not grow the cache.
+        """
+        secrets = self.secrets if self.secrets is not None else SMaster.secrets
+        cluster_aes = secrets["cluster_aes"]["secret"].value
+        if self._cluster_pem is None or self._cluster_pem[0] != cluster_aes:
+            pem = (
+                pathlib.Path(self.opts["cluster_pki_dir"]) / "cluster.pem"
+            ).read_bytes()
+            self._cluster_pem = (cluster_aes, pem)
+        return salt.crypt.Crypticle.derive_session_key(
+            self._cluster_pem[1], cluster_aes, minion_id
+        )
+
+    def loads(self, payload):
+        """
+        Decrypt the load of a version 3 minion request.
+
+        :returns: The decrypted load, or ``None`` when ``payload`` is not a
+            version 3 AES request or cannot be decrypted with the minion's
+            session key.
+        """
+        if not isinstance(payload, dict) or payload.get("enc") != "aes":
+            return None
+        try:
+            version = int(payload.get("version", 0))
+        except (TypeError, ValueError):
+            return None
+        if version <= 2:
+            return None
+        minion_id = payload.get("id")
+        try:
+            key = self.get(minion_id)
+        except Exception as exc:  # pylint: disable=broad-except
+            log.debug(
+                "Unable to read session key of %s for routing: %s", minion_id, exc
+            )
+            return None
+        if not key:
+            return None
+        # Same Crypticle choice as salt.channel.server._get_crypticle
+        if self.opts.get("disable_aes_with_tls", False):
+            crypticle = salt.crypt.TLSAwareCrypticle(self.opts, key)
+        else:
+            crypticle = salt.crypt.Crypticle(self.opts, key)
+        try:
+            return crypticle.loads(payload["load"])
+        except Exception:  # pylint: disable=broad-except
+            # A key read while the worker rotated it may be stale; read it
+            # again next time.
+            self._keys.pop(minion_id, None)
+            return None
+
+
 class RequestRouter:
     """
     Classify incoming master requests and map them to their worker pool.
@@ -1746,6 +1858,7 @@ class RequestRouter:
     def __init__(self, opts, secrets=None):
         self.opts = opts
         self.secrets = secrets
+        self.session_keys = RoutingSessionKeys(opts, secrets)
         self.cmd_to_pool = {}
         self.default_pool = None
         self.pools = {}
@@ -1843,12 +1956,18 @@ class RequestRouter:
                     # Determine which key to use based on the 'enc' field
                     enc = payload.get("enc", "aes")
                     if enc == "aes":
-                        key = self.secrets.get("aes", {}).get("secret", {}).value
-                        if key:
-                            import salt.crypt
+                        # Version 3 minion requests use the minion's session
+                        # key, not the master AES key.
+                        decrypted = self.session_keys.loads(payload)
+                        if decrypted is not None:
+                            load = decrypted
+                        else:
+                            key = self.secrets.get("aes", {}).get("secret", {}).value
+                            if key:
+                                import salt.crypt
 
-                            crypticle = salt.crypt.Crypticle(self.opts, key)
-                            load = crypticle.loads(load)
+                                crypticle = salt.crypt.Crypticle(self.opts, key)
+                                load = crypticle.loads(load)
                     elif enc == "pub":
                         # RSA encryption
                         import salt.crypt
@@ -3034,6 +3153,13 @@ class AESFuncs(TransportMethods):
                     # invariant to skip the per-match fetch.
                     _rtype, _sep, _rid = srn.partition(":")
                     if _sep and _rid:
+                        if (
+                            not cluster_mode
+                            and not self.ckminions.registry.has_resource(
+                                load["id"], _rtype, _rid
+                            )
+                        ):
+                            continue
                         gdict["resource_id"] = _rid
                     batch.append((srn, gdict))
                 if batch:
@@ -3885,6 +4011,13 @@ class AESFuncs(TransportMethods):
                     # invariant to skip the per-match fetch.
                     _rtype, _sep, _rid = srn.partition(":")
                     if _sep and _rid:
+                        if (
+                            not cluster_mode
+                            and not self.ckminions.registry.has_resource(
+                                load["id"], _rtype, _rid
+                            )
+                        ):
+                            continue
                         gdict["resource_id"] = _rid
                     batch.append((srn, gdict))
                 if batch:
@@ -5576,7 +5709,10 @@ class ClearFuncs(TransportMethods):
             runner_check = self.ckminions.runner_check(
                 auth_check.get("auth_list", []),
                 clear_load["fun"],
-                clear_load.get("kwarg", {}),
+                {
+                    "arg": clear_load.get("arg", []),
+                    "kwarg": clear_load.get("kwarg", {}),
+                },
             )
             if not runner_check:
                 return {
@@ -5652,7 +5788,10 @@ class ClearFuncs(TransportMethods):
             wheel_check = self.ckminions.wheel_check(
                 auth_check.get("auth_list", []),
                 clear_load["fun"],
-                clear_load.get("kwarg", {}),
+                {
+                    "arg": clear_load.get("arg", []),
+                    "kwarg": clear_load.get("kwarg", {}),
+                },
             )
             if not wheel_check:
                 return {
@@ -5917,6 +6056,10 @@ class ClearFuncs(TransportMethods):
         # payload.pop("_stamp")
         self._send_ssh_pub(payload, ssh_minions=ssh_minions)
 
+        # Dispatch against the same ownership snapshot on every transport.
+        payload["resource_owners"] = self.ckminions.get_resource_owners(
+            minions, payload["tgt"], payload.get("tgt_type")
+        )
         await self._send_pub(payload)
         return {
             "enc": "clear",
@@ -6179,7 +6322,10 @@ class ClearFuncs(TransportMethods):
             runner_check = self.ckminions.runner_check(
                 auth_check.get("auth_list", []),
                 clear_load["fun"],
-                clear_load.get("kwarg", {}),
+                {
+                    "arg": clear_load.get("arg", []),
+                    "kwarg": clear_load.get("kwarg", {}),
+                },
             )
             if not runner_check:
                 return {
@@ -6234,7 +6380,10 @@ class ClearFuncs(TransportMethods):
             wheel_check = self.ckminions.wheel_check(
                 auth_check.get("auth_list", []),
                 clear_load["fun"],
-                clear_load.get("kwarg", {}),
+                {
+                    "arg": clear_load.get("arg", []),
+                    "kwarg": clear_load.get("kwarg", {}),
+                },
             )
             if not wheel_check:
                 return {

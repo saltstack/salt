@@ -33,6 +33,14 @@ def funcs(temp_salt_master):
     return funcs
 
 
+@pytest.fixture
+def mine_funcs(master_opts):
+    salt.cache.MemCache.data.clear()
+    funcs = masterapi.RemoteFuncs(master_opts)
+    funcs.cache = FakeCache()
+    return funcs
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_pillar_snapshot_uses_plain_minion_id(master_opts, enabled):
     remote = masterapi.RemoteFuncs.__new__(masterapi.RemoteFuncs)
@@ -248,3 +256,237 @@ def test_pillar_snapshot_only_for_regular_requests(master_opts, extra, updates):
         assert remote._pillar(load) == {"role": "db"}
     expected = {"role": "db"} if updates else {"role": "web"}
     assert remote.cache.fetch("pillar", "minion-1") == expected
+
+
+# ---------------------------------------------------------------------------
+# Tests for peer_run argument-level ACL (CVE-2026-47804)
+# ---------------------------------------------------------------------------
+
+
+def test_minion_runner_no_peer_run_config(funcs):
+    """No peer_run config → always deny."""
+    funcs.opts.pop("peer_run", None)
+    result = funcs.minion_runner({"id": "myminion", "fun": "test.ping", "arg": []})
+    assert result == {}
+
+
+def test_minion_runner_unauthorized_minion(funcs):
+    """Minion not matching any peer_run pattern → deny."""
+    funcs.opts["peer_run"] = {"other_minion": ["test.ping"]}
+    with patch.object(funcs.ckminions, "runner_check", return_value=False):
+        result = funcs.minion_runner({"id": "myminion", "fun": "test.ping", "arg": []})
+    assert result == {}
+
+
+def test_minion_runner_unauthorized_function(funcs):
+    """Minion matches but runner_check rejects the function → deny."""
+    funcs.opts["peer_run"] = {"myminion": ["safe.func"]}
+    with patch.object(funcs.ckminions, "runner_check", return_value=False):
+        result = funcs.minion_runner(
+            {"id": "myminion", "fun": "dangerous.func", "arg": []}
+        )
+    assert result == {}
+
+
+def test_minion_runner_runner_check_called_with_arg_dict(funcs):
+    """runner_check must receive a dict with 'arg' and 'kwarg' keys."""
+    funcs.opts["peer_run"] = {"myminion": ["test.ping"]}
+    captured = {}
+
+    def fake_runner_check(auth_list, fun, args):
+        captured["args"] = args
+        return False
+
+    with patch.object(funcs.ckminions, "runner_check", side_effect=fake_runner_check):
+        funcs.minion_runner({"id": "myminion", "fun": "test.ping", "arg": []})
+
+    assert "arg" in captured["args"]
+    assert "kwarg" in captured["args"]
+
+
+# ---------------------------------------------------------------------------
+# Tests for minion-ID ACL prefix-match bypass (C-05, chained with CVE-2026-47804)
+# ---------------------------------------------------------------------------
+
+
+def test_minion_runner_prefix_bypass_rejected(funcs):
+    """
+    A peer_run ACL pattern for one minion ID must not also match minion IDs
+    that merely start with the same prefix (fullmatch, not match).
+    """
+    funcs.opts["peer_run"] = {"myminion": ["test.ping"]}
+    captured = {}
+
+    def fake_runner_check(auth_list, fun, args):
+        captured["auth_list"] = auth_list
+        return bool(auth_list)
+
+    with patch.object(funcs.ckminions, "runner_check", side_effect=fake_runner_check):
+        result = funcs.minion_runner(
+            {"id": "myminion-evil", "fun": "test.ping", "arg": []}
+        )
+    assert result == {}
+    assert "auth_list" not in captured
+
+
+def test_verify_minion_publish_prefix_bypass_rejected(funcs):
+    """
+    A peer ACL pattern for one minion ID must not also match minion IDs
+    that merely start with the same prefix (fullmatch, not match).
+    """
+    funcs.opts["peer"] = {"myminion": ["test.ping"]}
+    captured = {}
+
+    def fake_auth_check(perms, *args, **kwargs):
+        captured["perms"] = perms
+        return bool(perms)
+
+    with patch.object(funcs.ckminions, "auth_check", side_effect=fake_auth_check):
+        result = funcs._RemoteFuncs__verify_minion_publish(
+            {
+                "id": "myminion-evil",
+                "fun": "test.ping",
+                "arg": [],
+                "tgt": "*",
+                "ret": "",
+            }
+        )
+    assert captured["perms"] == []
+    assert result is False
+
+
+def test_mine_get_master_acl_prefix_bypass_rejected(funcs):
+    """
+    A mine_get ACL pattern for one minion ID must not also match minion IDs
+    that merely start with the same prefix (fullmatch, not match).
+    """
+    funcs.cache.store("minions/webserver", "mine", dict(ip_addr="2001:db8::1:3"))
+    funcs.opts["mine_get"] = {"myminion": ["ip_addr"]}
+    with patch(
+        "salt.utils.minions.CkMinions._check_compound_minions",
+        MagicMock(return_value=dict(minions=["webserver"], missing=[])),
+    ):
+        ret = funcs._mine_get(
+            {
+                "id": "myminion-evil",
+                "tgt": "G@roles:web",
+                "fun": "ip_addr",
+                "tgt_type": "compound",
+            }
+        )
+    assert ret == {}
+
+
+# ---------------------------------------------------------------------------
+# Regression: plain function names in peer_run must remain authorized.
+# ---------------------------------------------------------------------------
+
+
+def test_minion_runner_plain_function_name_allowed(funcs):
+    """
+    Regression test: a peer_run config using the documented plain
+    function-name format (e.g. ``["match.compound_matches"]``) must
+    authorize the corresponding runner call.
+
+    The CVE-2026-47804 forward-port routes peer_run auth through
+    ``CkMinions.runner_check`` -> ``spec_check(..., form="runner")``, but
+    ``spec_check`` only accepts string ACL entries that start with ``@``
+    (e.g. ``@runner``, ``@match``). Every peer_run deployment using the
+    shipping/documented config format
+    (``conf/master`` example, ``doc/ref/peer.rst`` example, x509_v2 CA
+    remote signing recipe) is denied:
+
+        peer_run:
+          minion-id:
+            - match.compound_matches
+            - manage.up
+
+    This test drives ``RemoteFuncs.minion_runner`` end-to-end with the
+    documented config and asserts the runner is invoked (not denied with
+    an empty ``{}``). It intentionally does NOT mock ``runner_check`` so
+    the real ``spec_check`` runs.
+    """
+    funcs.opts["peer_run"] = {
+        "myminion": ["match.compound_matches", "manage.up"],
+    }
+    sentinel = {"runner_was_invoked": True}
+
+    class FakeRunner:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def run(self):
+            return sentinel
+
+    with patch("salt.runner.Runner", FakeRunner):
+        result = funcs.minion_runner(
+            {
+                "id": "myminion",
+                "fun": "match.compound_matches",
+                "arg": ["*"],
+            }
+        )
+
+    # If auth allowed the call, ``result`` is the FakeRunner sentinel.
+    # If auth denied it, ``minion_runner`` short-circuits to ``{}``.
+    assert result == sentinel, (
+        "peer_run denied a documented plain-function-name ACL entry; "
+        "spec_check requires @runner-prefixed entries. "
+        "See CVE-2026-47804 forward-port review."
+    )
+
+
+def test_mine_clear_replaces_existing_data(mine_funcs):
+    """
+    ``clear=True`` must replace mine data so stale functions are removed.
+    """
+    mine_funcs.opts["minion_data_cache"] = True
+    mine_funcs.cache.store(
+        "mine",
+        "minion1",
+        {"stale.fun": "old", "grains.items": {"os": "Linux"}},
+    )
+    new_data = {"grains.items": {"os": "Linux", "kernel": "5.15"}}
+    ret = mine_funcs._mine(
+        {"id": "minion1", "data": new_data, "clear": True},
+        skip_verify=True,
+    )
+    assert ret is True
+    assert mine_funcs.cache.fetch("mine", "minion1") == new_data
+
+
+def test_mine_merge_updates_existing_dict(mine_funcs):
+    """
+    ``clear=False`` (default) must merge new data into existing mine data.
+    """
+    mine_funcs.opts["minion_data_cache"] = True
+    mine_funcs.cache.store(
+        "mine",
+        "minion1",
+        {"grains.items": {"os": "Linux"}, "other.fun": "keep"},
+    )
+    new_data = {"grains.items": {"kernel": "5.15"}}
+    ret = mine_funcs._mine(
+        {"id": "minion1", "data": new_data},
+        skip_verify=True,
+    )
+    assert ret is True
+    assert mine_funcs.cache.fetch("mine", "minion1") == {
+        "grains.items": {"kernel": "5.15"},
+        "other.fun": "keep",
+    }
+
+
+def test_mine_merge_replaces_non_dict_cached_value(mine_funcs):
+    """
+    When cached mine data is not a dict, store the incoming payload as-is.
+    """
+    mine_funcs.opts["minion_data_cache"] = True
+    mine_funcs.cache.store("mine", "minion1", "not-a-dict")
+    new_data = {"grains.items": {"os": "Linux"}}
+    ret = mine_funcs._mine(
+        {"id": "minion1", "data": new_data},
+        skip_verify=True,
+    )
+    assert ret is True
+    assert mine_funcs.cache.fetch("mine", "minion1") == new_data
