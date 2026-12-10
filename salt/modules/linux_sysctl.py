@@ -18,6 +18,8 @@ log = logging.getLogger(__name__)
 # Define the module's virtual name
 __virtualname__ = "sysctl"
 
+PROC_SYS = "/proc/sys"
+
 # TODO: Add unpersist() to remove either a sysctl or sysctl/value combo from
 # the config
 
@@ -43,6 +45,36 @@ def _which(cmd):
     if not _cmd:
         raise CommandExecutionError(f"Command '{cmd}' cannot be found")
     return _cmd
+
+
+def _resolve_name(name):
+    """
+    Return ``name`` in the form :command:`sysctl` needs to find its file.
+
+    In a name such as ``net.ipv4.conf.flannel.1.forwarding`` the dots which
+    belong to the interface name ``flannel.1`` cannot be told apart from the
+    separators, so :command:`sysctl` wants those dots to be written as slashes:
+    ``net.ipv4.conf.flannel/1.forwarding``. Look the parameter up in
+    ``/proc/sys`` and rewrite the name if there is exactly one match.
+    """
+    if "/" in name or os.path.exists(os.path.join(PROC_SYS, name.replace(".", "/"))):
+        return name
+
+    def _find(path, parts):
+        if not parts:
+            yield []
+            return
+        for idx in range(1, len(parts) + 1):
+            entry = ".".join(parts[:idx])
+            entry_path = os.path.join(path, entry)
+            if entry and os.path.exists(entry_path):
+                for rest in _find(entry_path, parts[idx:]):
+                    yield [entry] + rest
+
+    matches = list(_find(PROC_SYS, name.split(".")))
+    if len(matches) != 1:
+        return name
+    return ".".join(entry.replace(".", "/") for entry in matches[0])
 
 
 def default_config():
@@ -118,7 +150,7 @@ def get(name):
         salt '*' sysctl.get net.ipv4.ip_forward
     """
     _sysctl = "{}".format(_which("sysctl"))
-    cmd = [_sysctl, "-n", name]
+    cmd = [_sysctl, "-n", _resolve_name(name)]
     out = __salt__["cmd.run"](cmd, python_shell=False)
     return out
 
@@ -134,10 +166,11 @@ def assign(name, value):
         salt '*' sysctl.assign net.ipv4.ip_forward 1
     """
     value = str(value)
+    name = _resolve_name(name)
 
     tran_tab = name.translate("".maketrans("./", "/."))
 
-    sysctl_file = f"/proc/sys/{tran_tab}"
+    sysctl_file = os.path.join(PROC_SYS, tran_tab)
     if not os.path.exists(sysctl_file):
         raise CommandExecutionError(f"sysctl {name} does not exist")
 
@@ -189,6 +222,8 @@ def persist(name, value, config=None):
     """
     if config is None:
         config = default_config()
+    given_name = name
+    name = _resolve_name(name)
     edited = False
     # If the sysctl.conf is not present, add it
     if not os.path.isfile(config):
@@ -227,10 +262,10 @@ def persist(name, value, config=None):
             nlines.append(line)
             continue
 
-        if name == comps[0]:
+        if comps[0] in (name, given_name):
             # This is the line to edit
             sanitized_value = _sanitize_sysctl_value(value)
-            if _sanitize_sysctl_value(comps[1]) == sanitized_value:
+            if comps[0] == name and _sanitize_sysctl_value(comps[1]) == sanitized_value:
                 # It is correct in the config, check if it is correct in /proc
                 if _sanitize_sysctl_value(get(name)) != sanitized_value:
                     assign(name, value)
