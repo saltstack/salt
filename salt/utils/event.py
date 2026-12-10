@@ -275,26 +275,11 @@ class SaltEvent:
 
     # pylint: disable=W1701
     def __del__(self):
-        # On this LTS branch ``__del__`` both surfaces the leak via
-        # ``warn_until_close`` (loud WARNING-level log record and
-        # ``ResourceWarning``) AND falls back to calling ``destroy()`` as
-        # a safety net, so callers that historically relied on GC-time
-        # cleanup (e.g. sseape's fire-and-forget
-        # ``get_master_event(...).fire_event(...)`` pattern) do not
-        # silently leak one ``master_event_pull.ipc`` (and, for
-        # ``listen=True``, one ``master_event_pub.ipc``) socket per
-        # instance.
-        #
-        # The companion change on ``master`` (Potassium) drops the
-        # ``destroy()`` fallback and requires callers to use a context
-        # manager or explicit ``destroy()``; the loud warning here is the
-        # migration signal for that change.
-        #
-        # Python's ``__del__`` runs during GC (may be delayed, may skip
-        # on reference cycles) and during interpreter shutdown (when the
-        # world is already tearing down and closing sockets can raise
-        # from a partially-freed C extension).  Everything below is
-        # guarded so a finalizer never propagates an exception.
+        # ``__del__`` runs at GC / interpreter shutdown and can't safely
+        # close sockets from a partially-freed C extension.  Emit a
+        # ``ResourceWarning`` (routed through the Salt logger so it
+        # survives Python's default filter) so callers that skipped
+        # ``destroy()`` / context-manager surface loudly.
         try:
             unclosed = (
                 getattr(self, "subscriber", None) is not None
@@ -310,11 +295,6 @@ class SaltEvent:
             source=self,
             log=log,
         )
-        try:
-            self.destroy()
-        except Exception:  # pylint: disable=broad-except
-            # Finalizer must never raise.
-            pass
 
     # pylint: enable=W1701
 

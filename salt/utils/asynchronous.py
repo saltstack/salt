@@ -488,35 +488,19 @@ class SyncWrapper:
 
     # pylint: disable=W1701
     def __del__(self):
-        # On this LTS branch ``__del__`` both surfaces the leak via
-        # ``warn_until_close`` (loud WARNING-level log record and
-        # ``ResourceWarning``) AND falls back to calling ``close()`` as
-        # a safety net, so callers that historically relied on GC-time
-        # cleanup do not silently leak a whole ``asyncio`` event loop,
-        # its tornado IOLoop, and the ZMQ context / socketpairs backing
-        # the wrapped async object (typically ``AsyncReqChannel``,
-        # ``AsyncPubChannel`` or ``AsyncEventPublisher``).
-        #
-        # Motivation: ``SyncWrapper``-owned asyncio loops are the
-        # dominant leak surface on the minion under sustained
-        # ``saltutil.refresh_pillar`` / re-auth churn -- each abandoned
-        # wrapper holds a whole IOLoop, its ZMQ context, and the two
-        # socketpairs backing the master REQ channel.  Observed ~451
-        # leaked socketpairs (~902 fds) per minion, tripping the
-        # 1024-file ulimit critical threshold and the minion's own
-        # sock-throttle logic.
-        #
-        # The companion change on ``master`` (Potassium) drops the
-        # ``close()`` fallback and requires callers to use a context
-        # manager or explicit ``close()``; the loud warning here is the
-        # migration signal for that change.
-        #
-        # Python's ``__del__`` runs during GC (may be delayed, may skip
-        # on reference cycles) and during interpreter shutdown (when the
-        # world is already tearing down and touching a tornado/asyncio
-        # loop can raise from a partially-freed C extension).  The
-        # ``close()`` call chain below is guarded so a finalizer never
-        # propagates an exception.
+        # Deliberately do NOT close the wrapped ``obj`` / io_loop /
+        # asyncio_loop from ``__del__``.  ``__del__`` fires during GC
+        # (may be arbitrarily delayed, may skip on reference cycles)
+        # and during interpreter shutdown, when the world is already
+        # tearing down and touching a tornado/asyncio loop can raise
+        # from a partially-freed C extension.  Instead, emit a
+        # ``ResourceWarning`` (routed through the Salt logger so it
+        # survives Python's default ``ResourceWarning`` filter) so
+        # callers that missed ``close()`` / context-manager surface
+        # loudly in tests / sentry / log aggregators.  ``master`` does
+        # NOT fall back to ``self.close()`` here -- callers MUST use a
+        # context manager or explicit ``close()``.  The WARNING-level
+        # log record is the migration signal.
         #
         # Use ``self.__dict__.get(...)`` rather than ``getattr()`` for the
         # attribute probes below: ``SyncWrapper.__getattr__`` delegates
@@ -551,15 +535,5 @@ class SyncWrapper:
             source=self,
             log=log,
         )
-        try:
-            self.close()
-        except Exception:  # pylint: disable=broad-except
-            # Finalizer must never raise.  ``close()`` is itself heavily
-            # guarded at each step (see the try/except-pass around every
-            # ``run_until_complete`` / ``io_loop.close`` call) so we do
-            # not expect to reach this outer handler in normal flow --
-            # it is a last resort for partially-freed C extensions
-            # during interpreter shutdown.
-            pass
 
     # pylint: enable=W1701
