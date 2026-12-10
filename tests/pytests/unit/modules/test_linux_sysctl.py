@@ -534,3 +534,96 @@ def test_persist_value_with_tabs_new_file(tmp_path):
 kernel.core_pattern = |/usr/share/kdump-tools/dump-core	%p	%s	%t	%e
 """
     )
+
+
+@pytest.fixture
+def proc_sys(tmp_path):
+    """
+    A /proc/sys tree with a network interface which has a dot in its name
+    """
+    root = tmp_path / "proc_sys"
+    for iface in ("eth0", "flannel.1"):
+        path = root / "net" / "ipv4" / "conf" / iface
+        path.mkdir(parents=True)
+        path.joinpath("forwarding").write_text("0\n")
+    with patch.object(linux_sysctl, "PROC_SYS", str(root)), patch(
+        "salt.utils.path.which", MagicMock(return_value="/usr/sbin/sysctl")
+    ):
+        yield root
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("net.ipv4.conf.eth0.forwarding", "net.ipv4.conf.eth0.forwarding"),
+        ("net.ipv4.conf.flannel.1.forwarding", "net.ipv4.conf.flannel/1.forwarding"),
+        ("net.ipv4.conf.flannel/1.forwarding", "net.ipv4.conf.flannel/1.forwarding"),
+        ("net.ipv4.conf.missing.1.forwarding", "net.ipv4.conf.missing.1.forwarding"),
+        ("net..forwarding", "net..forwarding"),
+    ],
+)
+def test_resolve_name(proc_sys, name, expected):
+    """
+    Tests that dots which are part of a file name are written as slashes
+    """
+    assert linux_sysctl._resolve_name(name) == expected
+
+
+def test_resolve_name_ambiguous(proc_sys):
+    """
+    Tests that a name which matches more than one file is left alone
+    """
+    for path in ("a.b/c.d", "a/b.c.d"):
+        path = proc_sys / path
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("0\n")
+    assert linux_sysctl._resolve_name("a.b.c.d") == "a.b.c.d"
+
+
+def test_get_dot_in_interface_name(proc_sys):
+    """
+    Tests get for an interface which has a dot in its name
+    """
+    mock_cmd = MagicMock(return_value="0")
+    with patch.dict(linux_sysctl.__salt__, {"cmd.run": mock_cmd}):
+        assert linux_sysctl.get("net.ipv4.conf.flannel.1.forwarding") == "0"
+    mock_cmd.assert_called_once_with(
+        ["/usr/sbin/sysctl", "-n", "net.ipv4.conf.flannel/1.forwarding"],
+        python_shell=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        "",
+        "net.ipv4.conf.flannel.1.forwarding = 1\n",
+        "net.ipv4.conf.flannel/1.forwarding = 0\n",
+    ],
+)
+def test_persist_dot_in_interface_name(proc_sys, tmp_path, existing):
+    """
+    Tests that the name written to the config file is one sysctl can load
+    """
+    config = tmp_path / "sysctl.conf"
+    config.write_text(existing)
+    mock_cmd = MagicMock(
+        return_value={
+            "pid": 1337,
+            "retcode": 0,
+            "stderr": "",
+            "stdout": "net.ipv4.conf.flannel/1.forwarding = 1",
+        }
+    )
+    with patch.dict(linux_sysctl.__salt__, {"cmd.run_all": mock_cmd}):
+        assert (
+            linux_sysctl.persist(
+                "net.ipv4.conf.flannel.1.forwarding", 1, config=str(config)
+            )
+            == "Updated"
+        )
+    mock_cmd.assert_called_once_with(
+        ["/usr/sbin/sysctl", "-w", "net.ipv4.conf.flannel/1.forwarding=1"],
+        python_shell=False,
+    )
+    assert config.read_text() == "net.ipv4.conf.flannel/1.forwarding = 1\n"
