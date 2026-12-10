@@ -56,7 +56,9 @@ def ext_pillar(minion_id, pillar, pillar_name=None):
     ckminions = None
     for nodegroup_name in all_nodegroups.keys():
         ckminions = ckminions or CkMinions.factory(__opts__)
-        _res = ckminions.check_minions(all_nodegroups[nodegroup_name], "compound")
+        # Match by nodegroup name so that list-style definitions are expanded
+        # the same way as ``salt -N`` targeting does.
+        _res = ckminions.check_minions(nodegroup_name, "nodegroup")
         match = _res["minions"]
 
         if minion_id in match:
