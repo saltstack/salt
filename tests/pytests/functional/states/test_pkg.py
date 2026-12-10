@@ -34,6 +34,11 @@ def refresh_db(grains, modules):
 
     if salt.utils.platform.is_windows():
         modules.winrepo.update_git_repos()
+        # salt-winrepo-ng formulas often index only AMD64/x86. On ARM64 those
+        # Jinja lookups raise; soft-fail so packages that do compile still work.
+        if grains.get("cpuarch") == "ARM64":
+            modules.pkg.refresh_db(failhard=False)
+            return
 
     modules.pkg.refresh_db()
 
@@ -62,7 +67,10 @@ def refresh_keys(grains, modules):
 def PKG_TARGETS(grains):
     _PKG_TARGETS = ["figlet", "sl"]
     if grains["os"] == "Windows":
-        _PKG_TARGETS = ["npp_x64", "putty"]
+        if grains.get("cpuarch") == "ARM64":
+            _PKG_TARGETS = ["npp_arm64", "putty"]
+        else:
+            _PKG_TARGETS = ["npp_x64", "putty"]
     elif grains["os"] == "Amazon":
         if grains["osfinger"] == "Amazon Linux-2023":
             _PKG_TARGETS = ["lynx", "gnuplot-minimal"]
@@ -119,6 +127,9 @@ def PKG_32_TARGETS(grains):
             else:
                 _PKG_32_TARGETS.append("xz-devel.i686")
     elif grains["os"] == "Windows":
+        if grains.get("cpuarch") == "ARM64":
+            # No native 32-bit winrepo installers expected on Windows ARM64.
+            pytest.skip("No 32 bit packages have been specified for testing")
         # Prefer putty first: 32-bit ``npp`` winrepo metadata and uninstall
         # registry cleanup have been flaky on Windows Server 2022/2025 CI,
         # causing pkg.removed / latest_version to disagree with reality.
@@ -1167,10 +1178,11 @@ def test_pkg_removed_with_version_multiple(install_7zip, modules, states):
 
 
 @pytest.mark.skip_unless_on_windows()
-def test_pkg_latest_test_true(states, modules, state_tree, pkg_def_contents):
+def test_pkg_latest_test_true(states, modules, state_tree, pkg_def_contents, grains):
     repo_dir = state_tree / "winrepo_ng"
     with pytest.helpers.temp_file("my-software.sls", pkg_def_contents, repo_dir):
-        modules.pkg.refresh_db()
+        # Soft-fail on ARM64: other winrepo formulas still KeyError on cpuarch.
+        modules.pkg.refresh_db(failhard=grains.get("cpuarch") != "ARM64")
     assert len(modules.pkg.get_package_info("my-software")) == 2
     result = states.pkg.latest("my-software", test=True)
     expected = {"my-software": {"new": "1.0.2", "old": ""}}

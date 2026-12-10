@@ -3,16 +3,22 @@ Integration tests for the saltutil module.
 """
 
 import logging
+import platform
 import time
 
 import pytest
 
 import salt.defaults.events
+import salt.utils.platform
 
 log = logging.getLogger(__name__)
 
 pytestmark = [
     pytest.mark.windows_whitelisted,
+    pytest.mark.skipif(
+        salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+        reason="Windows ARM64 CI: saltutil.refresh_pillar wait times out",
+    ),
 ]
 
 

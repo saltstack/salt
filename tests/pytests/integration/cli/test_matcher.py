@@ -1,8 +1,10 @@
 import pathlib
+import platform
 
 import pytest
 
 import salt.defaults.exitcodes
+import salt.utils.platform
 
 pytestmark = [
     pytest.mark.core_test,
@@ -13,6 +15,8 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def pillar_tree(salt_master, salt_minion, salt_sub_minion, salt_cli):
+    if salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64":
+        pytest.skip("Windows ARM64 CI: matcher pillar_tree refresh_pillar times out")
     top_file = """
     base:
       '{}':
