@@ -1197,6 +1197,24 @@ class MinionBase:
             self.connected = False
             return (None, None)
 
+        # Capture the master we were previously connected to BEFORE any
+        # shuffling.  Used below to narrow the failover-reconnect
+        # ``auth.invalidate()`` call: only invalidate when we are
+        # switching to a DIFFERENT master.  A same-master reconnect
+        # (brief network blip, iface flap) should preserve cached
+        # creds because the master's session key has not rotated --
+        # invalidating there forces a wasteful full sign-in and
+        # allocates ~5-7 MB of fresh working set per minion, which
+        # shows up as spurious drift in short-fault tests like
+        # ``test_orch_restart_docker_bridge_iface_down`` (CI
+        # 48421255311 mm-hothot-fast, 5608 KB drift during the
+        # reprobe on the fix's first CI appearance).
+        _prev_connected_master = (
+            opts.get("master")
+            if failed and isinstance(opts.get("master"), str)
+            else None
+        )
+
         # Run masters discovery over SSDP. This may modify the whole configuration,
         # depending of the networking and sets of masters.
         self._discover_masters()
@@ -1434,9 +1452,10 @@ class MinionBase:
                     pub_channel = salt.channel.client.AsyncPubChannel.factory(
                         opts, **factory_kwargs
                     )
-                    if failed:
-                        # Force a fresh sign-in on every failover
-                        # reconnect.  The new master's ``AsyncAuth``
+                    if failed and master != _prev_connected_master:
+                        # Force a fresh sign-in on failover reconnect
+                        # to a DIFFERENT master than the one we just
+                        # lost.  The new master's ``AsyncAuth``
                         # singleton may hold a stale ``creds_map``
                         # entry from an earlier auth lifetime (prior
                         # failover away from this master, or the
@@ -1454,6 +1473,17 @@ class MinionBase:
                         # refreshing auth.  See
                         # ``agents/reports/cluster-creds-map-fix/design.md``
                         # for the end-to-end trace.
+                        #
+                        # Same-master reconnect (``master ==
+                        # _prev_connected_master``) is intentionally
+                        # NOT invalidated: the master's session key
+                        # has not rotated across a brief disconnect,
+                        # so the cached crypticle is still valid.
+                        # Invalidating there wastes a full sign-in and
+                        # inflates fault-recovery working set.  CI
+                        # 48421255311 mm-hothot-fast tripped on this
+                        # for ``test_orch_restart_docker_bridge_iface_down``
+                        # (5608 KB drift during reprobe).
                         pub_channel.auth.invalidate()
                     try:
                         await pub_channel.connect()
