@@ -76,6 +76,22 @@ class SSHState(salt.state.State):
         )
         self.rend = salt.loader.render(self.opts, self.functions)
 
+    def _reconcile_watch_req(self, low):
+        """
+        Do not downgrade ``watch`` requisites on the salt-ssh master.
+
+        ``State._reconcile_watch_req`` rewrites ``watch`` to ``require``
+        when ``<state>.mod_watch`` is missing from ``self.states``.  Under
+        salt-ssh, ``self.states`` is populated from the master's execution
+        modules (see :meth:`load_modules`), which answers for the wrong
+        machine: the chunks are executed on the ssh target, where
+        ``state.pkg`` calls ``order_chunks`` again and applies the same
+        fallback against the target's own states loader.  Downgrading
+        here would silently turn ``watch`` into ``require`` whenever the
+        master lacks a module the target provides -- e.g. ``service`` on
+        a salt-ssh host without systemd.
+        """
+
     def _gather_pillar(self):
         """
         The opts used during pillar rendering should contain the master

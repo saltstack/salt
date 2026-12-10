@@ -301,6 +301,96 @@ def test_sshstate_load_modules_sets_trusted_functions(opts, tmp_path):
     )
 
 
+def test_sshstate_order_chunks_keeps_watch_when_master_lacks_state_module(
+    opts, tmp_path
+):
+    """
+    Regression test for #71048.
+
+    ``SSHState`` compiles the lowstate on the master, but the chunks are
+    executed on the ssh target by ``state.pkg``, which calls
+    ``order_chunks`` again against the target's own states loader.  The
+    ``watch`` -> ``require`` downgrade in ``_reconcile_watch_req`` must
+    therefore not run against the master's states loader: a salt-ssh host
+    without a service execution module (e.g. no systemd) has no
+    ``service.mod_watch`` even when the target does, and silently
+    rewriting ``watch`` to ``require`` meant the watched service was
+    never restarted.
+    """
+    import salt.client.ssh.state as ssh_state
+
+    master_cachedir = str(tmp_path / "master_cache")
+
+    opts["cachedir"] = master_cachedir
+    opts["grains"] = {}
+    opts["pillar"] = {}
+    opts["id"] = "saltsshtest"
+    opts["file_client"] = "local"
+
+    master_fsclient = MagicMock()
+    master_fsclient.opts = {"cachedir": master_cachedir}
+
+    wrapper = MagicMock()
+    wrapper.fsclient = master_fsclient
+
+    # The master-side states loader has no ``service`` state module, as on
+    # a salt-ssh host where no service execution module could be loaded.
+    with patch("salt.fileclient.get_file_client", return_value=MagicMock()), patch(
+        "salt.loader.grains", return_value={}
+    ), patch("salt.loader.utils", return_value={}), patch(
+        "salt.loader.serializers", return_value={}
+    ), patch(
+        "salt.loader.minion_mods", return_value={}
+    ), patch(
+        "salt.loader.states", return_value={}
+    ), patch(
+        "salt.loader.render", return_value={}
+    ):
+        state = ssh_state.SSHState(
+            opts,
+            wrapper=wrapper,
+            initial_pillar={"_initial": True},
+        )
+
+    assert "service.mod_watch" not in state.states
+
+    chunks = [
+        {
+            "state": "file",
+            "fun": "managed",
+            "name": "/etc/webserver.conf",
+            "__id__": "/etc/webserver.conf",
+            "__sls__": "web",
+            "__env__": "base",
+            "order": 10000,
+        },
+        {
+            "state": "service",
+            "fun": "running",
+            "name": "webserver",
+            "__id__": "webserver",
+            "__sls__": "web",
+            "__env__": "base",
+            "watch": [{"file": "/etc/webserver.conf"}],
+            "order": 10001,
+        },
+    ]
+    ordered, errors = state.order_chunks(chunks)
+
+    assert errors == []
+    service_chunk = next(c for c in ordered if c["state"] == "service")
+    assert "watch" in service_chunk, (
+        "SSHState must not rewrite watch to require based on the master's "
+        "states loader; the ssh target reconciles requisites against its "
+        "own loader when state.pkg calls order_chunks."
+    )
+    assert "require" not in service_chunk
+    # The watch requisite still orders the watched state after its target.
+    assert ordered.index(service_chunk) > next(
+        i for i, c in enumerate(ordered) if c["state"] == "file"
+    )
+
+
 def test_single_opts(opts, target, mock_bin_paths):
     """Sanity check for ssh.Single options"""
 
