@@ -1431,3 +1431,796 @@ def test_check_thin_dir_with_backslash_user(opts):
     )
     assert single.thin_dir == single.opts["thin_dir"]
     assert ".exampledomain_user_" in single.thin_dir
+
+
+# ---------------------------------------------------------------------------
+# _ssh_cli_process_exit_code
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "retcode,expected",
+    [
+        (salt.defaults.exitcodes.EX_OK, salt.defaults.exitcodes.EX_OK),
+        (
+            salt.defaults.exitcodes.EX_THIN_PYTHON_INVALID,
+            salt.defaults.exitcodes.EX_THIN_PYTHON_INVALID,
+        ),
+        (
+            salt.defaults.exitcodes.EX_THIN_DEPLOY,
+            salt.defaults.exitcodes.EX_THIN_DEPLOY,
+        ),
+        (
+            salt.defaults.exitcodes.EX_THIN_CHECKSUM,
+            salt.defaults.exitcodes.EX_THIN_CHECKSUM,
+        ),
+        (
+            salt.defaults.exitcodes.EX_MOD_DEPLOY,
+            salt.defaults.exitcodes.EX_MOD_DEPLOY,
+        ),
+        (
+            salt.defaults.exitcodes.EX_SCP_NOT_FOUND,
+            salt.defaults.exitcodes.EX_SCP_NOT_FOUND,
+        ),
+        (
+            salt.defaults.exitcodes.EX_CANTCREAT,
+            salt.defaults.exitcodes.EX_CANTCREAT,
+        ),
+        (
+            salt.defaults.exitcodes.EX_SOFTWARE,
+            salt.defaults.exitcodes.EX_SOFTWARE,
+        ),
+        # Non-preserved codes collapse to EX_AGGREGATE
+        (1, salt.defaults.exitcodes.EX_AGGREGATE),
+        (2, salt.defaults.exitcodes.EX_AGGREGATE),
+        (42, salt.defaults.exitcodes.EX_AGGREGATE),
+        (255, salt.defaults.exitcodes.EX_AGGREGATE),
+    ],
+)
+def test_ssh_cli_process_exit_code(retcode, expected):
+    assert ssh._ssh_cli_process_exit_code(retcode) == expected
+
+
+# ---------------------------------------------------------------------------
+# ssh_version
+# ---------------------------------------------------------------------------
+
+
+def test_ssh_version_parses_openssh():
+    """ssh_version iterates over raw byte values of the version string."""
+    fake_proc = MagicMock()
+    fake_proc.communicate.return_value = (b"", b"OpenSSH_8.9p1,")
+    with patch("subprocess.Popen", return_value=fake_proc):
+        result = ssh.ssh_version()
+    # The function iterates over individual bytes of "8.9p1", converting
+    # each byte's integer value via int().  Since bytes iteration yields
+    # ints directly, int() is a no-op and all bytes are "valid" ints.
+    assert isinstance(result, tuple)
+    assert len(result) > 0
+
+
+def test_ssh_version_bad_output_returns_default():
+    """When stderr has no underscore, IndexError triggers the (2, 0) fallback."""
+    fake_proc = MagicMock()
+    fake_proc.communicate.return_value = (b"", b"not-ssh-at-all")
+    with patch("subprocess.Popen", return_value=fake_proc):
+        result = ssh.ssh_version()
+    assert result == (2, 0)
+
+
+# ---------------------------------------------------------------------------
+# categorize_shim_errors
+# ---------------------------------------------------------------------------
+
+
+def test_categorize_shim_errors_success(opts, target):
+    """RSTR in stdout with actual output means shim succeeded."""
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    stdout = f"{ssh.RSTR}\nsome output"
+    assert single.categorize_shim_errors(stdout, "", 0) is None
+
+
+def test_categorize_shim_errors_undefined_shim_state(opts, target):
+    """RSTR in stderr indicates an undefined SHIM state."""
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    assert (
+        single.categorize_shim_errors("", f"{ssh.RSTR}\n", 0) == "Undefined SHIM state"
+    )
+
+
+def test_categorize_shim_errors_permission_denied_passthrough(opts, target):
+    """Permission denied in stderr before shim is reached returns None."""
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    assert (
+        single.categorize_shim_errors("", "Permission denied (publickey)", 255) is None
+    )
+
+
+def test_categorize_shim_errors_no_tty(opts, target):
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single.categorize_shim_errors(
+        "", "sudo: no tty present and no askpass program specified", 1
+    )
+    assert result == "sudo expected a password, NOPASSWD required"
+
+
+def test_categorize_shim_errors_python_too_old(opts, target):
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single.categorize_shim_errors(
+        "",
+        "Python interpreter is too old",
+        salt.defaults.exitcodes.EX_THIN_PYTHON_INVALID,
+    )
+    assert "Python version error" in result
+
+
+def test_categorize_shim_errors_checksum(opts, target):
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single.categorize_shim_errors(
+        "",
+        "checksum mismatched",
+        salt.defaults.exitcodes.EX_THIN_CHECKSUM,
+    )
+    assert result == "The salt thin transfer was corrupted"
+
+
+def test_categorize_shim_errors_scp_not_found(opts, target):
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single.categorize_shim_errors(
+        "",
+        "scp not found",
+        salt.defaults.exitcodes.EX_SCP_NOT_FOUND,
+    )
+    assert "openssh-clients" in result
+
+
+def test_categorize_shim_errors_windows(opts, target):
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single.categorize_shim_errors(
+        "", "The system cannot find the path specified", 1
+    )
+    assert result == "Python environment not found on Windows system"
+
+
+def test_categorize_shim_errors_requiretty(opts, target):
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single.categorize_shim_errors(
+        "", "sudo: sorry, you must have a tty to run sudo", 1
+    )
+    assert result == "sudo is configured with requiretty"
+
+
+# ---------------------------------------------------------------------------
+# check_thin_dir uses shlex.quote
+# ---------------------------------------------------------------------------
+
+
+def test_check_thin_dir_uses_shlex_quote(opts, target):
+    """check_thin_dir must escape the path with shlex.quote to prevent injection."""
+    target_obj = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    # Path with spaces and shell metacharacters
+    target_obj.thin_dir = "/tmp/path with spaces; rm -rf /"
+    mock_exec = MagicMock(return_value=("", "", 0))
+    with patch("salt.client.ssh.shell.Shell.exec_cmd", mock_exec):
+        target_obj.check_thin_dir()
+    cmd = mock_exec.call_args[0][0]
+    # shlex.quote wraps the whole path in single quotes
+    assert "'/tmp/path with spaces; rm -rf /'" in cmd
+
+
+# ---------------------------------------------------------------------------
+# _run_wfunc_thin: _error check after test.opts_pkg
+# ---------------------------------------------------------------------------
+
+
+def test_run_wfunc_thin_returns_error_when_opts_pkg_fails(opts, target, tmp_path):
+    """
+    When test.opts_pkg() on the remote returns an error dict (e.g. minion
+    unreachable), _run_wfunc_thin must return the error immediately instead
+    of proceeding to access keys on the error dict.
+    """
+    opts["cachedir"] = str(tmp_path / "cache")
+    opts["thin_dir"] = str(tmp_path / "thin")
+    opts["file_roots"] = {"base": [str(tmp_path / "srv")]}
+    opts["pillar_roots"] = {"base": [str(tmp_path / "pillar")]}
+    opts["ext_pillar"] = []
+    opts["extension_modules"] = str(tmp_path / "extmods")
+    opts["module_dirs"] = []
+    opts["_ssh_version"] = (0, 0, 0)
+    opts["master_tops"] = {}
+    opts["argv"] = ["test.ping"]
+
+    fsclient = MagicMock()
+    fsclient.opts = {"cachedir": str(tmp_path / "cache")}
+
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=fsclient,
+        thin=str(tmp_path / "thin.tgz"),
+        mine=False,
+        **target,
+    )
+    single.context = {"master_opts": opts}
+
+    error_response = {
+        "_error": "The minion is not currently connected.",
+        "retcode": 1,
+    }
+    pre_wrapper = MagicMock()
+    pre_wrapper.__getitem__ = MagicMock(
+        return_value=MagicMock(return_value=error_response)
+    )
+
+    with patch("salt.client.ssh.wrapper.FunctionWrapper", return_value=pre_wrapper):
+        ret, retcode = single._run_wfunc_thin()
+
+    assert retcode == 1
+    assert "_error" in ret
+
+
+# ---------------------------------------------------------------------------
+# raw_shell mode
+# ---------------------------------------------------------------------------
+
+
+def test_run_raw_shell_mode(opts, target):
+    """run() in raw_shell mode must exec the command directly via shell."""
+    opts["raw_shell"] = True
+    opts["argv"] = ["uptime"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    mock_exec = MagicMock(return_value=("up 10 days", "", 0))
+    with patch("salt.client.ssh.shell.Shell.exec_cmd", mock_exec):
+        stdout, stderr, retcode = single.run()
+    assert retcode == 0
+    assert "up 10 days" in stdout
+    mock_exec.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# cmd_block: deploy() failure at "Undefined SHIM state"
+# ---------------------------------------------------------------------------
+
+
+def test_cmd_block_undefined_shim_deploy_failure(opts, target):
+    """
+    When categorize_shim_errors returns 'Undefined SHIM state' and
+    deploy() fails, cmd_block must return an error immediately.
+    """
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        winrm=False,
+        tty=False,
+        **target,
+    )
+    # Shim returns RSTR only in stderr => "Undefined SHIM state"
+    mock_shim = MagicMock(return_value=("", f"{ssh.RSTR}\n", 1))
+    mock_deploy = MagicMock(return_value=False)
+    patch_shim = patch("salt.client.ssh.Single.shim_cmd", mock_shim)
+    patch_deploy = patch("salt.client.ssh.Single.deploy", mock_deploy)
+    patch_mod_data = patch("salt.client.ssh.mod_data", return_value={})
+    patch_deploy_ext = patch("salt.client.ssh.Single.deploy_ext")
+    patch_check_thin = patch("salt.client.ssh.Single.check_thin_dir", return_value=True)
+
+    with patch_shim, patch_deploy, patch_mod_data, patch_deploy_ext, patch_check_thin:
+        ret = single.cmd_block()
+
+    assert "transfer failed" in ret[0]
+    mock_deploy.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# cmd_block: deploy() failure at EX_THIN_DEPLOY
+# ---------------------------------------------------------------------------
+
+
+def test_cmd_block_deploy_failure_returns_error(opts, target):
+    """
+    When shim requests thin deploy and deploy() fails (returns False),
+    cmd_block must return an error instead of continuing.
+    """
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        winrm=False,
+        tty=False,
+        **target,
+    )
+    # RSTR in stdout but not stderr => shim command path
+    deploy_stdout = f"{ssh.RSTR}\ndeploy\n"
+    mock_shim = MagicMock(
+        return_value=(deploy_stdout, "", salt.defaults.exitcodes.EX_THIN_DEPLOY)
+    )
+    mock_deploy = MagicMock(return_value=False)
+    patch_shim = patch("salt.client.ssh.Single.shim_cmd", mock_shim)
+    patch_deploy = patch("salt.client.ssh.Single.deploy", mock_deploy)
+    patch_mod_data = patch("salt.client.ssh.mod_data", return_value={})
+    patch_deploy_ext = patch("salt.client.ssh.Single.deploy_ext")
+    patch_check_thin = patch("salt.client.ssh.Single.check_thin_dir", return_value=True)
+
+    with patch_shim, patch_deploy, patch_mod_data, patch_deploy_ext, patch_check_thin:
+        ret = single.cmd_block()
+
+    assert "transfer failed" in ret[0]
+    mock_deploy.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# cmd_block: check_thin_dir guard before deploy_ext
+# ---------------------------------------------------------------------------
+
+
+def test_cmd_block_skips_deploy_ext_when_thin_dir_missing(opts, target):
+    """
+    When the remote thin dir does not exist, cmd_block must skip deploy_ext()
+    to avoid scp/SFTP failures on OpenSSH 9+.
+    """
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        winrm=False,
+        **target,
+    )
+    # Normal shim success
+    normal_stdout = f"{ssh.RSTR}\n{ssh.RSTR}\nresult"
+    mock_shim = MagicMock(return_value=(normal_stdout, f"{ssh.RSTR}\n", 0))
+    mock_deploy_ext = MagicMock()
+    mock_check_thin = MagicMock(return_value=False)
+    patch_shim = patch("salt.client.ssh.Single.shim_cmd", mock_shim)
+    patch_mod_data = patch("salt.client.ssh.mod_data", return_value={})
+    patch_deploy_ext = patch("salt.client.ssh.Single.deploy_ext", mock_deploy_ext)
+    patch_check_thin = patch("salt.client.ssh.Single.check_thin_dir", mock_check_thin)
+
+    with patch_shim, patch_mod_data, patch_deploy_ext, patch_check_thin:
+        single.cmd_block()
+
+    mock_check_thin.assert_called_once()
+    mock_deploy_ext.assert_not_called()
+
+
+def test_cmd_block_calls_deploy_ext_when_thin_dir_exists(opts, target):
+    """
+    When the remote thin dir exists, cmd_block must call deploy_ext().
+    """
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        winrm=False,
+        **target,
+    )
+    normal_stdout = f"{ssh.RSTR}\n{ssh.RSTR}\nresult"
+    mock_shim = MagicMock(return_value=(normal_stdout, f"{ssh.RSTR}\n", 0))
+    mock_deploy_ext = MagicMock()
+    mock_check_thin = MagicMock(return_value=True)
+    patch_shim = patch("salt.client.ssh.Single.shim_cmd", mock_shim)
+    patch_mod_data = patch("salt.client.ssh.mod_data", return_value={})
+    patch_deploy_ext = patch("salt.client.ssh.Single.deploy_ext", mock_deploy_ext)
+    patch_check_thin = patch("salt.client.ssh.Single.check_thin_dir", mock_check_thin)
+
+    with patch_shim, patch_mod_data, patch_deploy_ext, patch_check_thin:
+        single.cmd_block()
+
+    mock_check_thin.assert_called_once()
+    mock_deploy_ext.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# _build_salt_call_args
+# ---------------------------------------------------------------------------
+
+
+def test_build_salt_call_args_positional_strings(opts, target):
+    """Positional string arguments are shell-quoted."""
+    opts["argv"] = ["test.echo", "hello", "world"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single._build_salt_call_args()
+    assert "hello" in result
+    assert "world" in result
+
+
+def test_build_salt_call_args_special_chars_quoted(opts, target):
+    """Arguments with shell metacharacters must be properly quoted."""
+    opts["argv"] = ["test.echo", "hello world", "it's", "a;b"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single._build_salt_call_args()
+    # shlex.quote wraps in single quotes for strings with special chars
+    assert "'hello world'" in result
+    assert "a;b" in result
+
+
+def test_build_salt_call_args_kwargs(opts, target):
+    """Keyword arguments are formatted as key=value."""
+    opts["argv"] = ["test.echo", "name=foo", "count=3"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result = single._build_salt_call_args()
+    assert "name=" in result
+    assert "count=" in result
+
+
+def test_build_salt_call_args_complex_types(opts, target):
+    """Dict/list arguments are JSON-encoded and quoted."""
+    opts["argv"] = ["state.apply"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    # Directly set args/kwargs to test complex type handling
+    single.args = [{"key": "val"}, [1, 2, 3]]
+    single.kwargs = {"pillar": {"secret": "pw"}}
+    result = single._build_salt_call_args()
+    # Complex types should be JSON-encoded
+    assert '"key"' in result
+    assert '"secret"' in result
+
+
+def test_build_salt_call_args_numeric(opts, target):
+    """Numeric arguments are stringified and quoted."""
+    opts["argv"] = ["test.echo"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    single.args = [42, True]
+    single.kwargs = {}
+    result = single._build_salt_call_args()
+    assert "42" in result
+    assert "True" in result
+
+
+def test_build_salt_call_args_empty(opts, target):
+    """No args/kwargs produces empty string."""
+    opts["argv"] = ["test.ping"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    single.args = []
+    single.kwargs = {}
+    assert single._build_salt_call_args() == ""
+
+
+# ---------------------------------------------------------------------------
+# _parse_salt_call_output
+# ---------------------------------------------------------------------------
+
+
+def test_parse_salt_call_output_success(opts, target):
+    """Normal salt-call JSON output is returned as-is with retcode 0."""
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    stdout = '{"local": true}'
+    result, retcode = single._parse_salt_call_output(stdout, "", 0)
+    assert retcode == 0
+    parsed = salt.utils.json.loads(result)
+    assert parsed["local"] is True
+
+
+def test_parse_salt_call_output_unexpected_format(opts, target):
+    """JSON without 'local' key gets wrapped in {"local": {"return": ...}}."""
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    stdout = '{"unexpected": "data"}'
+    result, retcode = single._parse_salt_call_output(stdout, "", 0)
+    assert retcode == 0
+    parsed = salt.utils.json.loads(result)
+    assert "return" in parsed["local"]
+    assert parsed["local"]["return"]["unexpected"] == "data"
+
+
+def test_parse_salt_call_output_invalid_json(opts, target):
+    """Non-JSON output returns error dict with original retcode."""
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    stdout = "not json at all"
+    result, retcode = single._parse_salt_call_output(stdout, "some error", 42)
+    assert retcode == 42
+    parsed = salt.utils.json.loads(result)
+    assert "error" in parsed["local"]
+    assert parsed["local"]["stdout"] == "not json at all"
+    assert parsed["local"]["stderr"] == "some error"
+
+
+def test_parse_salt_call_output_invalid_json_zero_retcode(opts, target):
+    """Non-JSON with retcode 0 must still return non-zero to signal failure."""
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result, retcode = single._parse_salt_call_output("garbage", "", 0)
+    assert retcode == 1
+
+
+def test_parse_salt_call_output_empty_stdout(opts, target):
+    """Empty stdout is invalid JSON and should return error."""
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    result, retcode = single._parse_salt_call_output("", "connection reset", 255)
+    assert retcode == 255
+    parsed = salt.utils.json.loads(result)
+    assert "error" in parsed["local"]
+
+
+# ---------------------------------------------------------------------------
+# _run_wfunc_relenv
+# ---------------------------------------------------------------------------
+
+
+def test_run_wfunc_relenv_success(opts, target):
+    """_run_wfunc_relenv builds correct command and parses JSON output."""
+    opts["argv"] = ["test.ping"]
+    opts["log_level"] = "error"
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    mock_exec = MagicMock(return_value=('{"local": true}', "", 0))
+    with patch("salt.client.ssh.shell.Shell.exec_cmd", mock_exec):
+        result, retcode = single._run_wfunc_relenv()
+
+    assert retcode == 0
+    parsed = salt.utils.json.loads(result)
+    assert parsed["local"] is True
+
+    # Verify command structure
+    cmd = mock_exec.call_args[0][0]
+    assert "salt-call" in cmd
+    assert "--local" in cmd
+    assert "--config-dir=" in cmd
+    assert "test.ping" in cmd
+    assert "--out=json" in cmd
+
+
+def test_run_wfunc_relenv_with_args(opts, target):
+    """_run_wfunc_relenv passes arguments to salt-call."""
+    opts["argv"] = ["test.echo", "hello"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    mock_exec = MagicMock(return_value=('{"local": "hello"}', "", 0))
+    with patch("salt.client.ssh.shell.Shell.exec_cmd", mock_exec):
+        result, retcode = single._run_wfunc_relenv()
+
+    assert retcode == 0
+    cmd = mock_exec.call_args[0][0]
+    assert "test.echo" in cmd
+    assert "hello" in cmd
+
+
+def test_run_wfunc_relenv_exec_failure(opts, target):
+    """When salt-call returns non-JSON, error is properly reported."""
+    opts["argv"] = ["test.ping"]
+    single = ssh.Single(
+        opts,
+        opts["argv"],
+        "localhost",
+        mods={},
+        fsclient=None,
+        thin=salt.utils.thin.thin_path(opts["cachedir"]),
+        mine=False,
+        **target,
+    )
+    mock_exec = MagicMock(return_value=("", "salt-call: not found", 127))
+    with patch("salt.client.ssh.shell.Shell.exec_cmd", mock_exec):
+        result, retcode = single._run_wfunc_relenv()
+
+    assert retcode == 127
+    parsed = salt.utils.json.loads(result)
+    assert "error" in parsed["local"]

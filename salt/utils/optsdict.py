@@ -675,6 +675,29 @@ class OptsDict(dict):
                 # Key is in parent/base only - mask it
                 self._local[key] = _DELETED
 
+    @staticmethod
+    def _plain_value(value):
+        """
+        Unwrap proxy and OptsDict values to plain dicts/lists.
+
+        This is used when syncing the underlying dict for C-level consumers
+        (json.dumps, msgpack, etc.) so they never encounter proxy or OptsDict
+        objects that could expose parent-chain references and trigger circular
+        reference errors during serialization.
+        """
+        if isinstance(value, DictProxy):
+            target = object.__getattribute__(value, "_target")
+            # target itself may be a DictProxy (nested) or an OrderedDict.
+            # Recurse to unwrap fully, then preserve the concrete dict type.
+            if isinstance(target, DictProxy):
+                return OptsDict._plain_value(target)
+            return type(target)(target)
+        if isinstance(value, OptsDict):
+            return value.to_dict()
+        if isinstance(value, ListProxy):
+            return list(object.__getattribute__(value, "_target"))
+        return value
+
     def __iter__(self):
         """Iterate over all keys (local + parent chain + base), excluding deleted keys.
 
@@ -695,8 +718,10 @@ class OptsDict(dict):
             for key in self._get_all_keys():
                 try:
                     value = self[key]
-                    # Skip deleted keys (will raise KeyError)
-                    items[key] = value
+                    # Unwrap proxies/OptsDict so C-level consumers (json.dumps)
+                    # never see proxy objects with parent-chain refs that could
+                    # cause circular reference errors during serialization.
+                    items[key] = self._plain_value(value)
                 except KeyError:
                     # Key was deleted (sentinel), skip it
                     pass
@@ -1034,18 +1059,37 @@ class OptsDict(dict):
         """
         Support for copy.deepcopy().
 
-        Uses copy-on-write by creating a child OptsDict instead of deep copying.
-        This provides the same isolation semantics as deepcopy while being much
-        more memory efficient. When the copied OptsDict is modified, only the
-        modified keys are copied, not the entire dict.
+        Creates a truly independent OptsDict with no parent reference.
+        This is essential to avoid circular references when the copy ends up
+        being stored inside the original's data (e.g., ext_pillar returning
+        __opts__ into pillar data, which is then visible via opts['pillar']).
+
+        For memory-efficient copy-on-write copies that maintain a parent link,
+        use safe_opts_copy() or OptsDict.from_parent() instead.
         """
-        # Use copy-on-write by creating a child OptsDict
-        # This shares data with parent until mutations occur
-        child = OptsDict.from_parent(self, name=f"{self._name}_deepcopy")
-        # Sync underlying dict to support C-level iteration (e.g., JSON serialization)
-        # This ensures json.dumps() works without needing to call __iter__() first
-        list(child)  # Triggers __iter__() which syncs the underlying dict
-        return child
+        # Register in memo BEFORE recursing to break circular references.
+        # We create an empty shell first, deep-copy the data, then fill it.
+        result = OptsDict(name=f"{self._name}_deepcopy")
+        memo[id(self)] = result
+
+        # Build a flat snapshot of all visible key-value pairs without proxies
+        flat = {}
+        for key in self._get_all_keys():
+            if key in self._local:
+                val = self._local[key]
+                if val is not _DELETED:
+                    flat[key] = val
+            elif self._parent is not None:
+                found, val = self._get_from_parent_chain(key)
+                if found and val is not _DELETED:
+                    flat[key] = val
+            elif key in self._base:
+                flat[key] = self._base[key]
+
+        # Deep copy the flat dict to ensure full independence
+        copied = copy.deepcopy(flat, memo)
+        result._base = copied
+        return result
 
     def __eq__(self, other):
         """
