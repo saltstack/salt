@@ -1,4 +1,6 @@
 from salt.utils.aggregation import Map, Scalar, aggregate
+import pytest
+
 from tests.support.unit import TestCase
 
 
@@ -63,3 +65,10 @@ class TestAggregation(TestCase):
         assert result == {
             "foo": {"bar": ["first", "second"], "another": "value"}
         }, result
+
+    def test_negative_level(self):
+        a = {"foo": {"bar": "first"}}
+        b = {"foo": {"baz": "second"}}
+        for level in (-1, -5):
+            with pytest.raises(ValueError):
+                aggregate(a, b, level=level)
