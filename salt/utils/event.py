@@ -1082,11 +1082,31 @@ class SaltEvent:
                     exc,
                 )
         else:
+            # The publish is scheduled as a bare task; retrieve its
+            # outcome in the done callback so a failed publish is logged
+            # here instead of surfacing as an unhandled "Task exception
+            # was never retrieved" error when the task is GC'd (issue
+            # #71064 -- e.g. ``salt-call`` in pull-only mode, where no
+            # local minion's pull IPC socket exists to publish to).
+            def _publish_done(task):
+                self._publish_tasks.discard(task)
+                # ``close_pull()`` cancels pending tasks; ``exception()``
+                # on a cancelled task re-raises ``CancelledError``.
+                if task.cancelled():
+                    return
+                exc = task.exception()
+                if exc is not None:
+                    log.warning(
+                        "Publisher send failed, dropping event tag=%s: %s",
+                        tag,
+                        exc,
+                    )
+
             task = self.io_loop.create_task(
                 self.pusher.publish(msg, timeout=publish_timeout)
             )
             self._publish_tasks.add(task)
-            task.add_done_callback(self._publish_tasks.discard)
+            task.add_done_callback(_publish_done)
         return True
 
     def fire_master(self, data, tag, timeout=1000):

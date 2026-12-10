@@ -3050,6 +3050,13 @@ class _TCPPubServerPublisher:
             connecting_future.set_exception(
                 ClosingError("Publisher closed before connect completed")
             )
+        elif connecting_future is not None and not connecting_future.cancelled():
+            # A completed future can still carry an exception nobody
+            # consumed -- ``connect()`` only reads ``.exception()`` off a
+            # *previous* future when it is called again.  Retrieve it here
+            # so dropping the future does not surface a "Future exception
+            # was never retrieved" error at GC (issue #71064).
+            connecting_future.exception()
 
         log.debug("Closing %s instance", self.__class__.__name__)
 
