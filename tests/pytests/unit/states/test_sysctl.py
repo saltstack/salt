@@ -216,3 +216,21 @@ def test_updated():
         mock = MagicMock(return_value="Updated")
         with patch.dict(sysctl.__salt__, {"sysctl.persist": mock}):
             assert sysctl.present(name, value) == ret
+
+
+def test_no_change_dot_in_interface_name():
+    """
+    Test sysctl.present in test mode when the configuration file uses a slash
+    for the dot in an interface name
+    """
+    name = "net.ipv4.conf.flannel.1.forwarding"
+    value = "1"
+    comment = f"Sysctl value {name} = {value} is already set"
+    ret = {"name": name, "result": True, "changes": {}, "comment": comment}
+
+    mock_show = MagicMock(return_value={"net.ipv4.conf.flannel/1.forwarding": value})
+    mock_get = MagicMock(return_value=value)
+    with patch.dict(sysctl.__opts__, {"test": True}), patch.dict(
+        sysctl.__salt__, {"sysctl.show": mock_show, "sysctl.get": mock_get}
+    ):
+        assert sysctl.present(name, value) == ret
