@@ -13,9 +13,11 @@ import os.path
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.request
 import zipfile
 from typing import TYPE_CHECKING
 
@@ -35,6 +37,89 @@ PACKAGED_PIP_VERSION = "26.3"
 # urllib3 version overlaid onto them (None when no overlay applies). Reused
 # across all build steps in the same process.
 _DOWNLOADED_PIP_WHEELS: dict[str | None, pathlib.Path] = {}
+
+
+# Upstream patchelf 0.19.3 release binaries, per CPU architecture.  Used
+# only by _override_toolchain_patchelf below; remove once ppbt itself
+# bundles 0.19.3 or newer.
+_PATCHELF_0_19_3_RELEASES = {
+    "x86_64": (
+        "https://github.com/NixOS/patchelf/releases/download/0.19.3/patchelf-0.19.3-x86_64.tar.gz",
+        "38861b171079e440b25ac86483284f690d0ee7921dba98b0c8fe04a9b0a11667",
+    ),
+    "aarch64": (
+        "https://github.com/NixOS/patchelf/releases/download/0.19.3/patchelf-0.19.3-aarch64.tar.gz",
+        "2281dd071995b449b9ce7c53c71d6d56ec3a280ae1cc66b779442abf624f7c10",
+    ),
+}
+
+
+def _override_toolchain_patchelf(
+    ctx: Context, python_bin: pathlib.Path, arch: str
+) -> None:
+    """
+    TEMPORARY VALIDATION HOOK -- do not ship.
+
+    Overwrite the ppbt-bundled ``patchelf`` 0.18.0 inside relenv's
+    toolchain tree with upstream ``patchelf`` 0.19.3.
+
+    ppbt 0.1.8 and 0.2.0 both ship ``patchelf`` 0.18.0, which has a bug
+    (fixed upstream in 0.19.2 via NixOS/patchelf PR #672) where
+    ``--set-rpath`` on ELFs with large symbol tables and a writable
+    ``.dynamic`` produces overlapping LOAD mappings with a misaligned
+    appended PT_LOAD segment.  glibc 2.34+ (Rocky Linux 9, Photon OS 4,
+    Amazon Linux 2) rejects such ELFs at load time with
+    ``ELF load command address/offset not properly aligned``.  pyzmq's
+    ``_zmq.so`` -- bundled libzmq + libsodium, writable ``.dynamic`` from
+    CPython 3.14's sysconfig ``-Wl,-z,relro`` -- triggers it.
+
+    This hook end-to-end validates that patchelf 0.19.3 resolves the
+    failure.  The proper fix is a ``PATCHELF_VERSION`` bump in ppbt;
+    revert this commit once a ppbt release carrying 0.19.3 lands.
+    """
+    buildenv_proc = subprocess.run(
+        [str(python_bin), "-m", "relenv", "buildenv", "--json"],
+        check=True,
+        capture_output=True,
+    )
+    buildenv = json.loads(buildenv_proc.stdout)
+    toolchain_path = pathlib.Path(buildenv["TOOLCHAIN_PATH"])
+    bundled_patchelf = toolchain_path / "bin" / "patchelf"
+    if arch == "x86_64":
+        patchelf_arch = "x86_64"
+    elif arch == "arm64":
+        patchelf_arch = "aarch64"
+    else:
+        ctx.info(
+            f"Skipping patchelf override on unsupported arch={arch}; "
+            f"ppbt-bundled patchelf will be used as-is."
+        )
+        return
+    url, expected_sha256 = _PATCHELF_0_19_3_RELEASES[patchelf_arch]
+    ctx.info(f"Overriding toolchain patchelf at {bundled_patchelf} with {url}")
+    with tempfile.TemporaryDirectory(prefix="salt-patchelf-override-") as tmpdir_str:
+        tmpdir = pathlib.Path(tmpdir_str)
+        archive = tmpdir / "patchelf.tar.gz"
+        urllib.request.urlretrieve(url, str(archive))
+        got_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if got_sha256 != expected_sha256:
+            raise RuntimeError(
+                f"patchelf 0.19.3 archive sha256 mismatch for {patchelf_arch}: "
+                f"expected {expected_sha256}, got {got_sha256}"
+            )
+        with tarfile.open(archive, "r:gz") as tar:
+            tar.extractall(tmpdir, filter="data")
+        new_patchelf = tmpdir / "bin" / "patchelf"
+        if not new_patchelf.exists():
+            raise RuntimeError(f"Extracted patchelf binary not found under {tmpdir}")
+        shutil.copy2(new_patchelf, bundled_patchelf)
+        bundled_patchelf.chmod(0o755)
+    version_proc = subprocess.run(
+        [str(bundled_patchelf), "--version"],
+        check=True,
+        capture_output=True,
+    )
+    ctx.info(f"Toolchain patchelf now reports: {version_proc.stdout.decode().strip()}")
 
 
 def _set_pip_constraint_env(env: dict[str, str]) -> None:
@@ -875,6 +960,10 @@ def onedir_dependencies(
             "install",
             "relenv[toolchain]",
         )
+        # TEMPORARY: see _override_toolchain_patchelf docstring. Validates
+        # the pyzmq _zmq.so load failure on Rocky 9 / Photon 4 / AL2 is
+        # fixed by patchelf 0.19.3. Remove once ppbt ships 0.19.3+.
+        _override_toolchain_patchelf(ctx, python_bin, arch)
 
     version_info = ctx.run(
         str(python_bin),
