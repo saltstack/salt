@@ -1518,14 +1518,20 @@ def test_pub_server_close_falls_back_when_sync_wrapper_close_raises(master_opts)
     assert server.pub_sock is None
 
     # The raising exception must have been logged with a traceback so
-    # operators can see why the fallback path fired.
-    assert (
-        mock_log.error.called
-    ), "Expected log.error to record the SyncWrapper.close failure"
-    _, kwargs = mock_log.error.call_args
-    assert kwargs.get("exc_info") is True, (
-        "log.error must be called with exc_info=True so the traceback "
-        "surfaces alongside the failure message"
+    # operators can see why the fallback path fired.  Accept either
+    # ``log.error(..., exc_info=True)`` or ``log.exception(...)`` --
+    # Python's ``logger.exception`` is exactly ``logger.error`` with
+    # ``exc_info=True`` baked in, so the two are functionally equivalent
+    # for recording the stack alongside the message.  Salt #70998's
+    # drive-by cleanup on tcp.py switched this from the former to the
+    # latter; the test was written against the former.
+    error_logged_with_traceback = mock_log.error.called and (
+        mock_log.error.call_args.kwargs.get("exc_info") is True
+    )
+    exception_logged = mock_log.exception.called
+    assert error_logged_with_traceback or exception_logged, (
+        "Expected log.error(..., exc_info=True) or log.exception(...) "
+        "to record the SyncWrapper.close failure with a traceback"
     )
 
 
