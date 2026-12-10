@@ -9,7 +9,10 @@ aiohttp==3.14.5
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
     #   -r requirements/static/ci/common.txt
+    #   aiohttp-retry
     #   kubernetes
+aiohttp-retry==2.9.1
+    # via kubernetes
 aiosignal==1.4.0
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
@@ -20,6 +23,8 @@ annotated-doc==0.0.4
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   typer
+annotated-types==0.8.0
+    # via pydantic
 apache-libcloud==3.9.1
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
@@ -57,11 +62,11 @@ bcrypt==5.0.0 ; python_full_version >= '3.12'
     #   paramiko
 boto==2.49.0
     # via -r requirements/static/ci/common.txt
-boto3==1.43.25
+boto3==1.44.15
     # via
     #   -r requirements/static/ci/common.txt
     #   moto
-botocore==1.43.25
+botocore==1.44.15
     # via
     #   -r requirements/static/ci/common.txt
     #   boto3
@@ -114,11 +119,11 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   pytest
     #   typer
-croniter==6.2.2 ; sys_platform != 'win32'
+croniter==7.0.0 ; sys_platform != 'win32'
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
-cryptography==50.0.1
+cryptography==50.0.2
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -144,14 +149,15 @@ distro==1.9.0
     #   pytest-skip-markers
 dnspython==2.8.0
     # via -r requirements/static/ci/common.txt
-docker==7.1.0
+docker==7.2.0
     # via -r requirements/pytest.txt
-durationpy==0.10
+durationpy==0.12
     # via kubernetes
 etcd3gw==2.7.0
     # via -r requirements/static/ci/common.txt
 filelock==4.2.6
     # via
+    #   -c requirements/constraints.txt
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
     #   -r requirements/static/ci/common.txt
@@ -173,7 +179,7 @@ gitdb==4.0.12
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   gitpython
-gitpython==3.2.0
+gitpython==3.2.1
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -185,14 +191,14 @@ hglib==2.6.2
     # via -r requirements/static/ci/freebsd.txt
 hypothesis==6.130.13
     # via -r requirements/pytest.txt
-idna==3.18
+idna==3.20
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
     #   requests
     #   trustme
     #   yarl
-importlib-metadata==9.0.0
+importlib-metadata==10.2.0
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -214,7 +220,7 @@ jaraco-context==6.1.2
     #   -r requirements/base.txt
     #   jaraco-text
     #   keyring
-jaraco-functools==4.5.0
+jaraco-functools==4.6.0
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -222,7 +228,7 @@ jaraco-functools==4.5.0
     #   jaraco-text
     #   keyring
     #   tempora
-jaraco-text==4.2.0
+jaraco-text==4.3.0
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -269,15 +275,19 @@ kazoo==2.10.0 ; sys_platform != 'darwin' and sys_platform != 'win32'
     # via -r requirements/static/ci/common.txt
 keyring==25.7.0
     # via -r requirements/static/ci/common.txt
-kubernetes==36.0.2
+kubernetes==37.0.3
     # via -r requirements/static/ci/common.txt
+lazy-importer==0.1.0 ; python_full_version < '3.15'
+    # via
+    #   -c requirements/static/pkg/py3.11/freebsd.lock
+    #   importlib-metadata
 libnacl==2.1.0 ; sys_platform != 'darwin' and sys_platform != 'win32'
     # via -r requirements/static/ci/common.txt
 looseversion==1.3.0
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
-lxml==6.1.1
+lxml==6.2.1
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -294,7 +304,7 @@ markdown-it-py==4.2.0
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/static/ci/common.txt
     #   rich
-markupsafe==3.0.3
+markupsafe==3.0.4
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -317,14 +327,14 @@ more-itertools==11.1.0
     #   jaraco-classes
     #   jaraco-functools
     #   jaraco-text
-moto==5.2.2
+moto==5.2.6
     # via -r requirements/static/ci/common.txt
 msgpack==1.2.4
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
     #   pytest-salt-factories
-multidict==6.7.1
+multidict==7.2.1
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -336,8 +346,10 @@ ncclient==0.7.1 ; sys_platform != 'win32'
     #   junos-eznc
 netaddr==1.3.0 ; python_full_version < '3.12' and sys_platform != 'win32'
     # via junos-eznc
-oauthlib==3.3.1
-    # via requests-oauthlib
+oauthlib==4.0.1
+    # via
+    #   kubernetes
+    #   requests-oauthlib
 opentelemetry-api==1.45.2
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
@@ -410,7 +422,7 @@ platformdirs==4.5.1
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   virtualenv
-pluggy==1.5.0
+pluggy==1.7.0
     # via pytest
 portend==3.1.0
     # via
@@ -446,7 +458,7 @@ psycopg2-binary==2.9.13 ; sys_platform != 'win32'
     # via -r requirements/static/ci/common.txt
 py-cpuinfo==9.0.0
     # via pytest-benchmark
-pyasn1==0.6.4
+pyasn1==0.6.5
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -456,12 +468,16 @@ pycparser==3.0
     #   -r requirements/base.txt
     #   -r requirements/static/pkg/freebsd.txt
     #   cffi
-pycryptodomex==3.23.0
+pycryptodomex==3.24.2
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
     #   -r requirements/crypto.txt
     #   -r requirements/static/ci/common.txt
+pydantic==2.14.4
+    # via kubernetes
+pydantic-core==2.50.5
+    # via pydantic
 pyfakefs==5.3.1
     # via -r requirements/pytest.txt
 pygments==2.20.0
@@ -475,7 +491,11 @@ pymssql==2.3.11 ; sys_platform == 'win32'
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
-pynacl==1.6.2
+pynacl==1.5.0 ; sys_platform == 'linux'
+    # via
+    #   -r requirements/static/ci/common.txt
+    #   paramiko
+pynacl==1.6.2 ; sys_platform != 'linux'
     # via
     #   -r requirements/static/ci/common.txt
     #   paramiko
@@ -490,7 +510,7 @@ pyrsistent==0.20.0 ; python_full_version < '3.12'
     # via jsonschema
 pyserial==3.5 ; sys_platform != 'win32'
     # via junos-eznc
-pytest==8.4.2
+pytest==9.2.0
     # via
     #   -r requirements/pytest.txt
     #   pytest-benchmark
@@ -544,7 +564,7 @@ python-discovery==1.6.1
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   virtualenv
-python-gnupg==0.5.6
+python-gnupg==0.5.7
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -579,7 +599,7 @@ pyyaml==6.0.3
     #   responses
     #   yamllint
     #   yamlordereddictloader
-pyzmq==27.1.0
+pyzmq==27.3.0
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/zeromq.txt
@@ -618,13 +638,13 @@ rpds-py==0.30.0 ; python_full_version >= '3.12'
     # via
     #   jsonschema
     #   referencing
-s3transfer==0.18.0
+s3transfer==0.19.3
     # via boto3
 scp==0.15.0 ; sys_platform != 'win32'
     # via junos-eznc
 secretstorage==3.5.0 ; sys_platform == 'linux'
     # via keyring
-setproctitle==1.3.7
+setproctitle==1.3.8
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -639,7 +659,6 @@ six==1.16.0
     #   jsonschema
     #   junit-xml
     #   junos-eznc
-    #   kubernetes
     #   python-dateutil
     #   rfc3339-validator
     #   transitions
@@ -654,7 +673,7 @@ sqlalchemy==2.1.8
     # via
     #   -r requirements/static/ci/common.txt
     #   alembic
-sqlparse==0.5.5
+sqlparse==0.6.1
     # via -r requirements/static/ci/common.txt
 strict-rfc3339==0.7
     # via -r requirements/static/ci/common.txt
@@ -671,7 +690,7 @@ timelib==0.3.0
     #   -r requirements/static/pkg/freebsd.txt
 toml==0.10.2
     # via -r requirements/static/ci/common.txt
-tornado==6.5.10
+tornado==6.6.1
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
@@ -691,21 +710,27 @@ typer-slim==0.24.0
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   jaraco-text
-typing-extensions==4.14.1
+typing-extensions==4.16.0
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   aiohttp
     #   aiosignal
     #   alembic
+    #   kubernetes
     #   opentelemetry-api
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
     #   psycopg
+    #   pydantic
+    #   pydantic-core
     #   pyopenssl
     #   pytest-system-statistics
     #   referencing
     #   sqlalchemy
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via pydantic
 tzdata==2026.6 ; sys_platform == 'win32'
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
@@ -730,13 +755,13 @@ virtualenv==21.15.6
     #   pytest-salt-factories
 watchdog==6.0.0
     # via -r requirements/static/ci/common.txt
-websocket-client==1.9.0
+websocket-client==1.9.2
     # via
     #   -r requirements/static/ci/common.txt
     #   kubernetes
 wempy==0.2.1
     # via -r requirements/static/ci/common.txt
-werkzeug==3.1.8
+werkzeug==3.1.9
     # via
     #   -r requirements/static/ci/common.txt
     #   moto
@@ -747,7 +772,7 @@ wmi==1.5.1 ; sys_platform == 'win32'
     #   -r requirements/base.txt
 wrapt==2.5.2
     # via debtcollector
-xmldiff==2.7.0
+xmldiff==3.0
     # via -r requirements/static/ci/common.txt
 xmltodict==1.0.4
     # via
@@ -772,7 +797,7 @@ zc-lockfile==3.0.post1
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   cherrypy
-zipp==4.1.0
+zipp==4.1.2
     # via
     #   -c requirements/static/pkg/py3.11/freebsd.lock
     #   -r requirements/base.txt
