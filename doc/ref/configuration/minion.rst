@@ -2986,6 +2986,47 @@ It will be interpreted as megabytes.
 
     file_recv_max_size: 100
 
+.. conf_minion:: ntp_check_allowed_ports
+
+``ntp_check_allowed_ports``
+---------------------------
+
+.. versionadded:: 3008.7
+
+Default: ``[123]``
+
+List of UDP destination ports the :py:func:`ntp_check.verify
+<salt.states.ntp_check.verify>` state is allowed to probe. Ports not in this
+list are refused *before* DNS resolution so an operator-provided port cannot
+address arbitrary UDP services on the network.
+
+.. code-block:: yaml
+
+    ntp_check_allowed_ports:
+      - 123
+      - 1123
+
+.. conf_minion:: ntp_check_allow_private
+
+``ntp_check_allow_private``
+---------------------------
+
+.. versionadded:: 3008.7
+
+Default: ``False``
+
+When ``False`` (default) the :py:func:`ntp_check.verify
+<salt.states.ntp_check.verify>` state rejects any resolved address that falls
+in a special-use range: loopback (``127.0.0.0/8``, ``::1``), link-local
+(``169.254.0.0/16``, ``fe80::/10``), multicast (``224.0.0.0/4``, ``ff00::/8``),
+IPv4 limited broadcast (``255.255.255.255``), or unspecified
+(``0.0.0.0``, ``::``). Set to ``True`` on minions that legitimately need to
+probe a loopback NTP source or an IANA NTP multicast group.
+
+.. code-block:: yaml
+
+    ntp_check_allow_private: False
+
 .. conf_minion:: pass_to_ext_pillars
 
 ``pass_to_ext_pillars``
