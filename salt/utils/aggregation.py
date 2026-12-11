@@ -139,6 +139,11 @@ def Scalar(obj):
     return Sequence([obj])
 
 
+def _check_level(level):
+    if level < 0:
+        raise ValueError("level must be a non-negative integer")
+
+
 def levelise(level):
     """
     Describe which levels are allowed to do deep merging.
@@ -151,8 +156,10 @@ def levelise(level):
     False
         all levels are False
 
-    an int
+    a non-negative int
         only the first levels are True, the others are False
+
+        Negative values raise ValueError.
 
     a sequence
         it describes which levels are True, it can be:
@@ -167,13 +174,15 @@ def levelise(level):
     if level is True:
         return True, True
     if isinstance(level, int):
+        _check_level(level)
         return True, level - 1
     try:  # a sequence
         deep, subs = int(level[0]), level[1:]
-        return bool(deep), subs
     except Exception as error:  # pylint: disable=broad-except
         log.warning(error)
         raise
+    _check_level(deep)
+    return bool(deep), subs
 
 
 def mark(obj, map_class=Map, sequence_class=Sequence):

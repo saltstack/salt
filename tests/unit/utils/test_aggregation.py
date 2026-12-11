@@ -15,7 +15,7 @@ class TestAggregation(TestCase):
             assert aggregate(c, d, level=level) == "second"
 
         # first level aggregation
-        for level in (1, [1, 0], [True], "10000"):
+        for level in (1, (1, 0), [1, 0], [True], "10000"):
             assert aggregate(a, b, level=level) == {"foo": 42, "bar": "second"}
             assert aggregate(c, d, level=level) == ["first", "second"]
 
@@ -34,6 +34,20 @@ class TestAggregation(TestCase):
                 "bar": ["first", "second"],
             }
             assert aggregate(c, d, level=level) == ["first", "second"]
+
+    def test_negative_level(self):
+        a = {"foo": {"bar": {"left": 1}}}
+        b = {"foo": {"bar": {"right": 2}}}
+
+        with self.assertRaises(ValueError):
+            aggregate(a, b, level=-1)
+
+    def test_negative_level_in_sequence(self):
+        a = {"foo": {"bar": {"left": 1}}}
+        b = {"foo": {"bar": {"right": 2}}}
+
+        with self.assertRaises(ValueError):
+            aggregate(a, b, level=(-1, 0))
 
     def test_nested(self):
         a = {"foo": {"bar": "first"}}
