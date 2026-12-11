@@ -14,6 +14,18 @@ pytest.importorskip("cryptography")
 import salt.crypt as crypt
 import salt.master
 
+# ML-KEM availability is runtime-probed because the bundled OpenSSL FIPS
+# provider may not expose ML-KEM-768 even though the python ``cryptography``
+# package has the module (CI's Photon FIPS runner hits
+# ``Properties(<null>)`` lookup misses against the FIPS provider at the
+# time of writing). Tests that actually generate an ML-KEM keypair skip
+# cleanly when the primitive isn't reachable; the populate_secrets tests
+# at the bottom of this file don't need ML-KEM so run everywhere.
+skip_if_no_mlkem768 = pytest.mark.skipif(
+    not crypt.mlkem768_available(),
+    reason="ML-KEM-768 unavailable in bundled OpenSSL (likely FIPS provider gap)",
+)
+
 # ---------------------------------------------------------------------------
 # Gap 1: real AuthFuncs._kex_master_reply_fields dispatch
 # ---------------------------------------------------------------------------
@@ -33,6 +45,7 @@ def _minion_identity(tmp_path):
     return minion_priv, minion_pub, minion_pub_pem
 
 
+@skip_if_no_mlkem768
 def test_authfuncs_kex_master_reply_fields_real_dispatch(master_opts, tmp_path):
     """
     Real master instance builds a KEX reply end-to-end.
@@ -120,6 +133,7 @@ def test_authfuncs_kex_master_reply_fields_real_dispatch(master_opts, tmp_path):
     assert recovered_session == session_material
 
 
+@skip_if_no_mlkem768
 def test_authfuncs_kex_rejects_bad_minion_sig_real_dispatch(master_opts, tmp_path):
     """
     Real master dispatch refuses a load whose minion-ephemeral signature
@@ -167,6 +181,7 @@ def test_authfuncs_kex_rejects_bad_minion_sig_real_dispatch(master_opts, tmp_pat
     assert reply is None, "mismatched minion sig must refuse"
 
 
+@skip_if_no_mlkem768
 def test_authfuncs_kex_rejects_missing_fields(master_opts, tmp_path):
     """Missing minion_ephemeral / minion_ephemeral_sig is a hard fail."""
     master_opts["encryption_algorithm"] = crypt.MLKEM768_HKDF_SHA256
@@ -199,6 +214,7 @@ def test_authfuncs_kex_rejects_missing_fields(master_opts, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@skip_if_no_mlkem768
 def test_downgrade_behavior_master_follows_minion_enc_algo(master_opts, tmp_path):
     """
     DOCUMENTED CURRENT BEHAVIOR (potential future hardening target):
@@ -268,6 +284,7 @@ def test_downgrade_behavior_master_follows_minion_enc_algo(master_opts, tmp_path
 # ---------------------------------------------------------------------------
 
 
+@skip_if_no_mlkem768
 def test_kex_auth_then_crypticle_publish_roundtrip(master_opts, tmp_path):
     """
     After a KEX auth, the AEAD-unwrapped aes_material is a valid
