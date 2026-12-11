@@ -1704,6 +1704,7 @@ class MasterKeys(dict):
             (priv, pub) = gen_keys(
                 keysize or self.opts["keysize"],
                 passphrase,
+                key_type=self.opts.get("key_type", KEY_TYPE_RSA),
             )
 
             cache.store("master_keys", f"{name}.pem", priv)
@@ -2660,7 +2661,10 @@ class AsyncAuth:
 
             if not os.path.exists(self.rsa_path):
                 log.info("Generating keys: %s", self.opts["pki_dir"])
-                (priv, pub) = gen_keys(self.opts["keysize"])
+                (priv, pub) = gen_keys(
+                    self.opts["keysize"],
+                    key_type=self.opts.get("key_type", KEY_TYPE_RSA),
+                )
 
                 # the cache bank is called master keys but the codepath is shared
                 # on master/minion for interacting with pki
@@ -2836,10 +2840,16 @@ class AsyncAuth:
         except Exception:  # pylint: disable=broad-except
             log.exception("Failed to load master public key for KEX verify")
             return "", ""
+        # ``_auth_impl`` strips whitespace from ``load["pub"]`` before
+        # using it in the HKDF context on the master side (and the
+        # master's own pub is already ``clean_key``'d by ``get_pub_str``).
+        # Mirror that normalization here so the minion and master compute
+        # identical HKDF info bytes -- without the strip, every KEX auth
+        # fails with an ``InvalidTag`` from the AEAD decrypt.
         with salt.utils.files.fopen(m_path, "rb") as fp:
-            master_pub_bytes = fp.read()
+            master_pub_bytes = fp.read().strip()
         with salt.utils.files.fopen(self.pub_path, "rb") as fp:
-            minion_pub_bytes = fp.read()
+            minion_pub_bytes = fp.read().strip()
         try:
             aes_bytes, session_bytes = kex_minion_consume(
                 enc_algo,

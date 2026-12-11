@@ -140,8 +140,12 @@ def _simulate_master_reply(
         payload["minion_ephemeral"],
         master_priv,
         crypt.PKCS1v15_SHA256,
-        master_pub_pem.encode(),
-        minion_pub_pem.encode(),
+        # Mirror the master-side ``load["pub"].strip()`` + minion-side
+        # ``_decrypt_aes_kex`` behavior: both peers use the
+        # whitespace-stripped PEM bytes for HKDF context, otherwise the
+        # derived keys diverge and the AEAD tag fails.
+        master_pub_pem.strip().encode(),
+        minion_pub_pem.strip().encode(),
         aes_material,
         session_material,
         payload["id"],
