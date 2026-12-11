@@ -523,6 +523,50 @@ async def test_tcppubserverpublisher_close_resolves_connecting_future_69187(io_l
                 await asyncio.sleep(0.05)
 
 
+async def test_tcppubserverpublisher_close_retrieves_done_connect_future(io_loop):
+    """
+    Regression test for #71064 (transport half).
+
+    When ``_connect()`` fails it calls
+    ``self._connecting_future.set_exception(e)`` (see
+    ``test_tcppubserverpublisher_close_during_connect_no_attribute_error_69187``).
+    That exception is only ever read back by a *subsequent* ``connect()``
+    call.  ``close()`` nulled ``_connecting_future`` without reading a
+    completed future's exception, so the dropped future reported
+    "Future exception was never retrieved" when asyncio GC'd it.
+
+    ``close()`` must consume a completed future's exception (and must not
+    trip over a cancelled one) before dropping it.
+    """
+    publisher = salt.transport.tcp._TCPPubServerPublisher(
+        host="127.0.0.1", port=4511, path=None, io_loop=io_loop
+    )
+    future = tornado.concurrent.Future()
+    future.set_exception(tornado.iostream.StreamClosedError("Stream is closed"))
+    publisher._connecting_future = future
+
+    publisher.close()
+
+    # ``_log_traceback`` is the flag asyncio checks at GC to decide whether
+    # a finished future's exception was ever retrieved; reading
+    # ``.exception()`` clears it.
+    assert future._log_traceback is False
+    assert publisher._connecting_future is None
+
+    # A cancelled connecting future must not break ``close()`` either.
+    publisher2 = salt.transport.tcp._TCPPubServerPublisher(
+        host="127.0.0.1", port=4511, path=None, io_loop=io_loop
+    )
+    cancelled = tornado.concurrent.Future()
+    cancelled.cancel()
+    publisher2._connecting_future = cancelled
+
+    publisher2.close()
+
+    assert cancelled.cancelled()
+    assert publisher2._connecting_future is None
+
+
 @pytest.mark.usefixtures("_squash_exepected_message_client_warning")
 async def test_message_client_cleanup_on_close(client_socket, temp_salt_master):
     """
