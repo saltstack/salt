@@ -572,7 +572,7 @@ def __expand_ldap_entries(entries, opts=None):
             permissions = matchers
             retrieved_minion_ids = []
             if minion_or_ou.startswith("ldap("):
-                search_base = minion_or_ou.lstrip("ldap(").rstrip(")")
+                search_base = minion_or_ou[len("ldap(") :].rstrip(")")
 
                 search_string = "(objectClass=computer)"
                 try:
@@ -581,7 +581,10 @@ def __expand_ldap_entries(entries, opts=None):
                     )
                     for ldap_match in search_results:
                         try:
-                            minion_id = ldap_match[1]["cn"][0].lower()
+                            # python-ldap returns attribute values as bytes
+                            minion_id = salt.utils.stringutils.to_unicode(
+                                ldap_match[1]["cn"][0]
+                            ).lower()
                             # Some LDAP/AD trees only have the FQDN of machines
                             # in their computer lists.  auth.minion_stripdomains
                             # lets a user strip off configured domain names
