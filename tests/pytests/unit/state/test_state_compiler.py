@@ -1068,6 +1068,53 @@ def test_mod_aggregate(minion_opts):
             assert low_ret["pkgs"] == ["sl", "hello"]
 
 
+def test_order_chunks_downgrades_watch_when_mod_watch_missing(minion_opts):
+    """
+    ``State._reconcile_watch_req`` rewrites ``watch`` to ``require`` when the
+    states loader on the machine executing the chunks has no
+    ``<state>.mod_watch``.  That fallback must keep working on minions (and
+    on salt-ssh targets, which run ``order_chunks`` again inside
+    ``state.pkg``); only the master-side ``SSHState`` reconciliation is
+    skipped -- see #71048.
+    """
+    chunks = [
+        {
+            "state": "file",
+            "fun": "managed",
+            "name": "/etc/webserver.conf",
+            "__id__": "/etc/webserver.conf",
+            "__sls__": "web",
+            "__env__": "base",
+            "order": 10000,
+        },
+        {
+            "state": "service",
+            "fun": "running",
+            "name": "webserver",
+            "__id__": "webserver",
+            "__sls__": "web",
+            "__env__": "base",
+            "watch": [{"file": "/etc/webserver.conf"}],
+            "order": 10001,
+        },
+    ]
+
+    with patch("salt.state.State._gather_pillar"), patch.object(
+        salt.state.State, "load_modules"
+    ):
+        state_obj = salt.state.State(minion_opts)
+    # Simulate a states loader without ``service.mod_watch``.
+    state_obj.states = {}
+    state_obj._trusted_functions = {"config.option": MagicMock(return_value=False)}
+
+    ordered, errors = state_obj.order_chunks(chunks)
+
+    assert errors == []
+    service_chunk = next(c for c in ordered if c["state"] == "service")
+    assert "watch" not in service_chunk
+    assert service_chunk["require"] == [{"file": "/etc/webserver.conf"}]
+
+
 def test_verify_onlyif_cmd_opts_exclude(minion_opts):
     """
     Verify cmd.run state arguments are properly excluded from cmd.retcode
