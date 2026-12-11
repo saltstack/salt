@@ -400,11 +400,14 @@ class ReqServerChannel:
                 if disk_mtime is not None and disk_mtime <= self.sessions[minion][0]:
                     return self.sessions[minion][1]
 
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
         try:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
-                salt.crypt.Crypticle.write_key(path)
+                salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
         except FileNotFoundError:
-            salt.crypt.Crypticle.write_key(path)
+            salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
 
         self.sessions[minion] = (
             path.stat().st_mtime,
@@ -676,7 +679,11 @@ class ReqServerChannel:
         """
         # encrypt with a specific AES key
         try:
-            key = salt.crypt.Crypticle.generate_key_string()
+            key = salt.crypt.Crypticle.generate_key_string(
+                symmetric_algorithm=self.opts.get(
+                    "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+                )
+            )
             pcrypt = _get_crypticle(self.opts, key)
             pub = self.cache.fetch("keys", target)
             if not isinstance(pub, dict) or "pub" not in pub:
@@ -1042,11 +1049,14 @@ class PoolRoutingChannel:
                 if disk_mtime is not None and disk_mtime <= self.sessions[minion][0]:
                     return self.sessions[minion][1]
 
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
         try:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
-                salt.crypt.Crypticle.write_key(path)
+                salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
         except FileNotFoundError:
-            salt.crypt.Crypticle.write_key(path)
+            salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
 
         self.sessions[minion] = (
             path.stat().st_mtime,
@@ -5370,7 +5380,11 @@ class MasterPubServerChannel:
                 # payload is signed with this master's private key).
                 cluster_pem_pem = self.cluster_key() or ""
                 cluster_pub_pem = self.cluster_public_key() or ""
-                cluster_key_session = salt.crypt.Crypticle.generate_key_string()
+                cluster_key_session = salt.crypt.Crypticle.generate_key_string(
+                    symmetric_algorithm=self.opts.get(
+                        "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+                    )
+                )
                 cluster_key_crypt = salt.crypt.Crypticle(self.opts, cluster_key_session)
                 cluster_pem_ciphertext = cluster_key_crypt.encrypt(
                     cluster_pem_pem.encode()

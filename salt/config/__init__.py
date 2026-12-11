@@ -1296,6 +1296,16 @@ VALID_OPTS = immutabletypes.freeze(
         "publish_signing_algorithm": str,
         # RSA encryption used for cluster peer-to-peer messages
         "cluster_encryption_algorithm": str,
+        # Long-term identity key family: "rsa" (default, 3008.x stable) or
+        # "ed25519" (opt-in). Must match on master and minion. Changing this
+        # on an already-deployed master requires regenerating keys and
+        # redistributing master.pub to all minions.
+        "key_type": str,
+        # Bulk cipher used by Crypticle for post-auth message encryption.
+        # Default "aes-192-cbc-hmac-sha256" preserves pre-PR byte layout.
+        # "aes-256-gcm-sha384" is the CNSA 2.0 opt-in. Must match on master
+        # and minion -- the key material is sized differently per algorithm.
+        "symmetric_algorithm": str,
         # the cache driver to be used to manage keys for both minion and master
         "keys.cache_driver": (type(None), str),
         "request_server_ttl": int,
@@ -1658,6 +1668,8 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "features": {},
         "encryption_algorithm": "OAEP-SHA1",
         "signing_algorithm": "PKCS1v15-SHA1",
+        "key_type": "rsa",
+        "symmetric_algorithm": "aes-192-cbc-hmac-sha256",
         "keys.cache_driver": "localfs_key",
         "pillar.cache_driver": None,
         "tracing": {
@@ -2172,6 +2184,8 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "features": {},
         "publish_signing_algorithm": "PKCS1v15-SHA1",
         "cluster_encryption_algorithm": "OAEP-SHA1",
+        "key_type": "rsa",
+        "symmetric_algorithm": "aes-192-cbc-hmac-sha256",
         "keys.cache_driver": "localfs_key",
         "request_server_aes_session": 0,
         "request_server_ttl": 0,
@@ -4553,6 +4567,105 @@ def apply_minion_config(
         raise salt.exceptions.SaltConfigurationError(
             f"The signging algorithm '{opts['signing_algorithm']}' is not valid. "
             f"Please specify one of {','.join(salt.crypt.VALID_SIGNING_ALGORITHMS)}."
+        )
+    if opts.get("key_type", "rsa") not in salt.crypt.VALID_KEY_TYPES:
+        raise salt.exceptions.SaltConfigurationError(
+            f"The key_type '{opts['key_type']}' is not valid. "
+            f"Please specify one of {','.join(salt.crypt.VALID_KEY_TYPES)}."
+        )
+    if (
+        opts.get("symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256)
+        not in salt.crypt.VALID_SYMMETRIC_ALGORITHMS
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"The symmetric_algorithm '{opts['symmetric_algorithm']}' is "
+            f"not valid. Please specify one of "
+            f"{','.join(salt.crypt.VALID_SYMMETRIC_ALGORITHMS)}."
+        )
+    # Cross-check: non-RSA identity keys cannot sign using RSA padding
+    # modes, and RSA keys cannot sign using PQ / Ed25519 algorithms. Catch
+    # misconfiguration at config-load rather than at first-auth failure.
+    _key_type = opts.get("key_type", "rsa")
+    _non_rsa_identity_sig = {
+        "ed25519": salt.crypt.ED25519_NONE,
+        "mldsa44": salt.crypt.MLDSA44_NONE,
+        "mldsa65": salt.crypt.MLDSA65_NONE,
+        "mldsa87": salt.crypt.MLDSA87_NONE,
+    }
+    expected_sig = _non_rsa_identity_sig.get(_key_type)
+    if expected_sig and opts["signing_algorithm"] != expected_sig:
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type={_key_type} requires signing_algorithm={expected_sig}"
+        )
+    if (
+        _key_type == "rsa"
+        and opts["signing_algorithm"] in _non_rsa_identity_sig.values()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"signing_algorithm={opts['signing_algorithm']} requires a "
+            f"non-RSA key_type"
+        )
+    # Non-RSA identity requires the KEX auth path. The legacy RSA-OAEP
+    # session-key wrap + X9.31 auth-reply digest signature are RSA-specific
+    # and cannot accommodate Ed25519 or ML-DSA identities. Catch at config
+    # load so operators aren't surprised by an opaque first-auth failure.
+    if (
+        _key_type != "rsa"
+        and opts["encryption_algorithm"] not in salt.crypt.KEX_ALGORITHMS
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type={_key_type} requires encryption_algorithm to be one of "
+            f"{list(salt.crypt.KEX_ALGORITHMS)}"
+        )
+    # X25519 standalone is not FIPS-approved (NIST policy), so OpenSSL's
+    # FIPS provider rejects it and the X25519-based KEX variants fail. The
+    # pure-ML-KEM-768 variant has no X25519 dependency and remains usable.
+    # Probe at runtime rather than inferring from fips_mode so operators on
+    # an upgraded host aren't locked out.
+    if (
+        opts["encryption_algorithm"] in salt.crypt.KEX_ALGORITHMS_REQUIRING_X25519
+        and not salt.crypt.x25519_available()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"encryption_algorithm={opts['encryption_algorithm']} requires "
+            f"X25519, which is not available in the OpenSSL this salt "
+            f"binary was built against. Standalone X25519 is not FIPS "
+            f"approved; on FIPS deployments pick MLKEM768-HKDF-SHA256 "
+            f"instead, or use an RSA OAEP variant."
+        )
+    if (
+        opts["encryption_algorithm"] == salt.crypt.MLKEM768_HKDF_SHA256
+        and not salt.crypt.mlkem768_available()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"encryption_algorithm={opts['encryption_algorithm']} requires "
+            f"ML-KEM-768, which is not available in the OpenSSL this salt "
+            f"binary was built against. Requires cryptography>=46 with "
+            f"OpenSSL 3.5+ (3.5.4+ FIPS provider for FIPS mode)."
+        )
+    if (
+        opts["encryption_algorithm"] == salt.crypt.MLKEM1024_HKDF_SHA384
+        and not salt.crypt.mlkem1024_available()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"encryption_algorithm={opts['encryption_algorithm']} requires "
+            f"ML-KEM-1024 (CNSA 2.0 Category 5), which is not available in "
+            f"the OpenSSL this salt binary was built against. Requires "
+            f"cryptography>=46 with OpenSSL 3.5+ (3.5.4+ FIPS provider)."
+        )
+    # ML-DSA key types: refuse if the underlying library can't materialize
+    # the selected security level. ML-DSA-87 is the CNSA 2.0 requirement.
+    _mldsa_level = {
+        "mldsa44": 44,
+        "mldsa65": 65,
+        "mldsa87": 87,
+    }.get(_key_type)
+    if _mldsa_level is not None and not salt.crypt.mldsa_available(_mldsa_level):
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type={_key_type} requires ML-DSA-{_mldsa_level}, which is "
+            f"not available in the OpenSSL this salt binary was built "
+            f"against. Requires cryptography>=46 with OpenSSL 3.5.4+ FIPS "
+            f"provider."
         )
 
     # Store original `cachedir` value, before overriding,
