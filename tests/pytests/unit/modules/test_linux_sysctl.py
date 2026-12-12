@@ -161,6 +161,36 @@ def test_assign_success():
         )
 
 
+@pytest.mark.parametrize(
+    ("name", "reported_name"),
+    [
+        (
+            "net/ipv4/conf/test.0/secure_redirects",
+            "net.ipv4.conf.test.0.secure_redirects",
+        ),
+        (
+            "net.ipv4.conf.test/0.secure_redirects",
+            "net.ipv4.conf.test.0.secure_redirects",
+        ),
+    ],
+)
+def test_assign_interface_name_with_period(name, reported_name):
+    proc_path = "/proc/sys/net/ipv4/conf/test.0/secure_redirects"
+    exists = MagicMock(side_effect=lambda path: path == proc_path)
+    run = MagicMock(
+        return_value={"stdout": f"{reported_name} = 1", "stderr": "", "retcode": 0}
+    )
+    with patch("os.path.exists", exists), patch(
+        "salt.utils.path.which", return_value="/usr/sbin/sysctl"
+    ), patch.dict(linux_sysctl.__salt__, {"cmd.run_all": run}):
+        assert linux_sysctl.assign(name, 1) == {reported_name: "1"}
+
+    exists.assert_called_once_with(proc_path)
+    run.assert_called_once_with(
+        ["/usr/sbin/sysctl", "-w", f"{name}=1"], python_shell=False
+    )
+
+
 def test_sanitize_sysctl_value():
     assert (
         linux_sysctl._sanitize_sysctl_value("4096 131072  6291456")
