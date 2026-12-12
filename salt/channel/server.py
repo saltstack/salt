@@ -1882,12 +1882,18 @@ class PubServerChannel:
         # the next CI run surfaces the caller before docker's 60 MB
         # log rotation drops it.  Remove once the caller is identified
         # and converted to ``-L``.
+        #
+        # ``opts`` is set in ``__init__`` and ``__setstate__`` on every
+        # production construction path (``factory`` + unpickle), but unit
+        # tests build a bare ``PubServerChannel.__new__`` stub that
+        # exercises ``publish`` without going through ``__init__``.  Guard
+        # the attribute lookup so the diagnostic cannot AttributeError the
+        # metrics-counter path on those tests.  No production impact:
+        # real callers always have ``opts`` populated.
+        opts = getattr(self, "opts", None) or {}
         if (
             isinstance(load, dict)
-            and (
-                self.opts.get("cluster_id")
-                or self.opts.get("resource_registry_put_many_yield")
-            )
+            and (opts.get("cluster_id") or opts.get("resource_registry_put_many_yield"))
             and load.get("tgt_type", "glob") in ("glob", "pcre", "compound")
             and str(load.get("tgt", "")).strip() in ("*", ".*")
         ):
