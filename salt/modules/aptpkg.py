@@ -1030,8 +1030,13 @@ def install(
         # when a specific version is requested will be in the format
         # name=version.  Strip off the '=' if present so we can compare the
         # held package names against the packages we are trying to install.
-        targeted_names = [x.split("=")[0] for x in all_pkgs]
-        to_unhold = [x for x in hold_pkgs if x in targeted_names]
+        # dpkg may report a held package with the native architecture suffix
+        # (e.g. ``foo:amd64``) while the target does not carry it, or vice
+        # versa, so compare the normalized names.
+        to_unhold = []
+        if hold_pkgs:
+            targeted_names = {normalize_name(x.split("=")[0]) for x in all_pkgs}
+            to_unhold = [x for x in hold_pkgs if normalize_name(x) in targeted_names]
 
         if to_unhold:
             unhold(pkgs=to_unhold)
