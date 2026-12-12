@@ -29,6 +29,7 @@ except ImportError:
 
 import salt.cache
 import salt.channel._cluster_key_state as _cluster_key_state
+import salt.channel._peer_aes_cache as _peer_aes_cache
 import salt.cluster
 import salt.cluster.consensus.rpc
 import salt.crypt
@@ -1985,7 +1986,29 @@ class MasterPubServerChannel:
         self.transport = transport
         self.io_loop = tornado.ioloop.IOLoop.current()
         self.master_key = salt.crypt.MasterKeys(self.opts)
+        # Hydrate peer_keys from the on-disk cache when the operator
+        # has opted in via ``cluster_peer_aes_cache_enabled``.  This
+        # runs BEFORE ``_cluster_key_state_machine`` is instantiated
+        # (which happens lazily on first access at
+        # ``_cluster_key_state_machine()`` below) and BEFORE
+        # ``_signal_cluster_ready`` fires -- the two have no
+        # dependency on peer_keys and ``cluster_ready`` only gates
+        # INCOMING ReqServer requests, not internal state hydration.
+        # See the design doc Advisory C at
+        # ``agents/reports/cluster-coord-audit/design-persist-peer-keys.md``.
         self.peer_keys = {}
+        if _peer_aes_cache.is_enabled(self.opts):
+            try:
+                self.peer_keys = _peer_aes_cache.load_all(
+                    self.opts,
+                    master_priv_path=self.master_key.master_rsa_path,
+                )
+            except Exception:  # pylint: disable=broad-except
+                log.exception(
+                    "peer_aes_cache: unexpected error during startup "
+                    "hydration; continuing with empty peer_keys"
+                )
+                self.peer_keys = {}
         self.cluster_peers = self.opts["cluster_peers"]
         self._discover_event = None
         self._discover_token = None
@@ -5703,6 +5726,7 @@ class MasterPubServerChannel:
                 if peer in self.peer_keys:
                     if self.peer_keys[peer] != key_str:
                         self.peer_keys[peer] = key_str
+                        self._persist_peer_aes_cache(peer, key_str)
                         self.send_aes_key_event()
                         self._schedule_pending_flush(peer)
                         while self.auth_errors[peer]:
@@ -5722,6 +5746,7 @@ class MasterPubServerChannel:
                                 )
                 else:
                     self.peer_keys[peer] = key_str
+                    self._persist_peer_aes_cache(peer, key_str)
                     self.send_aes_key_event()
                     # Peer just transitioned to joined via the AES-key
                     # broadcast path (sibling signal to discover-reply).
@@ -5764,6 +5789,43 @@ class MasterPubServerChannel:
 
     #: Seconds to wait before asking one peer again for its AES key.
     PEER_KEY_REQUEST_INTERVAL = 10
+
+    def _persist_peer_aes_cache(self, peer, key_str):
+        """
+        Persist a peer's AES session key to the on-disk cache, if the
+        operator has opted in via ``cluster_peer_aes_cache_enabled``.
+
+        Called from both branches of the ``cluster/peer/<id>`` handler
+        at the sibling site of ``self.peer_keys[peer] = key_str``, so
+        the on-disk cache tracks the in-memory map 1:1.  Failure is
+        logged and swallowed -- a failed persistence must not block
+        in-memory progress of ``peer_keys[peer]``.
+
+        Concurrency note: the in-memory assignment sibling to this
+        call is not lock-protected.  ``_peer_aes_cache.persist``
+        writes via ``tempfile.mkstemp + os.replace`` which is
+        OS-level atomic, so a concurrent call from two branches
+        would land one-or-the-other deterministically.  The existing
+        publish-daemon event path is single-reader under libzmq +
+        asyncio ordering, so no new locking is required.  A future
+        multi-reader refactor would need to revisit (reviewer
+        Advisory B).
+
+        See the design doc at
+        ``agents/reports/cluster-coord-audit/design-persist-peer-keys.md``
+        for the full key-flow + threat-model analysis.
+        """
+        if not _peer_aes_cache.is_enabled(self.opts):
+            return
+        try:
+            _peer_aes_cache.persist(
+                self.opts,
+                peer,
+                key_str,
+                master_pub_path=self.master_key.master_pub_path,
+            )
+        except Exception:  # pylint: disable=broad-except
+            log.exception("peer_aes_cache: unexpected error persisting peer %s", peer)
 
     def _request_peer_key(self, peer_id):
         """

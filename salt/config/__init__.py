@@ -255,6 +255,20 @@ VALID_OPTS = immutabletypes.freeze(
         # BOOTSTRAP commit).  See reviewer tweak T-1 in
         # ``agents/reports/design-unified-cluster-key-propagation-reviewer.md``.
         "cluster_bootstrap_founder_wait_s": float,
+        # Opt-in persistence of the in-memory ``peer_keys`` map on a
+        # cluster master (see ``salt/channel/_peer_aes_cache.py``).
+        # When True, each peer's AES session key received via
+        # ``cluster/peer/<id>`` is RSA-encrypted under the local
+        # master's public key and persisted at
+        # ``<pki_dir>/peer_aes_cache/<peer>.enc``.  The cache is
+        # re-hydrated on master restart so peer-forwarded
+        # ``cluster/event`` traffic can decrypt immediately rather
+        # than waiting for the 10-30s ``send_aes_key_event`` handshake.
+        # Default False -- new on-disk artifact is opt-in per
+        # [[feedback_no_lts_default_changes]].  See the design doc at
+        # ``agents/reports/cluster-coord-audit/design-persist-peer-keys.md``
+        # for the threat-model analysis.
+        "cluster_peer_aes_cache_enabled": bool,
         # Master switch for cross-master cache replication at the
         # ``salt.cache.Cache`` facade.  When True (the default when
         # ``cluster_id`` is set and ``cluster_isolated_filesystem`` is True)
@@ -2121,6 +2135,10 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         # is dead.  Operators can lower to 0.0 for testing or raise
         # for slow runners.
         "cluster_bootstrap_founder_wait_s": 2.0,
+        # Opt-in: default False so a fresh master doesn't materialise
+        # a new on-disk artifact under ``pki_dir/`` silently on
+        # upgrade.  See ``cluster_peer_aes_cache_enabled`` type above.
+        "cluster_peer_aes_cache_enabled": False,
         # ``cluster_cache_replication`` default is resolved in
         # ``apply_master_config`` because it depends on whether
         # ``cluster_id`` is configured and whether the deployment is
