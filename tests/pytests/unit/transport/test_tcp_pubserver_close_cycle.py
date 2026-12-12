@@ -257,3 +257,60 @@ async def test_close_does_not_leave_pending_drain_tasks(master_opts, io_loop):
     # Give the loop a turn so the cancellation is delivered cleanly for
     # the rest of the test suite.
     await asyncio.sleep(0)
+
+
+async def test_discard_on_close_does_not_leave_pending_drain_tasks(
+    master_opts, io_loop
+):
+    """
+    Regression for the same ``Task was destroyed but it is pending!``
+    warning as :func:`test_close_does_not_leave_pending_drain_tasks`, but
+    driven through the per-subscriber close path rather than the whole-
+    server shutdown path.
+
+    ``_discard_on_close._cb()`` fires from inside ``self.io_loop`` on
+    every stream close -- including the ``__master_alive`` scheduled-job
+    open-close cycle that runs every 5 s per minion.  Before the fix,
+    each such close cancelled the drain-loop Task but did not route it
+    through ``_drain_cancelled_tasks``.  asyncio's
+    ``Task.__del__`` then logged the pending-destroy warning on every
+    cycle, flooding minion stderr during normal operation.
+
+    After the fix, the callback routes the cancelled drain Task through
+    ``_drain_cancelled_tasks``, which detects the running-loop case and
+    marks the Task with ``_log_destroy_pending = False``, suppressing the
+    warning.  Failure mode without the fix: the assertion below fires
+    because the drain Task's ``_log_destroy_pending`` is still the
+    asyncio default (``True``).
+    """
+    server = salt.transport.tcp.PubServer(master_opts, io_loop=io_loop)
+    try:
+        stream = _EOFStream()
+        subscriber = salt.transport.tcp.Subscriber(stream, "cycle-client")
+        server.clients.add(subscriber)
+
+        # Prime the drainer so there is a live _drain_loop Task to cancel.
+        queue, drain_task = server._get_or_create_drainer(subscriber)
+        assert not drain_task.done()
+
+        # _discard_on_close returns a close-callback _cb that cancels the
+        # drain task.  Fire it from inside the running loop (exactly like
+        # tornado's IOStream fires its close callback on peer disconnect).
+        cb = server._discard_on_close(subscriber)
+        cb()
+
+        # Important assertion: the pending-destroy GC-warning flag must be
+        # cleared so asyncio's Task.__del__ does NOT print "Task was
+        # destroyed but it is pending!" on process exit / loop teardown.
+        assert drain_task.cancelled() or drain_task._log_destroy_pending is False, (
+            "PubServer._discard_on_close() cancelled the drain-loop Task "
+            "but left ``_log_destroy_pending=True``; every __master_alive "
+            "scheduled-job open-close cycle (every 5s per minion) would "
+            "emit ``Task was destroyed but it is pending!`` to stderr."
+        )
+
+        # Give the loop a turn so the cancellation is delivered cleanly
+        # for the rest of the test suite.
+        await asyncio.sleep(0)
+    finally:
+        server.close()

@@ -1657,6 +1657,16 @@ class PubServer(tornado.tcpserver.TCPServer):
                 _, task = entry
                 if not task.done():
                     task.cancel()
+                    # ``_cb`` fires from inside ``self.io_loop`` (stream
+                    # close callback); ``_drain_cancelled_tasks`` detects
+                    # the running-loop case and marks the task with
+                    # ``_log_destroy_pending = False`` so asyncio's
+                    # ``Task.__del__`` doesn't emit the "Task was destroyed
+                    # but it is pending!" stderr warning that was showing
+                    # up on every ``__master_alive`` scheduled-job close
+                    # cycle (every 5 s per minion).  Matches the drain
+                    # pattern at ``PubServer.close`` (tcp.py:1517-1520).
+                    _drain_cancelled_tasks(self.io_loop, [task])
 
         return _cb
 
