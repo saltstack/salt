@@ -837,6 +837,61 @@ def test_install_preserves_multiarch_pkg_names_when_split_arch_is_false():
     assert "libnvidia-cfg1-570-server:amd64" in mock_call_apt.mock_calls[0].args[0]
 
 
+@pytest.mark.parametrize(
+    "target,held,expected_unhold",
+    [
+        # dpkg reports Multi-Arch: same packages with the native arch suffix,
+        # while the install target has been normalized to the bare name.
+        ("libnvidia-container1", "libnvidia-container1:amd64", True),
+        # split_arch=False keeps the suffix on the target, but dpkg reports a
+        # package that is not Multi-Arch: same without it.
+        ("libnvidia-container-tools:amd64", "libnvidia-container-tools", True),
+        ("libnvidia-container1:amd64", "libnvidia-container1:amd64", True),
+        ("libnvidia-container1", "libnvidia-container1", True),
+        # A held foreign-arch package is a different package and must not be
+        # unheld when the native one is targeted.
+        ("libnvidia-container1", "libnvidia-container1:i386", False),
+    ],
+)
+def test_install_unholds_held_native_arch_pkg_70209(target, held, expected_unhold):
+    """
+    Test aptpkg.install matches held packages against the install targets
+    regardless of whether either name carries the native architecture suffix.
+
+    See https://github.com/saltstack/salt/issues/70209
+    """
+    patch_kwargs = {
+        "__salt__": {
+            "pkg_resource.parse_targets": MagicMock(
+                return_value=({target: None}, "repository")
+            ),
+        },
+        "__grains__": {"osarch": "amd64"},
+    }
+    mock_call_apt = MagicMock(return_value={"retcode": 0, "stdout": "", "stderr": ""})
+    mock_unhold = MagicMock()
+    mock_hold = MagicMock()
+
+    with patch.multiple(
+        aptpkg,
+        list_pkgs=MagicMock(return_value={}),
+        get_selections=MagicMock(return_value={"hold": [held]}),
+        unhold=mock_unhold,
+        hold=mock_hold,
+        _call_apt=mock_call_apt,
+        **patch_kwargs,
+    ):
+        aptpkg.install(pkgs=[target], refresh=False)
+
+    assert target in mock_call_apt.mock_calls[0].args[0]
+    if expected_unhold:
+        mock_unhold.assert_called_once_with(pkgs=[held])
+        mock_hold.assert_called_once_with(pkgs=[held])
+    else:
+        mock_unhold.assert_not_called()
+        mock_hold.assert_not_called()
+
+
 def test_remove(uninstall_var):
     """
     Test - Remove packages.
