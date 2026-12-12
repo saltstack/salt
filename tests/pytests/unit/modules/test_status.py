@@ -6,9 +6,10 @@ import os
 
 import pytest
 
+import salt.crypt
 import salt.modules.status as status
 import salt.utils.platform
-from salt.exceptions import CommandExecutionError
+from salt.exceptions import CommandExecutionError, SaltReqTimeoutError
 from tests.support.mock import MagicMock, Mock, mock_open, patch
 
 
@@ -583,3 +584,191 @@ class TestStatusMaster:
             config_publish_port=None,
         )
         assert port == 4505
+
+
+class TestStatusMasterAliveCheckAuth:
+    """
+    Tests for the ``master_alive_check: auth`` opt-in added for
+    VIP / load-balancer topologies.
+
+    On a VIP topology the minion's TCP peer is the load-balancer (always
+    reachable), so the default ``master_alive_check: tcp`` path cannot
+    detect a dead backend behind the VIP.  The ``auth`` mode performs a
+    cheap authenticated REQ probe after the TCP check passes; any probe
+    failure flips ``master_connection_status`` to ``False`` so the
+    ``__master_disconnected`` event fires and the minion's recovery state
+    machine engages.
+
+    These tests exercise the branch directly against mocked network and
+    ReqChannel helpers so no live master or socket is needed.
+    """
+
+    @staticmethod
+    def _run(opts, probe_side_effect):
+        """
+        Invoke ``status.master`` with a connection-matching TCP peer list
+        (so the ``tcp`` branch would report "connected") and the supplied
+        ``opts``.  ``probe_side_effect`` controls what the mocked
+        ``ReqChannel.send`` does when the auth probe runs.
+
+        Returns a ``(result, event_tags)`` tuple:
+          * ``result`` -- the return value of ``status.master``.
+          * ``event_tags`` -- the list of event tags fired via
+            ``event.fire_event``.  Empty when no mismatch triggers an
+            event.
+        """
+        host_to_ips = MagicMock(return_value=["10.0.0.1"])
+        remote_port_tcp = MagicMock(return_value=["10.0.0.1"])
+        config_get = MagicMock(return_value=44505)
+
+        fired = []
+        event_inner = MagicMock()
+        event_inner.fire_event = MagicMock(
+            side_effect=lambda data, tag: fired.append(tag)
+        )
+        event_cm = MagicMock()
+        event_cm.__enter__ = MagicMock(return_value=event_inner)
+        event_cm.__exit__ = MagicMock(return_value=False)
+
+        # ReqChannel.factory returns a context manager whose ``send``
+        # method is driven by ``probe_side_effect``.
+        channel_inner = MagicMock()
+        if isinstance(probe_side_effect, Exception):
+            channel_inner.send = MagicMock(side_effect=probe_side_effect)
+        else:
+            channel_inner.send = MagicMock(return_value=probe_side_effect)
+        channel_cm = MagicMock()
+        channel_cm.__enter__ = MagicMock(return_value=channel_inner)
+        channel_cm.__exit__ = MagicMock(return_value=False)
+        factory = MagicMock(return_value=channel_cm)
+
+        base_opts = {"id": "scale-minion-1"}
+        base_opts.update(opts)
+
+        with patch.dict(status.__opts__, base_opts, clear=True), patch.dict(
+            status.__salt__, {"config.get": config_get}
+        ), patch("salt.utils.network.host_to_ips", host_to_ips), patch(
+            "salt.utils.network.remote_port_tcp", remote_port_tcp
+        ), patch(
+            "salt.utils.event.get_event", return_value=event_cm
+        ), patch(
+            "salt.channel.client.ReqChannel.factory", factory
+        ):
+            result = status.master(master="salt-haproxy", connected=True)
+
+        return result, fired, channel_inner.send
+
+    def test_tcp_mode_does_not_probe(self):
+        """
+        Default (``master_alive_check: tcp``): the auth probe is skipped
+        entirely, status is "connected", no event fires, no REQ channel
+        is opened.  Regression guard for the opt-in contract.
+        """
+        result, fired, send = self._run(
+            opts={"master_alive_check": "tcp"},
+            probe_side_effect={},
+        )
+        assert result is True
+        assert fired == []
+        assert send.call_count == 0
+
+    def test_auth_mode_probe_success_keeps_connected(self):
+        """
+        ``master_alive_check: auth`` with a live backend: probe returns
+        normally, status is "connected", no ``__master_disconnected`` fires.
+        """
+        result, fired, send = self._run(
+            opts={
+                "master_alive_check": "auth",
+                "master_alive_check_timeout": 10,
+            },
+            probe_side_effect={},
+        )
+        assert result is True
+        assert fired == []
+        assert send.call_count == 1
+
+    def test_auth_mode_probe_timeout_fires_disconnected(self):
+        """
+        ``master_alive_check: auth`` with a dead backend behind the VIP:
+        probe raises (timeout / transport error), the TCP check's "connected"
+        verdict is overridden to "disconnected", and
+        ``__master_disconnected`` fires via the minion event bus.
+
+        This is the cluster3-style regression guard: without the opt-in,
+        the TCP peer matches the VIP IP and the function reports
+        "connected" even when the backend is SIGSTOP'd / dead.  With the
+        opt-in, the probe's failure drives the event.
+        """
+        result, fired, send = self._run(
+            opts={
+                "master_alive_check": "auth",
+                "master_alive_check_timeout": 10,
+            },
+            probe_side_effect=TimeoutError("probe timed out"),
+        )
+        assert result is False
+        assert fired == ["__master_disconnected"]
+        assert send.call_count == 1
+
+    def test_auth_mode_probe_salt_req_timeout_fires_disconnected(self):
+        """
+        Exception-type fidelity: ``AsyncReqChannel.send()`` raises
+        ``SaltReqTimeoutError`` (not the built-in ``TimeoutError``) on a
+        transport-level timeout.  The probe must treat that as a dead
+        backend.
+        """
+        result, fired, send = self._run(
+            opts={
+                "master_alive_check": "auth",
+                "master_alive_check_timeout": 10,
+            },
+            probe_side_effect=SaltReqTimeoutError("probe timed out"),
+        )
+        assert result is False
+        assert fired == ["__master_disconnected"]
+        assert send.call_count == 1
+
+    def test_auth_mode_probe_authentication_error_fires_disconnected(self):
+        """
+        Exception-type fidelity: when ``_crypted_transfer``'s one-shot
+        internal retry on ``AuthenticationError`` fails too (stale
+        session + backend unresponsive to re-auth), the error propagates
+        out of ``send()`` and the probe must treat the master as dead.
+        """
+        result, fired, send = self._run(
+            opts={
+                "master_alive_check": "auth",
+                "master_alive_check_timeout": 10,
+            },
+            probe_side_effect=salt.crypt.AuthenticationError(
+                "message authentication failed"
+            ),
+        )
+        assert result is False
+        assert fired == ["__master_disconnected"]
+        assert send.call_count == 1
+
+    def test_auth_mode_probe_sends_minion_event_cmd(self):
+        """
+        The probe's wire payload uses the ``_minion_event`` command so it
+        routes through the AES session path (exercising ``session_crypticle``)
+        and the master-side handler stays cheap.  Regression guard for
+        the probe shape: downstream tests and operators both rely on
+        ``_minion_event`` being the gated cmd.
+        """
+        _, _, send = self._run(
+            opts={
+                "master_alive_check": "auth",
+                "master_alive_check_timeout": 10,
+            },
+            probe_side_effect={},
+        )
+        assert send.call_count == 1
+        sent_load = send.call_args[0][0]
+        assert sent_load["cmd"] == "_minion_event"
+        assert sent_load["id"] == "scale-minion-1"
+        assert sent_load["tag"] == "minion/status/alive_probe"
+        # Timeout must be plumbed through so a slow master cannot stall
+        # the scheduler past master_alive_interval.
+        assert send.call_args.kwargs.get("timeout") == 10

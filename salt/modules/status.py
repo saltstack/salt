@@ -14,6 +14,7 @@ import re
 import time
 
 import salt.channel
+import salt.channel.client
 import salt.config
 import salt.minion
 import salt.utils.event
@@ -1694,6 +1695,12 @@ def master(master=None, connected=True):
     .. versionchanged:: 2016.11.4
         Added support for AIX
 
+    .. versionchanged:: 3008.0
+        Added ``master_alive_check`` minion opt.  When set to ``auth``
+        (default ``tcp``), after the TCP peer check passes the minion
+        performs a cheap authenticated REQ round-trip so VIP / load-balancer
+        topologies surface a dead backend as ``__master_disconnected``.
+
     CLI Example:
 
     .. code-block:: bash
@@ -1728,6 +1735,19 @@ def master(master=None, connected=True):
             master_connection_status = True
             break
 
+    # VIP / load-balancer topologies: the minion's TCP peer is the LB
+    # (haproxy, etc.), so ``connected_ips`` always matches ``master_ips``
+    # even when the actual backend behind the LB is SIGSTOP'd, restarted,
+    # or network-partitioned.  Under ``master_alive_check: auth`` we
+    # additionally probe the backend with a small authenticated REQ.  Any
+    # failure (timeout, auth error, transport error) flips the connection
+    # status so ``__master_disconnected`` fires and the minion's recovery
+    # state machine engages.  Default (``tcp``) preserves the historical
+    # behavior for direct-connect topologies.
+    if master_connection_status and __opts__.get("master_alive_check", "tcp") == "auth":
+        if not _master_alive_probe(master):
+            master_connection_status = False
+
     # Connection to master is not as expected
     if master_connection_status is not connected:
         with salt.utils.event.get_event("minion", opts=__opts__, listen=False) as event:
@@ -1741,6 +1761,46 @@ def master(master=None, connected=True):
                 )
 
     return master_connection_status
+
+
+def _master_alive_probe(master):
+    """
+    Perform a cheap authenticated REQ round-trip to the master and return
+    ``True`` iff the master replied.
+
+    Used by :func:`master` under ``master_alive_check: auth`` to disambiguate
+    "TCP peer is the VIP" (which is always reachable) from "the backend
+    master behind the VIP is actually serving us".  The probe uses the
+    ``_minion_event`` command because it is routed through the AES-encrypted
+    session path (so a stale session key triggers an automatic re-auth via
+    :func:`~salt.channel.client.AsyncReqChannel._crypted_transfer`) and the
+    master-side handler is cheap: fire an event on the master's event bus
+    and return.
+
+    Returns ``False`` on any transport error, timeout, or authentication
+    error that survives the single internal retry — the caller will then
+    fire ``__master_disconnected`` so :func:`salt.minion.Minion._handle_tag_master_disconnected`
+    can tear down and re-establish the channel.
+    """
+    timeout = int(__opts__.get("master_alive_check_timeout", 10) or 10)
+    probe_load = {
+        "cmd": "_minion_event",
+        "id": __opts__["id"],
+        "tag": "minion/status/alive_probe",
+        "events": [],
+        "data": {"master": master},
+    }
+    try:
+        with salt.channel.client.ReqChannel.factory(__opts__) as channel:
+            channel.send(probe_load, tries=1, timeout=timeout)
+    except Exception as exc:  # pylint: disable=broad-except
+        # Any failure (SaltReqTimeoutError, SaltClientError, AuthenticationError
+        # that survived the _crypted_transfer internal retry) means the
+        # backend isn't actually serving us.  Caller treats this as
+        # ``master_connection_status = False``.
+        log.info("master_alive_check=auth probe to %s failed: %s", master, exc)
+        return False
+    return True
 
 
 def ping_master(master):

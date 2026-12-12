@@ -146,6 +146,18 @@ VALID_OPTS = immutabletypes.freeze(
         # When in multi-master mode, temporarily remove a master from the list if a connection
         # is interrupted and try another master in the list.
         "master_alive_interval": int,
+        # How ``status.master`` verifies that the configured master is
+        # actually reachable.  ``tcp`` (default) matches ``host_to_ips(master)``
+        # against the kernel's /proc/net/tcp peer list on ``publish_port``.
+        # ``auth`` additionally performs a cheap authenticated REQ probe so
+        # VIP / load-balancer topologies (where the TCP peer is the LB, not
+        # the backend master) also surface a dead-backend as
+        # ``__master_disconnected``.
+        "master_alive_check": str,
+        # Timeout for the ``master_alive_check: auth`` REQ probe.  Kept short
+        # so a slow master cannot stall the scheduler job past
+        # ``master_alive_interval``.
+        "master_alive_check_timeout": int,
         # When in multi-master failover mode, fail back to the first master in the list if it's back
         # online.
         "master_failback": bool,
@@ -1323,6 +1335,8 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "master_finger": "",
         "master_shuffle": False,
         "master_alive_interval": 0,
+        "master_alive_check": "tcp",
+        "master_alive_check_timeout": 10,
         "master_failback": False,
         "master_failback_interval": 0,
         "verify_master_pubkey_sign": False,
