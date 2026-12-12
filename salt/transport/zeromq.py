@@ -321,6 +321,100 @@ class PublishClient(salt.transport.base.PublishClient):
         return
 
     # pylint: enable=W1701
+    async def close_async(self):
+        """
+        Async-aware close for ioloop-owning callers.
+
+        Companion to :meth:`close` that awaits the ``on_recv`` consume
+        tasks' cancellation before tearing down the socket and
+        destroying the ``zmq.Context``.  Mirrors the pattern used by
+        :meth:`RequestClient.close_async`.
+
+        The sync :meth:`close` cancels the per-callback consume task
+        but does not await it.  When called from the ioloop thread,
+        the consume coroutine may still hold a reference to the socket
+        in its frame locals when ``context.destroy(0)`` runs, which
+        keeps the ``Context`` refcount above zero; when the coroutine
+        eventually exits and drops its socket reference, the Context
+        is finalized -- from an ioloop callback, on the loop's own
+        thread -- and pyzmq's ``Context.__del__`` can wedge the loop
+        in ``zmq_ctx_term()``.  Awaiting the consume task's exit here
+        eliminates that race.  A bounded ``linger=1000`` on the
+        subsequent ``context.destroy`` acts as a safety net so the
+        teardown never blocks the caller indefinitely.
+
+        Note: sync :meth:`close` uses ``context.destroy(0)`` (immediate
+        discard) while this method uses ``context.destroy(linger=1000)``
+        for symmetry with the pyzmq graceful-close idiom.  For SUB
+        sockets the practical delta is zero because SUB has no outbound
+        queue to drain; the 1s linger would only matter if this helper
+        were later reused for a PUB-side client.
+
+        Idempotent via ``self._closing``.
+        """
+        if self._closing is True:
+            return
+        self._closing = True
+        if hasattr(self, "_monitor") and self._monitor is not None:
+            self._monitor.stop()
+            self._monitor = None
+        # Cancel in-flight on_recv consumers and await their exit before
+        # releasing ZMQ resources, so the consume coroutine's socket
+        # reference is dropped first.
+        callbacks = self.callbacks
+        self.callbacks = {}
+        pending = []
+        for running, task in callbacks.values():
+            running.clear()
+            try:
+                if not task.done():
+                    task.cancel()
+                    pending.append(task)
+            except RuntimeError:
+                pass
+        if pending:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=5,
+                )
+            except (TimeoutError, asyncio.CancelledError):
+                # Fall through to the teardown path; the ``linger=1000``
+                # below bounds any residual drain.
+                pass
+            except Exception:  # pylint: disable=broad-except
+                log.debug(
+                    "PublishClient consume drain raised during close_async",
+                    exc_info=True,
+                )
+        # Poller and context must be released or each reconnect leaks kernel FDs.
+        if hasattr(self, "poller") and self.poller is not None:
+            try:
+                if getattr(self, "_socket", None) is not None:
+                    self.poller.unregister(self._socket)
+            except Exception:  # pylint: disable=broad-except
+                pass
+            self.poller = None
+        stream = getattr(self, "_stream", None)
+        if stream is not None:
+            stream.close(0)
+            self._stream = None
+        else:
+            sock = getattr(self, "_socket", None)
+            if sock is not None:
+                sock.close(0)
+                self._socket = None
+        if (
+            hasattr(self, "context")
+            and self.context is not None
+            and not self.context.closed
+        ):
+            try:
+                self.context.destroy(linger=1000)
+            except Exception:  # pylint: disable=broad-except
+                pass
+            self.context = None
+
     def __enter__(self):
         return self
 

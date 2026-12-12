@@ -521,9 +521,11 @@ class AsyncPubChannel:
     async_methods = [
         "connect",
         "_decode_payload",
+        "close_async",
     ]
     close_methods = [
         "close",
+        "close_async",
     ]
 
     @classmethod
@@ -629,6 +631,40 @@ class AsyncPubChannel:
         Close the channel
         """
         self.transport.close()
+        if self.event is not None:
+            self.event.destroy()
+            self.event = None
+
+    async def close_async(self):
+        """
+        Async-aware close for ioloop-owning callers.
+
+        Mirrors :meth:`AsyncReqChannel.close_async` in both intent and
+        ordering: when the underlying transport exposes an async close
+        path, await it so the SUB-side consume task drains its shutdown
+        sentinel and releases its socket reference before the subsequent
+        teardown runs.  Sync ``close()``'s same-thread + loop-running
+        branch cannot await that task without blocking, so ``context.destroy``
+        can race the still-running consume coroutine and leave the
+        ``zmq.Context`` alive on refs the task holds; the Context is then
+        finalized from a later ioloop callback and can wedge in
+        ``zmq_ctx_term()``.  Awaiting the transport's ``close_async``
+        makes the teardown deterministic.
+
+        Falls back to the sync ``transport.close()`` for transports that
+        do not implement ``close_async`` (e.g. TCP).  Also tears down
+        ``self.event``, mirroring the sync :meth:`close`.  Ioloop-owning
+        callers such as ``salt.minion``'s reconnect path should prefer
+        this method.
+
+        Idempotent — safe to call twice (second call no-ops the transport
+        close and the event destroy).
+        """
+        close_async = getattr(self.transport, "close_async", None)
+        if close_async is not None:
+            await close_async()
+        else:
+            self.transport.close()
         if self.event is not None:
             self.event.destroy()
             self.event = None

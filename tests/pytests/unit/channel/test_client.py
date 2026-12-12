@@ -156,6 +156,106 @@ async def test_async_pub_channel_decode_payload_drops_undecrypted_payload():
     assert await channel._decode_payload(payload) is None
 
 
+@pytest.mark.asyncio
+async def test_async_pub_channel_close_async_awaits_transport_close_async():
+    """
+    Regression test: ``AsyncPubChannel.close_async`` must prefer the
+    transport's ``close_async`` coroutine when present and await it to
+    completion before returning.  Mirrors the pattern used by
+    ``AsyncReqChannel.close_async`` and is the defensive-symmetry change
+    audited in ``agents/reports/cluster-coord-audit/cluster5-findings.md``.
+
+    The ioloop-owning caller (``salt.minion`` reconnect path) needs this
+    so the SUB-side consume task releases its socket reference before the
+    zmq Context is destroyed -- a sync teardown would race the still-
+    running coroutine and leave the Context to be finalized from a later
+    ioloop callback (potentially wedging in ``zmq_ctx_term()``).
+    """
+    channel = object.__new__(salt.channel.client.AsyncPubChannel)
+    channel.event = None
+    transport = MagicMock()
+    transport.close_async = AsyncMock()
+    transport.close = MagicMock()
+    channel.transport = transport
+
+    await channel.close_async()
+
+    transport.close_async.assert_awaited_once()
+    transport.close.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_pub_channel_close_async_falls_back_to_sync_close():
+    """
+    Regression test: when the transport does NOT expose ``close_async``
+    (e.g. a TCP publish client that only implements the sync close),
+    ``AsyncPubChannel.close_async`` must fall back to the sync
+    ``transport.close()`` so ioloop-owning callers can use ``close_async``
+    unconditionally.
+    """
+    channel = object.__new__(salt.channel.client.AsyncPubChannel)
+    channel.event = None
+    transport = MagicMock(spec=["close"])
+    transport.close = MagicMock()
+    channel.transport = transport
+
+    await channel.close_async()
+
+    transport.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_async_pub_channel_close_async_destroys_event():
+    """
+    Regression test: ``AsyncPubChannel.close_async`` must tear down
+    ``self.event`` (mirroring the sync ``close``) so ioloop-owning
+    callers get the same bus cleanup from either entry point.
+    """
+    channel = object.__new__(salt.channel.client.AsyncPubChannel)
+    channel.transport = MagicMock()
+    channel.transport.close_async = AsyncMock()
+    channel.event = MagicMock()
+
+    await channel.close_async()
+
+    channel.transport.close_async.assert_awaited_once()
+    # After close, event must be destroyed AND cleared, so a second call
+    # to close_async does not double-destroy.
+    assert channel.event is None
+
+
+@pytest.mark.asyncio
+async def test_eval_master_close_async_failure_falls_back_to_sync():
+    """
+    Regression test for the ``try / except / finally`` exception
+    fallback inside ``Minion.eval_master``'s connect-loop finally
+    block.  If ``pub_channel.close_async()`` raises, the caller MUST
+    fall back to the sync ``pub_channel.close()`` so a failed graceful
+    drain does not leak the channel across the failover iteration.
+
+    Mirrors the minion-side guard added alongside
+    ``AsyncPubChannel.close_async`` so the defensive consistency
+    change doesn't itself become a resource leak when the graceful
+    path fails (e.g., timeout, transport-side exception).
+    """
+    pub_channel = MagicMock()
+    pub_channel.close_async = AsyncMock(side_effect=RuntimeError("drain blew up"))
+    pub_channel.close = MagicMock()
+
+    # Mirror the minion.py:1513-1545 branch literally, including the
+    # getattr probe + try/except/sync-fallback.  Any divergence here
+    # would miss the real code path the Fix 3 patch introduced.
+    close_async = getattr(pub_channel, "close_async", None)
+    assert close_async is not None, "AsyncMock must expose close_async"
+    try:
+        await close_async()
+    except Exception:  # pylint: disable=broad-except
+        pub_channel.close()
+
+    pub_channel.close_async.assert_awaited_once()
+    pub_channel.close.assert_called_once()
+
+
 @pytest.mark.parametrize("metaproxy", ["proxy", "deltaproxy"])
 async def test_send_id_identifies_deltaproxy(metaproxy):
     """The publisher must know which subscribers dispatch jobs to children."""

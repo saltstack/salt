@@ -405,3 +405,59 @@ def test_close_does_not_leak_pending_read_task(caplog):
         ), "PublishClient.close() leaked pending tasks: " + "\n".join(leak_lines)
     finally:
         sock.close()
+
+
+async def test_zeromq_publish_client_close_async_awaits_consume_task(io_loop):
+    """
+    Regression: ``zeromq.PublishClient.close_async`` must cancel AND
+    await the ``on_recv`` consume task before tearing down the socket +
+    ``zmq.Context``, so there is no window in which the consume
+    coroutine's frame still holds a socket reference after
+    ``context.destroy``.
+
+    The sync :meth:`close` cancels but does not await.  When invoked
+    from the ioloop thread, that races the consume task's teardown and
+    leaves the Context to be finalized from a later ioloop callback --
+    where pyzmq's ``Context.__del__`` can wedge in ``zmq_ctx_term()``.
+    The async companion :meth:`close_async` fixes the race by awaiting
+    the cancelled task's exit before the Context is destroyed.
+    """
+    opts = {
+        "master_ip": "127.0.0.1",
+        "ipc_mode": "ipc",
+        "pub_hwm": 0,
+        "recon_randomize": False,
+        "recon_default": 1,
+        "recon_max": 2,
+        "acceptance_wait_time": 5,
+        "acceptance_wait_time_max": 5,
+    }
+    client = salt.transport.zeromq.PublishClient(
+        opts, io_loop, host="127.0.0.1", port=11223
+    )
+
+    # A trivial callback is enough; the on_recv machinery wraps it in a
+    # consume task we can inspect.
+    async def _callback(_msg):  # pragma: no cover - never fires in this test
+        pass
+
+    client.on_recv(_callback)
+    # Grab a strong reference to the consume task so we can observe its
+    # final state after close_async returns.
+    assert client.callbacks, "on_recv did not register a consume task"
+    entries = list(client.callbacks.values())
+    assert len(entries) == 1, f"expected exactly one consume task, got {entries!r}"
+    _running, consume_task = entries[0]
+
+    await client.close_async()
+
+    # close_async MUST have left the consume task in a terminal state.
+    # Either it finished (CancelledError was delivered) or it is marked
+    # done.  A still-pending task would indicate the sync race the
+    # async close path is supposed to eliminate.
+    assert consume_task.done(), (
+        "PublishClient.close_async() returned while consume task was still"
+        f" pending; state={consume_task._state}"
+    )
+    # Second call must be a no-op (idempotent via ``self._closing``).
+    await client.close_async()

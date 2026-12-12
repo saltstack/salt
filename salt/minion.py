@@ -1512,7 +1512,33 @@ class MinionBase:
                         continue
                     finally:
                         if pub_channel:
-                            pub_channel.close()
+                            # Prefer ``close_async`` when the channel
+                            # exposes it: the sync ``close`` destroys
+                            # the zmq Context immediately, which can
+                            # race the SUB-side consume task still
+                            # holding a socket reference and leave the
+                            # Context to be finalized from a later
+                            # ioloop callback (potentially wedging in
+                            # ``zmq_ctx_term()``).  Awaiting
+                            # ``close_async`` lets the consume task
+                            # drain its shutdown sentinel first.  See
+                            # commit 2b52712f057 / ``_handle_tag_master
+                            # _disconnected`` for the matching
+                            # req-channel pattern, and
+                            # ``agents/reports/cluster-coord-audit/
+                            # cluster5-findings.md`` for the audit
+                            # motivating the pub-side symmetry.
+                            close_async = getattr(pub_channel, "close_async", None)
+                            if close_async is not None:
+                                try:
+                                    await close_async()
+                                except Exception:  # pylint: disable=broad-except
+                                    # Fall back to sync close on any
+                                    # error so a failed graceful drain
+                                    # does not leak the channel.
+                                    pub_channel.close()
+                            else:
+                                pub_channel.close()
 
                 if conn:
                     pub_channel = ret_pub_channel
