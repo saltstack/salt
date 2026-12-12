@@ -364,6 +364,12 @@ class PublishClient(salt.transport.base.PublishClient):
             return await asyncio.wait_for(self.recv(), timeout=timeout)
         else:
             while True:
+                if self._ws is None:
+                    # The publish connection was closed; reconnect before
+                    # waiting for messages again.
+                    await self.connect()
+                    await asyncio.sleep(0.001)
+                    continue
                 raw_msg = await self._ws.receive()
                 if raw_msg.type == aiohttp.WSMsgType.TEXT:
                     if raw_msg.data == "close":
@@ -375,6 +381,33 @@ class PublishClient(salt.transport.base.PublishClient):
                         "ws connection closed with exception %s",
                         self._ws.exception(),
                     )
+                if raw_msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.ERROR,
+                ):
+                    # The connection is closed and receive() returns
+                    # immediately; drop it so the reconnect above runs
+                    # instead of spinning on a dead websocket. Wait the
+                    # reconnect backoff first: a master or proxy that
+                    # accepts and immediately closes would otherwise see
+                    # every minion reconnect as fast as it can.
+                    log.warning(
+                        "ws publish connection to %s:%s closed (%s, close code %s),"
+                        " reconnecting in %s seconds",
+                        self.host,
+                        self.port,
+                        raw_msg.type.name,
+                        self._ws.close_code,
+                        self.backoff,
+                    )
+                    self.connected = False
+                    if self._session is not None:
+                        await self._session.close()
+                        self._session = None
+                    await self._ws.close()
+                    self._ws = None
+                    await asyncio.sleep(self.backoff)
 
     async def on_recv_handler(self, callback):
         while not self._ws:
