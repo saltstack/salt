@@ -659,34 +659,91 @@ def paused_container(topology, container: str) -> Iterator[None]:
 
 @contextlib.contextmanager
 def sigstopped_container(topology, container: str) -> Iterator[None]:
-    """``docker kill -s STOP`` / ``docker kill -s CONT`` -- SIGSTOP freeze.
+    """SIGSTOP every salt daemon inside ``container``, SIGCONT on exit.
 
-    Belt-and-braces: always try to send CONT on exit even if the STOP
-    initially failed, so we never leave a container frozen."""
+    Previously this used ``docker kill -s STOP <container>``, which
+    sends SIGSTOP to PID 1 only.  Every CI compose stack runs
+    ``tini`` as PID 1 and salt-master / salt-minion as children, and
+    tini does not forward SIGSTOP (by design -- tini only forwards
+    TERM-class signals).  So the old implementation froze tini while
+    salt-master kept running.  Test scenarios relying on
+    ``sigstopped_container`` to simulate a wedged salt process
+    (``test_cluster_haproxy_backend_flap`` mode=sigstop,
+    ``test_signal_sigstop_master_*``) got an effective no-op --
+    confirmed by QA probes inside the CI containers showing
+    MWorker-* + MainProcess still responsive to requests during the
+    "SIGSTOP window".  See the cluster-coord-audit QA report §FU-3.
+
+    Fix: ``docker exec <container> pkill -STOP -f salt-`` to signal
+    the salt processes directly.  ``salt-`` matches
+    ``salt-master``, ``salt-minion``, ``salt-syndic``, and
+    ``salt-api`` without false positives on common binaries.
+    Restoring is the matching ``pkill -CONT``.  tini stays running,
+    so ``docker inspect`` continues to see the container as alive --
+    which is exactly the "backend-wedged, haproxy still sees UP"
+    shape the tests want to exercise.
+
+    ``docker pause`` is an alternative that uses the cgroup freezer,
+    but it also freezes the kernel-side TCP accept, so haproxy's
+    TCP probe times out and marks the backend DOWN -- a different
+    test semantic.  Callers wanting that semantic should use
+    :func:`paused_container` instead; ``sigstopped_container`` is
+    specifically the "processes frozen, kernel sockets still
+    accepting but not servicing" shape.
+
+    Belt-and-braces: always try to send CONT on exit even if the
+    STOP initially failed, so we never leave a container frozen.
+    """
     _mark_inject("sigstopped_container", {}, container)
+    # Match every salt daemon in the container.  ``-f`` matches
+    # against the FULL command line, not just the comm basename, so
+    # a ``python3 /usr/local/bin/salt-master`` process matches.
+    pattern = "salt-"
     stop_ok = True
     try:
         try:
-            topology.kill_signal(container, "STOP")
+            topology.exec(
+                container,
+                "pkill",
+                "-STOP",
+                "-f",
+                pattern,
+                check=True,
+            )
         except Exception as exc:  # noqa: BLE001
             stop_ok = False
             _mark_revert("sigstopped_container", container)
-            pytest.skip(f"docker kill -s STOP {container} failed: {exc}")
+            pytest.skip(f"pkill -STOP -f {pattern!r} in {container} failed: {exc}")
 
         try:
             yield
         finally:
             # Always try CONT, even if STOP failed earlier (defensive).
             try:
-                topology.kill_signal(container, "CONT")
+                topology.exec(
+                    container,
+                    "pkill",
+                    "-CONT",
+                    "-f",
+                    pattern,
+                    check=False,
+                )
             except Exception as exc:  # noqa: BLE001
                 log.warning(
-                    "sigstopped_container: CONT via topology failed (%s); "
-                    "falling back to subprocess",
+                    "sigstopped_container: CONT via topology.exec failed "
+                    "(%s); falling back to direct docker exec",
                     exc,
                 )
                 subprocess.run(
-                    ["docker", "kill", "-s", "CONT", container],
+                    [
+                        "docker",
+                        "exec",
+                        container,
+                        "pkill",
+                        "-CONT",
+                        "-f",
+                        pattern,
+                    ],
                     check=False,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
