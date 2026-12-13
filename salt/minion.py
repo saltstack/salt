@@ -5485,7 +5485,21 @@ class Minion(MinionBase):
                     self.pub_channel.on_recv(None)
                     if hasattr(self.pub_channel, "auth"):
                         self.pub_channel.auth.invalidate()
-                    if hasattr(self.pub_channel, "close"):
+                    # Prefer ``close_async`` over the sync ``close`` for
+                    # the same reason it was preferred for ``req_channel``
+                    # below: the transport's send/recv task must drain
+                    # before we drop our reference to the channel, or the
+                    # underlying ``zmq.Context`` gets finalized from a
+                    # later ioloop callback and can wedge in
+                    # ``zmq_ctx_term()``.  ``AsyncPubChannel.close_async``
+                    # was added symmetric to ``AsyncReqChannel.close_async``
+                    # (commit 94a9146dbea).  Fall back to sync close on
+                    # older/non-zeromq transports that don't implement
+                    # it.
+                    close_async = getattr(self.pub_channel, "close_async", None)
+                    if close_async is not None:
+                        await close_async()
+                    elif hasattr(self.pub_channel, "close"):
                         self.pub_channel.close()
                 if hasattr(self, "req_channel") and self.req_channel:
                     # See ``connect_master`` for why ``close_async`` is
