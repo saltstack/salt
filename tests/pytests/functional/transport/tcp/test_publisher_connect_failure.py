@@ -99,4 +99,4 @@ def test_close_after_failed_connect_reads_the_exception(tmp_path):
     gc.collect()
     assert not [
         report for report in reports if "never retrieved" in report.get("message", "")
-    ], "the failed connect was reported by asyncio: {}".format(reports)
+    ], f"the failed connect was reported by asyncio: {reports}"

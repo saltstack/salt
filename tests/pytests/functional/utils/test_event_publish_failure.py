@@ -85,7 +85,11 @@ async def test_failed_scheduled_publish_is_logged_and_retrieved(
     opts = _minion_opts(sock_dir)
 
     event = salt.utils.event.SaltEvent(
-        "minion", sock_dir=str(sock_dir), opts=opts, listen=False, io_loop=asyncio.get_running_loop()
+        "minion",
+        sock_dir=str(sock_dir),
+        opts=opts,
+        listen=False,
+        io_loop=asyncio.get_running_loop(),
     )
     try:
         with caplog.at_level(logging.WARNING, logger="salt.utils.event"):
@@ -101,7 +105,8 @@ async def test_failed_scheduled_publish_is_logged_and_retrieved(
         assert [
             record.getMessage()
             for record in caplog.records
-            if "Publisher send failed, dropping event tag=salt/test/tag" in record.getMessage()
+            if "Publisher send failed, dropping event tag=salt/test/tag"
+            in record.getMessage()
         ], "the failed publish was not logged: {}".format(
             [record.getMessage() for record in caplog.records]
         )
@@ -117,6 +122,6 @@ async def test_failed_scheduled_publish_is_logged_and_retrieved(
             report
             for report in unretrieved_reports
             if "never retrieved" in report.get("message", "")
-        ], "the publish failure was reported by asyncio: {}".format(unretrieved_reports)
+        ], f"the publish failure was reported by asyncio: {unretrieved_reports}"
     finally:
         event.close_pull()
