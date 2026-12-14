@@ -219,3 +219,35 @@ def test_write_buckets_cache_file_race_condition(bucket):
         s3fs._write_buckets_cache_file({"baz": "qux"}, cache_file)
 
     assert s3fs._read_buckets_cache_file(cache_file) == {"baz": "qux"}
+
+
+def test_paginated_list_with_headers_after_the_objects(bucket):
+    """
+    Ceph RADOS Gateway returns headers after the objects (#69892)
+    """
+    pages = {
+        "": [
+            {"IsTruncated": "true"},
+            {"Key": "a.sls"},
+            {"Key": "b.sls"},
+            {"NextMarker": "b.sls"},
+        ],
+        "b.sls": [{"IsTruncated": "false"}, {"Key": "c.sls"}, {"Marker": "b.sls"}],
+    }
+
+    def query(params, **kwargs):
+        return pages[params["marker"]]
+
+    with patch.dict(s3fs.__utils__, {"s3.query": query}):
+        metadata = s3fs._refresh_buckets_cache_file(s3fs._get_buckets_cache_filename())
+
+    files = [item["Key"] for item in metadata["base"][0][bucket]]
+    assert files == ["a.sls", "b.sls", "c.sls"]
+
+
+def test_truncated_list_without_objects(bucket):
+    """
+    Without objects there is no marker for the next page, so the list ends there
+    """
+    with patch.dict(s3fs.__utils__, {"s3.query": lambda **_: [{"IsTruncated": "true"}]}):
+        s3fs._refresh_buckets_cache_file(s3fs._get_buckets_cache_filename())

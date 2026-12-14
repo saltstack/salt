@@ -476,17 +476,20 @@ def _refresh_buckets_cache_file(cache_file):
                 https_enable=https_enable,
                 params={"marker": marker},
             )
-            headers = []
-            for header in tmp:
-                if "Key" in header:
-                    break
-                headers.append(header)
+            # Some servers, like Ceph, also return headers after the objects
+            headers = [item for item in tmp if "Key" not in item]
+            keys = [item["Key"] for item in tmp if "Key" in item]
             ret.extend(tmp)
             if all(
                 [header.get("IsTruncated", "false") == "false" for header in headers]
             ):
                 break
-            marker = tmp[-1]["Key"]
+            if not keys:
+                log.error(
+                    "S3 returned a truncated list without objects for bucket %s", bucket
+                )
+                break
+            marker = keys[-1]
         return ret
 
     if _is_env_per_bucket():
