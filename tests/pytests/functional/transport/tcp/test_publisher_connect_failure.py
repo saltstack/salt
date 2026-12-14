@@ -23,6 +23,7 @@ import asyncio
 import gc
 
 import pytest
+import tornado.iostream
 
 import salt.config
 import salt.transport
@@ -60,7 +61,7 @@ def test_close_after_failed_connect_reads_the_exception(tmp_path):
     opts = _minion_opts(sock_dir)
 
     publisher = salt.transport.ipc_publish_server("minion", opts)
-    with pytest.raises(Exception):
+    with pytest.raises((tornado.iostream.StreamClosedError, OSError)):
         publisher.connect(timeout=1)
 
     # The publisher client is the production one; its io_loop owns the
@@ -82,7 +83,8 @@ def test_close_after_failed_connect_reads_the_exception(tmp_path):
 
     inner.io_loop.run_until_complete(connect_and_settle())
     future = holder.get("future")
-    assert future is not None and future.done(), "the connect did not fail"
+    assert future is not None
+    assert future.done(), "the connect did not fail"
 
     # Nobody read the exception yet: asyncio keeps its "never retrieved"
     # report for futures whose exception nobody consumed.
