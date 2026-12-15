@@ -1,0 +1,2 @@
+aiomonitor
+prompt-toolkit>=3.0
