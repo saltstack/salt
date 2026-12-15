@@ -468,7 +468,9 @@ def _produce_output(report, failed, setup):
         msg["To"] = recipients
 
         log.debug("highstate smtp port: %d", port)
-        smtp = smtplib.SMTP(host=host, port=port)
+        # Without a timeout, a session dropped mid-send (e.g. the host sleeps)
+        # blocks the read forever and the job never finishes.
+        smtp = smtplib.SMTP(host=host, port=port, timeout=60)
 
         if tls is True:
             smtp.starttls()
