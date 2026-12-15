@@ -118,7 +118,6 @@ import sys
 import salt.utils.data
 import salt.utils.files
 import salt.utils.pkg.deb
-import salt.utils.pkg.rpm
 import salt.utils.stringutils
 from salt.exceptions import CommandExecutionError, SaltInvocationError
 from salt.state import STATE_INTERNAL_KEYWORDS as _STATE_INTERNAL_KEYWORDS
@@ -557,13 +556,6 @@ def managed(name, ppa=None, copr=None, aptkey=True, **kwargs):
                         )
                         if pre_comments != post_comments:
                             break
-            elif kwarg == "comments" and __grains__["os_family"] == "RedHat":
-                precomments = salt.utils.pkg.rpm.combine_comments(pre[kwarg])
-                kwargcomments = salt.utils.pkg.rpm.combine_comments(
-                    sanitizedkwargs[kwarg]
-                )
-                if precomments != kwargcomments:
-                    break
             elif kwarg == "architectures" and sanitizedkwargs[kwarg]:
                 if set(sanitizedkwargs[kwarg]) != set(pre[kwarg]):
                     break

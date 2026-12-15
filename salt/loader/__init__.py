@@ -620,22 +620,6 @@ def raw_mod(opts, name, functions, mod="modules", loaded_base_name=None):
     return dict({x: loader[x] for x in loader._dict})
 
 
-def metaproxy(opts, loaded_base_name=None):
-    """
-    Return functions used in the meta proxy
-
-    :param dict opts: The Salt options dictionary
-    :param str loaded_base_name: The imported modules namespace when imported
-                                 by the salt loader.
-    """
-    return LazyLoader(
-        _module_dirs(opts, "metaproxy"),
-        opts,
-        tag="metaproxy",
-        loaded_base_name=loaded_base_name,
-    )
-
-
 def matchers(opts, loaded_base_name=None, context=None, pillar=None):
     """
     Return the matcher services plugins
@@ -1134,28 +1118,6 @@ def roster(opts, runner=None, utils=None, whitelist=None, loaded_base_name=None)
     )
 
 
-def thorium(opts, functions, runners, loaded_base_name=None):
-    """
-    Load the thorium runtime modules
-
-    :param dict opts: The Salt options dictionary
-    :param LazyLoader functions: A LazyLoader instance returned from ``minion_mods``.
-    :param LazyLoader runners: A LazyLoader instance returned from ``runner``.
-    :param str loaded_base_name: The imported modules namespace when imported
-                                 by the salt loader.
-    """
-    pack = {"__salt__": functions, "__runner__": runners, "__context__": {}}
-    ret = LazyLoader(
-        _module_dirs(opts, "thorium"),
-        opts,
-        tag="thorium",
-        pack=pack,
-        loaded_base_name=loaded_base_name,
-    )
-    ret.pack["__thorium__"] = ret
-    return ret
-
-
 def states(
     opts,
     functions,
@@ -1311,35 +1273,6 @@ def log_handlers(opts, loaded_base_name=None):
         loaded_base_name=loaded_base_name,
     )
     return FilterDictWrapper(ret, ".setup_handlers")
-
-
-def ssh_wrapper(
-    opts, functions=None, context=None, file_client=None, loaded_base_name=None
-):
-    """
-    Returns the custom logging handler modules
-
-    :param LazyLoader functions: A LazyLoader instance returned from ``minion_mods``.
-    :param dict context: A Salt context that should be made present inside
-                            generated modules in __context__
-    :param str loaded_base_name: The imported modules namespace when imported
-                                 by the salt loader.
-    """
-    return LazyLoader(
-        _module_dirs(
-            opts,
-            "wrapper",
-            base_path=str(SALT_BASE_PATH / "client" / "ssh"),
-        ),
-        opts,
-        tag="wrapper",
-        pack={
-            "__salt__": functions,
-            "__context__": context,
-            "__file_client__": file_client,
-        },
-        loaded_base_name=loaded_base_name,
-    )
 
 
 def render(
@@ -1818,95 +1751,6 @@ def sdb(opts, functions=None, whitelist=None, utils=None, loaded_base_name=None)
         },
         whitelist=whitelist,
         extra_module_dirs=utils.module_dirs if utils else None,
-        loaded_base_name=loaded_base_name,
-    )
-
-
-def pkgdb(opts, loaded_base_name=None):
-    """
-    Return modules for SPM's package database
-
-    .. versionadded:: 2015.8.0
-
-    :param dict opts: The Salt options dictionary
-    :param str loaded_base_name: The imported modules namespace when imported
-                                 by the salt loader.
-    """
-    return LazyLoader(
-        _module_dirs(opts, "pkgdb", base_path=str(SALT_BASE_PATH / "spm")),
-        opts,
-        tag="pkgdb",
-        loaded_base_name=loaded_base_name,
-    )
-
-
-def pkgfiles(opts, loaded_base_name=None):
-    """
-    Return modules for SPM's file handling
-
-    .. versionadded:: 2015.8.0
-
-
-    :param dict opts: The Salt options dictionary
-    :param str loaded_base_name: The imported modules namespace when imported
-                                 by the salt loader.
-    """
-    return LazyLoader(
-        _module_dirs(opts, "pkgfiles", base_path=str(SALT_BASE_PATH / "spm")),
-        opts,
-        tag="pkgfiles",
-        loaded_base_name=loaded_base_name,
-    )
-
-
-def clouds(opts, loaded_base_name=None):
-    """
-    Return the cloud functions
-
-    :param dict opts: The Salt options dictionary
-    :param str loaded_base_name: The imported modules namespace when imported
-                                 by the salt loader.
-    """
-    _utils = utils(opts)
-    # Let's bring __active_provider_name__, defaulting to None, to all cloud
-    # drivers. This will get temporarily updated/overridden with a context
-    # manager when needed.
-    functions = LazyLoader(
-        _module_dirs(
-            opts,
-            "clouds",
-            "cloud",
-            base_path=str(SALT_BASE_PATH / "cloud"),
-            int_type="clouds",
-        ),
-        opts,
-        tag="clouds",
-        pack={"__utils__": _utils, "__active_provider_name__": None},
-        extra_module_dirs=_utils.module_dirs,
-        loaded_base_name=loaded_base_name,
-    )
-    for funcname in LIBCLOUD_FUNCS_NOT_SUPPORTED:
-        log.trace(
-            "'%s' has been marked as not supported. Removing from the "
-            "list of supported cloud functions",
-            funcname,
-        )
-        functions.pop(funcname, None)
-    return functions
-
-
-def netapi(opts, loaded_base_name=None):
-    """
-    Return the network api functions
-
-    :param dict opts: The Salt options dictionary
-    :param str loaded_base_name: The imported modules namespace when imported
-                                 by the salt loader.
-    """
-    return LazyLoader(
-        _module_dirs(opts, "netapi"),
-        opts,
-        tag="netapi",
         loaded_base_name=loaded_base_name,
     )
 

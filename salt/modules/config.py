@@ -17,15 +17,6 @@ import salt.utils.platform
 import salt.utils.sdb as sdb
 from salt.loader.context import LoaderContext
 
-try:
-    # Gated for salt-ssh (salt.utils.cloud imports msgpack)
-    import salt.utils.cloud
-
-    HAS_CLOUD = True
-except ImportError:
-    HAS_CLOUD = False
-
-
 if salt.utils.platform.is_windows():
     _HOSTS_FILE = os.path.join(
         os.environ["SystemRoot"], "System32", "drivers", "etc", "hosts"
@@ -528,26 +519,6 @@ def dot_vals(value):
         if key.startswith(f"{value}."):
             ret[key] = val
     return ret
-
-
-def gather_bootstrap_script(bootstrap=None):
-    """
-    Download the salt-bootstrap script, and return its location
-
-    bootstrap
-        URL of alternate bootstrap script
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt '*' config.gather_bootstrap_script
-    """
-    if not HAS_CLOUD:
-        return False, "config.gather_bootstrap_script is unavailable"
-    ret = salt.utils.cloud.update_bootstrap(__opts__, url=bootstrap)
-    if "Success" in ret and ret["Success"]["Files updated"]:
-        return ret["Success"]["Files updated"][0]
 
 
 def items():

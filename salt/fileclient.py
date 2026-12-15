@@ -38,7 +38,6 @@ import salt.utils.verify
 import salt.utils.versions
 from salt.config import DEFAULT_HASH_TYPE
 from salt.exceptions import CommandExecutionError, MinionError, SaltClientError
-from salt.utils.openstack.swift import SaltSwift
 
 log = logging.getLogger(__name__)
 MAX_FILENAME_LENGTH = 255
@@ -626,90 +625,8 @@ class Client:
             if not os.path.isdir(destdir):
                 os.makedirs(destdir)
 
-        if url_data.scheme == "s3":
-            try:
-
-                def s3_opt(key, default=None):
-                    """
-                    Get value of s3.<key> from Minion config or from Pillar
-                    """
-                    if "s3." + key in self.opts:
-                        return self.opts["s3." + key]
-                    try:
-                        return self.opts["pillar"]["s3"][key]
-                    except (KeyError, TypeError):
-                        return default
-
-                self.utils["s3.query"](
-                    method="GET",
-                    bucket=url_data.netloc,
-                    path=url_data.path[1:],
-                    return_bin=False,
-                    local_file=dest,
-                    action=None,
-                    key=s3_opt("key"),
-                    keyid=s3_opt("keyid"),
-                    service_url=s3_opt("service_url"),
-                    verify_ssl=s3_opt("verify_ssl", True),
-                    location=s3_opt("location"),
-                    path_style=s3_opt("path_style", False),
-                    https_enable=s3_opt("https_enable", True),
-                )
-                return dest
-            except Exception as exc:  # pylint: disable=broad-except
-                raise MinionError(f"Could not fetch from {url}. Exception: {exc}")
-        if url_data.scheme == "ftp":
-            try:
-                ftp = ftplib.FTP()  # nosec
-                ftp_port = url_data.port
-                if not ftp_port:
-                    ftp_port = 21
-                # Pass an explicit timeout so an unreachable address family
-                # (e.g. an AAAA record with no working IPv6 route) does not
-                # cause the blocking connect() to hang indefinitely --
-                # ``socket.create_connection`` with no timeout will wait for
-                # kernel TCP SYN retransmits to exhaust before falling
-                # through to the next getaddrinfo result.
-                ftp_timeout = self.opts.get("fileserver_ftp_timeout", 30)
-                ftp.connect(url_data.hostname, ftp_port, timeout=ftp_timeout)
-                ftp.login(url_data.username, url_data.password)
-                remote_file_path = url_data.path.lstrip("/")
-                with salt.utils.files.fopen(dest, "wb") as fp_:
-                    ftp.retrbinary(f"RETR {remote_file_path}", fp_.write)
-                ftp.quit()
-                return dest
-            except Exception as exc:  # pylint: disable=broad-except
-                raise MinionError(
-                    "Could not retrieve {} from FTP server. Exception: {}".format(
-                        url, exc
-                    )
-                )
-
-        if url_data.scheme == "swift":
-            try:
-
-                def swift_opt(key, default):
-                    """
-                    Get value of <key> from Minion config or from Pillar
-                    """
-                    if key in self.opts:
-                        return self.opts[key]
-                    try:
-                        return self.opts["pillar"][key]
-                    except (KeyError, TypeError):
-                        return default
-
-                swift_conn = SaltSwift(
-                    swift_opt("keystone.user", None),
-                    swift_opt("keystone.tenant", None),
-                    swift_opt("keystone.auth_url", None),
-                    swift_opt("keystone.password", None),
-                )
-
-                swift_conn.get_object(url_data.netloc, url_data.path[1:], dest)
-                return dest
-            except Exception:  # pylint: disable=broad-except
-                raise MinionError(f"Could not fetch from {url}")
+        if url_data.scheme in ("s3", "swift", "ftp"):
+            raise MinionError("Unsupported file transfer scheme")
 
         get_kwargs = {}
         if url_data.username is not None and url_data.scheme in ("http", "https"):

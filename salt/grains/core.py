@@ -38,7 +38,6 @@ import salt.utils.files
 import salt.utils.locales
 import salt.utils.network
 import salt.utils.path
-import salt.utils.pkg.rpm
 import salt.utils.platform
 import salt.utils.stringutils
 from salt.utils.network import _clear_interfaces, _get_interfaces
@@ -2558,8 +2557,6 @@ def _osarch(os_family, cpuarch):
     """
     if os_family == "Debian":
         return __salt__["cmd.run"]("dpkg --print-architecture").strip()
-    if os_family in ["RedHat", "Suse"]:
-        return salt.utils.pkg.rpm.get_osarch()
     if os_family in ("NILinuxRT", "Poky"):
         archinfo = {}
         for line in __salt__["cmd.run"]("opkg print-architecture").splitlines():

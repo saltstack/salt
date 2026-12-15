@@ -29,7 +29,6 @@ import salt.auth
 import salt.cache
 import salt.channel.server
 import salt.client
-import salt.client.ssh.client
 import salt.cluster
 import salt.cluster.healthchecks
 import salt.cluster.ring_membership
@@ -55,7 +54,6 @@ import salt.utils.cache
 import salt.utils.ctx
 import salt.utils.event
 import salt.utils.files
-import salt.utils.gitfs
 import salt.utils.gzip_util
 import salt.utils.jid
 import salt.utils.job
@@ -542,7 +540,6 @@ class Maintenance(salt.utils.process.SignalHandlingProcess):
             self.opts, self.opts["sock_dir"], listen=False
         )
         # Init any values needed by the git ext pillar
-        self.git_pillar = salt.daemons.masterapi.init_git_pillar(self.opts)
 
         if self.opts["maintenance_niceness"] and not salt.utils.platform.is_windows():
             log.info(
@@ -581,11 +578,8 @@ class Maintenance(salt.utils.process.SignalHandlingProcess):
         # git_update_interval
         last = None
 
-        # update git_pillar on first loop
-        last_git_pillar_update = 0
         now = int(time.time())
 
-        git_pillar_update_interval = self.opts.get("git_pillar_update_interval", 0)
         # Load the presence data from the cache on disk so a Maintenance process
         # restart does not cause spurious "new" presence events for already-connected
         # minions.
@@ -609,9 +603,6 @@ class Maintenance(salt.utils.process.SignalHandlingProcess):
                 )
                 salt.daemons.masterapi.clean_pub_auth(self.opts)
                 salt.utils.master.clean_proc_dir(self.opts)
-            if not last or (now - last_git_pillar_update) >= git_pillar_update_interval:
-                last_git_pillar_update = now
-                self.handle_git_pillar()
             self.handle_schedule()
             self.handle_key_cache()
             self.handle_presence(old_present)
@@ -742,16 +733,6 @@ class Maintenance(salt.utils.process.SignalHandlingProcess):
                     os.remove(dfn)
                 except OSError:
                     pass
-
-    def handle_git_pillar(self):
-        """
-        Update git pillar
-        """
-        try:
-            for pillar in self.git_pillar:
-                pillar.fetch_remotes()
-        except Exception as exc:  # pylint: disable=broad-except
-            log.error("Exception caught while updating git_pillar", exc_info=True)
 
     def handle_schedule(self):
         """
@@ -1104,37 +1085,6 @@ class Master(SMaster):
 
         if not self.opts["fileserver_backend"]:
             errors.append("No fileserver backends are configured")
-
-        if self.opts.get("git_pillar_verify_config", True):
-            try:
-                git_pillars = [
-                    x
-                    for x in self.opts.get("ext_pillar", [])
-                    if "git" in x and not isinstance(x["git"], str)
-                ]
-            except TypeError:
-                git_pillars = []
-                critical_errors.append(
-                    "Invalid ext_pillar configuration. It is likely that the "
-                    "external pillar type was not specified for one or more "
-                    "external pillars."
-                )
-            if git_pillars:
-                try:
-                    new_opts = copy.deepcopy(self.opts)
-                    import salt.pillar.git_pillar
-
-                    for repo in git_pillars:
-                        new_opts["ext_pillar"] = [repo]
-                        try:
-                            git_pillar = salt.utils.gitfs.GitPillar(
-                                new_opts,
-                                repo["git"],
-                            )
-                        except salt.exceptions.FileserverConfigError as exc:
-                            critical_errors.append(exc.strerror)
-                finally:
-                    del new_opts
 
         if (
             self.opts.get("cluster_id")
@@ -6324,7 +6274,6 @@ class ClearFuncs(TransportMethods):
         )
         minions = _res.get("minions", list())
         missing = _res.get("missing", list())
-        ssh_minions = _res.get("ssh_minions", False)
 
         auth_key = clear_load.get("key", None)
 
@@ -6658,7 +6607,6 @@ class ClearFuncs(TransportMethods):
         )
         # An alternative to copy may be to pop it
         # payload.pop("_stamp")
-        self._send_ssh_pub(payload, ssh_minions=ssh_minions)
 
         await self._send_pub(payload)
         return {
@@ -6898,20 +6846,6 @@ class ClearFuncs(TransportMethods):
         for chan in self.channels:
             tasks.add(asyncio.create_task(chan.publish(load)))
         await asyncio.gather(*tasks)
-
-    @property
-    def ssh_client(self):
-        if not hasattr(self, "_ssh_client"):
-            self._ssh_client = salt.client.ssh.client.SSHClient(mopts=self.opts)
-        return self._ssh_client
-
-    def _send_ssh_pub(self, load, ssh_minions=False):
-        """
-        Take a load and send it across the network to ssh minions
-        """
-        if self.opts["enable_ssh_minions"] is True and ssh_minions is True:
-            log.debug("Send payload to ssh minions")
-            threading.Thread(target=self.ssh_client.cmd, kwargs=load).start()
 
     def _prep_pub(self, minions, jid, clear_load, extra, missing):
         """

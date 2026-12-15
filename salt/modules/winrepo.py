@@ -14,7 +14,6 @@ import salt.loader
 import salt.output
 import salt.template
 import salt.utils.functools
-import salt.utils.gitfs
 import salt.utils.path
 import salt.utils.platform
 from salt.exceptions import CommandExecutionError, SaltRenderError

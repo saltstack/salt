@@ -28,7 +28,6 @@ import salt.utils.atomicfile
 import salt.utils.dictupdate
 import salt.utils.event
 import salt.utils.files
-import salt.utils.gitfs
 import salt.utils.gzip_util
 import salt.utils.jid
 import salt.utils.job
@@ -75,24 +74,6 @@ def valid_minion_tag(tag, blacklist=MINION_EVENT_BLACKLIST):
         if fnmatch.fnmatch(tag, black):
             return False
     return True
-
-
-def init_git_pillar(opts):
-    """
-    Clear out the ext pillar caches, used when the master starts
-    """
-    ret = []
-    for opts_dict in [x for x in opts.get("ext_pillar", [])]:
-        if "git" in opts_dict:
-            try:
-                pillar = salt.utils.gitfs.GitPillar(opts, opts_dict["git"])
-                ret.append(pillar)
-            except salt.exceptions.FileserverConfigError:
-                if opts.get("git_pillar_verify_config", True):
-                    raise
-                else:
-                    log.critical("Could not initialize git_pillar")
-    return ret
 
 
 def clean_fsbackend(opts):

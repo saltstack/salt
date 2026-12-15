@@ -1161,19 +1161,6 @@ class Pillar:
         """
         if errors is None:
             errors = []
-        try:
-            # Make sure that on-demand git_pillar is fetched before we try to
-            # compile the pillar data. git_pillar will fetch a remote when
-            # the git ext_pillar() func is run, but only for masterless.
-            if self.ext and "git" in self.ext and self.opts.get("__role") != "minion":
-                # Avoid circular import
-                import salt.utils.gitfs as gitfs
-
-                git_pillar = gitfs.GitPillar(self.opts, self.ext["git"])
-                git_pillar.fetch_remotes()
-        except TypeError:
-            # Handle malformed ext_pillar
-            pass
         if "ext_pillar" not in self.opts:
             return pillar, errors
         if not isinstance(self.opts["ext_pillar"], list):

@@ -58,7 +58,7 @@ class BaseCaller:
         # nasty sys.exit() and tick off our developer users
         try:
             if self.opts.get("proxyid"):
-                self.minion = salt.minion.SProxyMinion(opts)
+                raise SaltClientError("Proxy minions are unsupported")
             else:
                 self.minion = salt.minion.SMinion(opts)
         except SaltClientError as exc:

@@ -30,16 +30,8 @@ log = logging.getLogger(__name__)
 
 def get_key(opts):
     if opts.get("keys.cache_driver") == "sqlalchemy":
-        # Imported here so masters using other drivers never load SQLAlchemy.
-        import salt.sqlalchemy  # pylint: disable=import-outside-toplevel
-        import salt.sqlalchemy.key  # pylint: disable=import-outside-toplevel
-
-        if not salt.sqlalchemy.orm_configured():
-            salt.sqlalchemy.configure_orm(opts)
-
-        return salt.sqlalchemy.key.SqlAlchemyKey(opts)
-    else:
-        return Key(opts)
+        raise ValueError("SQLAlchemy key storage is unsupported")
+    return Key(opts)
 
 
 class KeyCLI:

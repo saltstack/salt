@@ -617,15 +617,7 @@ class CkMinions:
 
     @staticmethod
     def factory(opts):
-        # Cache matching falls back to the base implementation by dialect.
-        if opts.get("minion_data_cache") and opts.get("cache") == "sqlalchemy":
-            # Imported here so masters using other drivers never load
-            # SQLAlchemy.
-            import salt.sqlalchemy.minions  # pylint: disable=import-outside-toplevel
-
-            return salt.sqlalchemy.minions.SQLAlchemyCkMinions(opts)
-        else:
-            return CkMinions(opts)
+        return CkMinions(opts)
 
     def _check_nodegroup_minions(self, expr, greedy):  # pylint: disable=unused-argument
         """

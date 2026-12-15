@@ -28,7 +28,6 @@ except ImportError:
 import salt
 import salt.channel.client
 import salt.client
-import salt.client.ssh.client
 import salt.config
 import salt.defaults.events
 import salt.payload
@@ -1817,7 +1816,7 @@ def revoke_auth(preserve_minion_cache=False):
 
 def _get_ssh_or_api_client(cfgfile, ssh=False):
     if ssh:
-        client = salt.client.ssh.client.SSHClient(cfgfile)
+        raise ValueError("SSH transport is unsupported")
     else:
         client = salt.client.get_local_client(cfgfile)
     return client
@@ -1952,7 +1951,7 @@ def cmd_iter(
         salt '*' saltutil.cmd_iter
     """
     if ssh:
-        client = salt.client.ssh.client.SSHClient(__opts__["conf_file"])
+        raise ValueError("SSH transport is unsupported")
     else:
         client = salt.client.get_local_client(__opts__["conf_file"])
     for ret in client.cmd_iter(tgt, fun, arg, timeout, tgt_type, ret, kwarg, **kwargs):

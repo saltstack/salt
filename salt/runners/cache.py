@@ -8,11 +8,9 @@ import os
 
 import salt.cache
 import salt.config
-import salt.fileserver.gitfs
 import salt.payload
 import salt.syspaths
 import salt.utils.args
-import salt.utils.gitfs
 import salt.utils.master
 from salt.exceptions import SaltInvocationError
 from salt.fileserver import clear_lock as _clear_lock
@@ -232,149 +230,6 @@ def clear_all(tgt=None, tgt_type="glob"):
         clear_grains_flag=True,
         clear_mine_flag=True,
     )
-
-
-def clear_git_lock(role, remote=None, **kwargs):
-    """
-    .. versionadded:: 2015.8.2
-
-    Remove the update locks for Salt components (gitfs, git_pillar, winrepo)
-    which use gitfs backend code from salt.utils.gitfs.
-
-    .. note::
-        Running :py:func:`cache.clear_all <salt.runners.cache.clear_all>` will
-        not include this function as it does for pillar, grains, and mine.
-
-        Additionally, executing this function with a ``role`` of ``gitfs`` is
-        equivalent to running ``salt-run fileserver.clear_lock backend=git``.
-
-    role
-        Which type of lock to remove (``gitfs``, ``git_pillar``, or
-        ``winrepo``)
-
-    remote
-        If specified, then any remotes which contain the passed string will
-        have their lock cleared. For example, a ``remote`` value of **github**
-        will remove the lock from all github.com remotes.
-
-    type : update,checkout,mountpoint
-        The types of lock to clear. Can be one or more of ``update``,
-        ``checkout``, and ``mountpoint``, and can be passed either as a
-        comma-separated or Python list.
-
-        .. versionadded:: 2015.8.8
-        .. versionchanged:: 2018.3.0
-            ``mountpoint`` lock type added
-
-    CLI Examples:
-
-    .. code-block:: bash
-
-        salt-run cache.clear_git_lock gitfs
-        salt-run cache.clear_git_lock git_pillar
-        salt-run cache.clear_git_lock git_pillar type=update
-        salt-run cache.clear_git_lock git_pillar type=update,checkout
-        salt-run cache.clear_git_lock git_pillar type='["update", "mountpoint"]'
-    """
-    kwargs = salt.utils.args.clean_kwargs(**kwargs)
-    type_ = salt.utils.args.split_input(
-        kwargs.pop("type", ["update", "checkout", "mountpoint"])
-    )
-    if kwargs:
-        salt.utils.args.invalid_kwargs(kwargs)
-
-    if role == "gitfs":
-        git_objects = [
-            salt.utils.gitfs.GitFS(
-                __opts__,
-                __opts__["gitfs_remotes"],
-            )
-        ]
-    elif role == "git_pillar":
-        git_objects = []
-        for ext_pillar in __opts__["ext_pillar"]:
-            key = next(iter(ext_pillar))
-            if key == "git":
-                if not isinstance(ext_pillar["git"], list):
-                    continue
-                obj = salt.utils.gitfs.GitPillar(
-                    __opts__,
-                    ext_pillar["git"],
-                )
-                git_objects.append(obj)
-    elif role == "winrepo":
-        winrepo_dir = __opts__["winrepo_dir"]
-        winrepo_remotes = __opts__["winrepo_remotes"]
-
-        git_objects = []
-        for remotes, base_dir in (
-            (winrepo_remotes, winrepo_dir),
-            (__opts__["winrepo_remotes_ng"], __opts__["winrepo_dir_ng"]),
-        ):
-            obj = salt.utils.gitfs.WinRepo(
-                __opts__,
-                remotes,
-                cache_root=base_dir,
-            )
-            git_objects.append(obj)
-    else:
-        raise SaltInvocationError(f"Invalid role '{role}'")
-
-    ret = {}
-    for obj in git_objects:
-        for lock_type in type_:
-            cleared, errors = _clear_lock(
-                obj.clear_lock, role, remote=remote, lock_type=lock_type
-            )
-            if cleared:
-                ret.setdefault("cleared", []).extend(cleared)
-            if errors:
-                ret.setdefault("errors", []).extend(errors)
-    if not ret:
-        return "No locks were removed"
-    return ret
-
-
-def cloud(tgt, provider=None):
-    """
-    Return cloud cache data for target.
-
-    .. note:: Only works with glob matching
-
-    tgt
-      Glob Target to match minion ids
-
-    provider
-      Cloud Provider
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt-run cache.cloud 'salt*'
-        salt-run cache.cloud glance.example.org provider=openstack
-    """
-    if not isinstance(tgt, str):
-        return {}
-
-    opts = salt.config.cloud_config(
-        os.path.join(os.path.dirname(__opts__["conf_file"]), "cloud")
-    )
-    if not opts.get("update_cachedir"):
-        return {}
-
-    cloud_cache = __utils__["cloud.list_cache_nodes_full"](opts=opts, provider=provider)
-    if cloud_cache is None:
-        return {}
-
-    ret = {}
-    for driver, providers in cloud_cache.items():
-        for provider, servers in providers.items():
-            for name, data in servers.items():
-                if fnmatch.fnmatch(name, tgt):
-                    ret[name] = data
-                    ret[name]["provider"] = provider
-    return ret
 
 
 def store(bank, key, data, cachedir=None):
