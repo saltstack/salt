@@ -36,11 +36,6 @@ def sync_all(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
     """
     log.debug("Syncing all")
     ret = {}
-    ret["clouds"] = sync_clouds(
-        saltenv=saltenv,
-        extmod_whitelist=extmod_whitelist,
-        extmod_blacklist=extmod_blacklist,
-    )
     ret["modules"] = sync_modules(
         saltenv=saltenv,
         extmod_whitelist=extmod_whitelist,
@@ -71,11 +66,6 @@ def sync_all(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
         extmod_whitelist=extmod_whitelist,
         extmod_blacklist=extmod_blacklist,
     )
-    ret["proxymodules"] = sync_proxymodules(
-        saltenv=saltenv,
-        extmod_whitelist=extmod_whitelist,
-        extmod_blacklist=extmod_blacklist,
-    )
     ret["runners"] = sync_runners(
         saltenv=saltenv,
         extmod_whitelist=extmod_whitelist,
@@ -87,11 +77,6 @@ def sync_all(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
         extmod_blacklist=extmod_blacklist,
     )
     ret["engines"] = sync_engines(
-        saltenv=saltenv,
-        extmod_whitelist=extmod_whitelist,
-        extmod_blacklist=extmod_blacklist,
-    )
-    ret["thorium"] = sync_thorium(
         saltenv=saltenv,
         extmod_whitelist=extmod_whitelist,
         extmod_blacklist=extmod_blacklist,
@@ -142,11 +127,6 @@ def sync_all(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
         extmod_blacklist=extmod_blacklist,
     )
     ret["executors"] = sync_executors(
-        saltenv=saltenv,
-        extmod_whitelist=extmod_whitelist,
-        extmod_blacklist=extmod_blacklist,
-    )
-    ret["wrapper"] = sync_wrapper(
         saltenv=saltenv,
         extmod_whitelist=extmod_whitelist,
         extmod_blacklist=extmod_blacklist,
@@ -333,35 +313,6 @@ def sync_output(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
     )[0]
 
 
-def sync_proxymodules(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
-    """
-    Sync proxy modules from ``salt://_proxy`` to the master
-
-    saltenv : base
-        The fileserver environment from which to sync. To sync from more than
-        one environment, pass a comma-separated list.
-
-    extmod_whitelist : None
-        comma-separated list of modules to sync
-
-    extmod_blacklist : None
-        comma-separated list of modules to blacklist based on type
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt-run saltutil.sync_proxymodules
-    """
-    return salt.utils.extmods.sync(
-        __opts__,
-        "proxy",
-        saltenv=saltenv,
-        extmod_whitelist=extmod_whitelist,
-        extmod_blacklist=extmod_blacklist,
-    )[0]
-
-
 def sync_runners(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
     """
     Sync runners from ``salt://_runners`` to the master
@@ -443,37 +394,6 @@ def sync_engines(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
     return salt.utils.extmods.sync(
         __opts__,
         "engines",
-        saltenv=saltenv,
-        extmod_whitelist=extmod_whitelist,
-        extmod_blacklist=extmod_blacklist,
-    )[0]
-
-
-def sync_thorium(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
-    """
-    .. versionadded:: 2018.3.0
-
-    Sync Thorium from ``salt://_thorium`` to the master
-
-    saltenv: ``base``
-        The fileserver environment from which to sync. To sync from more than
-        one environment, pass a comma-separated list.
-
-    extmod_whitelist
-        comma-separated list of modules to sync
-
-    extmod_blacklist
-        comma-separated list of modules to blacklist based on type
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt-run saltutil.sync_thorium
-    """
-    return salt.utils.extmods.sync(
-        __opts__,
-        "thorium",
         saltenv=saltenv,
         extmod_whitelist=extmod_whitelist,
         extmod_blacklist=extmod_blacklist,
@@ -687,37 +607,6 @@ def sync_fileserver(saltenv="base", extmod_whitelist=None, extmod_blacklist=None
     )[0]
 
 
-def sync_clouds(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
-    """
-    .. versionadded:: 2017.7.0
-
-    Sync cloud modules from ``salt://_clouds`` to the master
-
-    saltenv : base
-        The fileserver environment from which to sync. To sync from more than
-        one environment, pass a comma-separated list.
-
-    extmod_whitelist : None
-        comma-separated list of modules to sync
-
-    extmod_blacklist : None
-        comma-separated list of modules to blacklist based on type
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt-run saltutil.sync_clouds
-    """
-    return salt.utils.extmods.sync(
-        __opts__,
-        "clouds",
-        saltenv=saltenv,
-        extmod_whitelist=extmod_whitelist,
-        extmod_blacklist=extmod_blacklist,
-    )[0]
-
-
 def sync_roster(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
     """
     .. versionadded:: 2017.7.0
@@ -836,37 +725,6 @@ def sync_executors(saltenv="base", extmod_whitelist=None, extmod_blacklist=None)
     return salt.utils.extmods.sync(
         __opts__,
         "executors",
-        saltenv=saltenv,
-        extmod_whitelist=extmod_whitelist,
-        extmod_blacklist=extmod_blacklist,
-    )[0]
-
-
-def sync_wrapper(saltenv="base", extmod_whitelist=None, extmod_blacklist=None):
-    """
-    .. versionadded:: 3007.0
-
-    Sync salt-ssh wrapper modules from ``salt://_wrapper`` to the master.
-
-    saltenv : base
-        The fileserver environment from which to sync. To sync from more than
-        one environment, pass a comma-separated list.
-
-    extmod_whitelist : None
-        comma-seperated list of modules to sync
-
-    extmod_blacklist : None
-        comma-seperated list of modules to blacklist based on type
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt-run saltutil.sync_wrapper
-    """
-    return salt.utils.extmods.sync(
-        __opts__,
-        "wrapper",
         saltenv=saltenv,
         extmod_whitelist=extmod_whitelist,
         extmod_blacklist=extmod_blacklist,

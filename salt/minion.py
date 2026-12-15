@@ -75,7 +75,6 @@ from salt.exceptions import (
     CommandNotFoundError,
     SaltClientError,
     SaltDaemonNotRunning,
-    SaltException,
     SaltInvocationError,
     SaltMasterUnresolvableError,
     SaltReqTimeoutError,
@@ -661,7 +660,6 @@ def master_event(type, master=None):
     event_map = {
         "connected": "__master_connected",
         "disconnected": "__master_disconnected",
-        "failback": "__master_failback",
         "alive": "__master_alive",
     }
 
@@ -1154,7 +1152,7 @@ class MinionBase:
         return []
 
     async def eval_master(
-        self, opts, timeout=60, safe=True, failed=False, failback=False
+        self, opts, timeout=60, safe=True, failed=False
     ):
         """
         Connect to the configured master or run locally with master_type disable.
@@ -2282,31 +2280,10 @@ class Minion(MinionBase):
                 },
                 persist=True,
             )
-            if (
-                self.opts["master_failback"]
-                and "master_list" in self.opts
-                and self.opts["master"] != self.opts["master_list"][0]
-            ):
-                self.schedule.add_job(
-                    {
-                        master_event(type="failback"): {
-                            "function": "status.ping_master",
-                            "seconds": self.opts["master_failback_interval"],
-                            "jid_include": True,
-                            "maxrunning": 1,
-                            "return_job": False,
-                            "kwargs": {"master": self.opts["master_list"][0]},
-                        }
-                    },
-                    persist=True,
-                )
-            else:
-                self.schedule.delete_job(master_event(type="failback"), persist=True)
         else:
             self.schedule.delete_job(
                 master_event(type="alive", master=self.opts["master"]), persist=True
             )
-            self.schedule.delete_job(master_event(type="failback"), persist=True)
 
     def _prep_mod_opts(self):
         """
@@ -5007,30 +4984,9 @@ class Minion(MinionBase):
                     self.opts["master"],
                     data["tag"],
                 )
-        elif tag.startswith(master_event(type="disconnected")) or tag.startswith(
-            master_event(type="failback")
-        ):
-            # if the master disconnect event is for a different master, raise an exception
-            if (
-                tag.startswith(master_event(type="disconnected"))
-                and data["master"] != self.opts["master"]
-            ):
-                # not mine master, ignore
+        elif tag.startswith(master_event(type="disconnected")):
+            if data["master"] != self.opts["master"]:
                 return
-            if tag.startswith(master_event(type="failback")):
-                # if the master failback event is not for the top master, raise an exception
-                if data["master"] != self.opts["master_list"][0]:
-                    raise SaltException(
-                        "Bad master '{}' when mine failback is '{}'".format(
-                            data["master"], self.opts["master"]
-                        )
-                    )
-                # if the master failback event is for the current master, raise an exception
-                elif data["master"] == self.opts["master"][0]:
-                    raise SaltException(
-                        "Already connected to '{}'".format(data["master"])
-                    )
-
             if self.connected:
                 # we are not connected anymore
                 self.connected = False
@@ -5038,7 +4994,7 @@ class Minion(MinionBase):
                 if self.opts["transport"] != "tcp":
                     self.schedule.delete_job(name=master_event(type="alive"))
 
-                log.info("Trying to tune in to next master from master-list")
+                log.info("Reconnecting to configured master")
 
                 if hasattr(self, "pub_channel"):
                     self.pub_channel.on_recv(None)
@@ -5067,7 +5023,6 @@ class Minion(MinionBase):
                     master, self.pub_channel = await self.eval_master(
                         opts=self.opts,
                         failed=True,
-                        failback=tag.startswith(master_event(type="failback")),
                     )
                 except SaltClientError:
                     pass
@@ -5120,34 +5075,13 @@ class Minion(MinionBase):
                             schedule=schedule,
                         )
 
-                        if self.opts["master_failback"] and "master_list" in self.opts:
-                            if self.opts["master"] != self.opts["master_list"][0]:
-                                schedule = {
-                                    "function": "status.ping_master",
-                                    "seconds": self.opts["master_failback_interval"],
-                                    "jid_include": True,
-                                    "maxrunning": 1,
-                                    "return_job": False,
-                                    "kwargs": {"master": self.opts["master_list"][0]},
-                                }
-                                self.schedule.modify_job(
-                                    name=master_event(type="failback"),
-                                    schedule=schedule,
-                                )
-                            else:
-                                self.schedule.delete_job(
-                                    name=master_event(type="failback"), persist=True
-                                )
                 else:
                     self.restart = True
                     self.io_loop.stop()
 
         elif tag.startswith(master_event(type="connected")):
             # handle this event only once. otherwise it will pollute the log
-            # also if master type is failover all the reconnection work is done
-            # by `disconnected` event handler and this event must never happen,
-            # anyway check it to be sure
-            if not self.connected and self.opts["master_type"] != "failover":
+            if not self.connected:
                 log.info("Connection to master %s re-established", self.opts["master"])
                 self.connected = True
                 # modify the __master_alive job to only fire,

@@ -8,18 +8,29 @@ import tempfile
 import time
 from pathlib import Path
 
+import salt.grains.core
+import salt.modules.aptpkg
+import salt.states.pkg
+import salt.utils.mount
+import yaml
+
 import salt.client
 import salt.config
 import salt.key
 import salt.loader
-import salt.modules.aptpkg
-import salt.states.pkg
-import salt.grains.core
-import salt.utils.mount
-import yaml
 
 
 def exercise(root: Path, children: list) -> None:
+    for setting in (
+        {"file_roots": {"dev": [str(root)]}},
+        {"cluster_id": "demo"},
+        {"fileserver_backend": ["gitfs"]},
+    ):
+        try:
+            salt.config.apply_master_config({"root_dir": str(root), **setting})
+        except salt.exceptions.SaltConfigurationError:
+            continue
+        raise AssertionError(f"unsupported setting accepted: {setting}")
     user = pwd.getpwuid(os.getuid()).pw_name
     states = root / "states"
     pillar = root / "pillar"
@@ -52,21 +63,29 @@ blocked:
     - require:
       - test: fail
 """)
+    extensions = root / "extensions"
+    extensions.mkdir()
+    (extensions / "sample.py").write_text(
+        '__virtualname__ = "sample_alias"\n'
+        '__func_alias__ = {"read_": "read"}\n'
+        "def __virtual__(): return __virtualname__\n"
+        'def read_(): return __salt__["grains.get"]("os_family")\n'
+    )
     master = root / "master"
     for name in ("master", "one", "two"):
         role = "master" if name == "master" else "minion"
         directory = root / name
         directory.mkdir()
-        opts = dict(
-            user=user,
-            root_dir=str(directory),
-            log_level="warning",
-            interface="127.0.0.1",
-            publish_port=24505,
-            ret_port=24506,
-            worker_threads=3,
-            transport="zeromq",
-        )
+        opts = {
+            "user": user,
+            "root_dir": str(directory),
+            "log_level": "warning",
+            "interface": "127.0.0.1",
+            "publish_port": 24505,
+            "ret_port": 24506,
+            "worker_threads": 3,
+            "transport": "zeromq",
+        }
         if role == "master":
             opts.update(
                 file_roots={"base": [str(states)]},
@@ -76,6 +95,7 @@ blocked:
         else:
             opts.update(
                 id=name,
+                module_dirs=[str(extensions)],
                 master="127.0.0.1",
                 master_port=24506,
                 acceptance_wait_time=1,
@@ -142,11 +162,13 @@ blocked:
             "two": "missing",
         }
         assert call("one", "grains.get", "os") == {"one": "Debian"}
-        print("pillar isolation and grains passed")
+        assert call("one", "sample_alias.read") == {"one": "Debian"}
+        assert call("one", "test.provider", "pkg") == {"one": "aptpkg"}
+        print("pillar isolation, grains and compatibility providers passed")
         applied = False
         for dry in (True, False, False):
             result = call("one", "state.highstate", test=dry)["one"]
-            assert len(result) == 2
+            assert len(result) == 2, result
             pkg, copy = sorted(result.values(), key=lambda item: item["__run_num__"])
             assert pkg["name"] == "base-files" and pkg["result"] is True
             assert copy["name"] == str(target)
@@ -184,4 +206,9 @@ if __name__ == "__main__":
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGTERM)
             for child in processes:
-                child.wait(timeout=30)
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+                    raise

@@ -2894,5 +2894,3 @@ class Caller:
             func, salt.utils.args.parse_input(args), kwargs
         )
         return func(*args, **kwargs)
-
-

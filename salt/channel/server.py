@@ -22,7 +22,6 @@ except ImportError:
     HAS_SETPROCTITLE = False
 
 import salt.cache
-import salt.cluster
 import salt.crypt
 import salt.daemons.masterapi
 import salt.master

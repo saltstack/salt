@@ -4,7 +4,6 @@ These data can be useful for compiling into stats later.
 """
 
 import collections
-import copy
 import datetime
 import fnmatch
 import itertools
@@ -1741,105 +1740,6 @@ def master(master=None, connected=True):
                 )
 
     return master_connection_status
-
-
-def ping_master(master):
-    """
-    .. versionadded:: 2016.3.0
-
-    Sends ping request to the given master. Fires '__master_failback' event on success.
-    Returns bool result.
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt '*' status.ping_master localhost
-    """
-    if master is None or master == "":
-        return False
-
-    opts = copy.deepcopy(__opts__)
-    opts["master"] = master
-    if "master_ip" in opts:  # avoid 'master ip changed' warning
-        del opts["master_ip"]
-    opts.update(salt.minion.prep_ip_port(opts))
-    try:
-        opts.update(salt.minion.resolve_dns(opts, fallback=False))
-    except Exception:  # pylint: disable=broad-except
-        return False
-
-    timeout = opts.get("auth_timeout", 60)
-    load = {"cmd": "ping"}
-
-    result = False
-    with salt.channel.client.ReqChannel.factory(opts, crypt="clear") as channel:
-        try:
-            payload = channel.send(load, tries=0, timeout=timeout)
-            result = True
-        except Exception as e:  # pylint: disable=broad-except
-            pass
-
-        if result:
-            with salt.utils.event.get_event(
-                "minion", opts=__opts__, listen=False
-            ) as event:
-                event.fire_event(
-                    {"master": master}, salt.minion.master_event(type="failback")
-                )
-
-        return result
-
-
-def proxy_reconnect(proxy_name, opts=None):
-    """
-    Forces proxy minion reconnection when not alive.
-
-    proxy_name
-        The virtual name of the proxy module.
-
-    opts: None
-        Opts dictionary. Not intended for CLI usage.
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt '*' status.proxy_reconnect rest_sample
-    """
-
-    if not opts:
-        opts = __opts__
-
-    if "proxy" not in opts:
-        return False  # fail
-
-    proxy_keepalive_fn = proxy_name + ".alive"
-    if proxy_keepalive_fn not in __proxy__:
-        return False  # fail
-
-    chk_reboot_active_key = proxy_name + ".get_reboot_active"
-    if chk_reboot_active_key in __proxy__ and __proxy__[chk_reboot_active_key]():
-        # if rebooting or shutting down, don't run proxy_reconnect
-        # it interferes with the connection and disrupts the shutdown/reboot
-        # especially
-        minion_id = opts.get("proxyid", "") or opts.get("id", "")
-        log.info(
-            "%s (%s proxy) is rebooting or shutting down. Don't probe connection.",
-            minion_id,
-            proxy_name,
-        )
-        return True
-
-    is_alive = __proxy__[proxy_keepalive_fn](opts)
-    if not is_alive:
-        minion_id = opts.get("proxyid", "") or opts.get("id", "")
-        log.info("%s (%s proxy) is down. Restarting.", minion_id, proxy_name)
-        __proxy__[proxy_name + ".shutdown"](opts)  # safely close connection
-        __proxy__[proxy_name + ".init"](opts)  # reopen connection
-        log.debug("Restarted %s (%s proxy)!", minion_id, proxy_name)
-
-    return True  # success
 
 
 def time_(format="%A, %d. %B %Y %I:%M%p"):

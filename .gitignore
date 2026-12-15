@@ -167,3 +167,4 @@ nox.*.tar.xz
 /.gemini
 venv311/
 venv312/
+/.serena/

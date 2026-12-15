@@ -210,5 +210,3 @@ def exception(message="Test Exception"):
         salt '*' test.exception 'Oh noes!'
     """
     raise Exception(message)
-
-

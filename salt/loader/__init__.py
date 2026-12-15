@@ -1101,28 +1101,6 @@ def fileserver(opts, backends, loaded_base_name=None):
     )
 
 
-def roster(opts, runner=None, utils=None, whitelist=None, loaded_base_name=None):
-    """
-    Returns the roster modules
-
-    :param dict opts: The Salt options dictionary
-    :param LazyLoader runner: A LazyLoader instance returned from ``runner``.
-    :param LazyLoader utils: A LazyLoader instance returned from ``utils``.
-    :param list whitelist: A list of modules which should be whitelisted.
-    :param str loaded_base_name: The imported modules namespace when imported
-                                 by the salt loader.
-    """
-    return LazyLoader(
-        _module_dirs(opts, "roster"),
-        opts,
-        tag="roster",
-        whitelist=whitelist,
-        pack={"__runner__": runner, "__utils__": utils},
-        extra_module_dirs=utils.module_dirs if utils else None,
-        loaded_base_name=loaded_base_name,
-    )
-
-
 def states(
     opts,
     functions,

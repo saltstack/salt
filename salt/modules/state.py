@@ -146,43 +146,6 @@ def _wait(jid, max_queue=0):
     return False
 
 
-def _snapper_pre(opts, jid):
-    """
-    Create a snapper pre snapshot
-    """
-    snapper_pre = None
-    try:
-        if not opts["test"] and __opts__.get("snapper_states"):
-            # Run the snapper pre snapshot
-            snapper_pre = __salt__["snapper.create_snapshot"](
-                config=__opts__.get("snapper_states_config", "root"),
-                snapshot_type="pre",
-                description=f"Salt State run for jid {jid}",
-                __pub_jid=jid,
-            )
-    except Exception:  # pylint: disable=broad-except
-        log.error("Failed to create snapper pre snapshot for jid: %s", jid)
-    return snapper_pre
-
-
-def _snapper_post(opts, jid, pre_num):
-    """
-    Create the post states snapshot
-    """
-    try:
-        if not opts["test"] and __opts__.get("snapper_states") and pre_num:
-            # Run the snapper pre snapshot
-            __salt__["snapper.create_snapshot"](
-                config=__opts__.get("snapper_states_config", "root"),
-                snapshot_type="post",
-                pre_number=pre_num,
-                description=f"Salt State run for jid {jid}",
-                __pub_jid=jid,
-            )
-    except Exception:  # pylint: disable=broad-except
-        log.error("Failed to create snapper pre snapshot for jid: %s", jid)
-
-
 def _get_pause(jid, state_id=None):
     """
     Return the pause information for a given jid
@@ -1359,7 +1322,6 @@ def highstate(test=None, queue=None, state_events=None, **kwargs):
 
         st_.push_active()
         orchestration_jid = kwargs.get("orchestration_jid")
-        snapper_pre = _snapper_pre(opts, kwargs.get("__pub_jid", "called localy"))
         try:
             ret = st_.call_highstate(
                 exclude=kwargs.get("exclude", []),
@@ -1379,7 +1341,6 @@ def highstate(test=None, queue=None, state_events=None, **kwargs):
             ret = _filter_running(ret)
 
         _set_retcode(ret, highstate=st_.building_highstate)
-        _snapper_post(opts, kwargs.get("__pub_jid", "called localy"), snapper_pre)
 
         # Work around Windows multiprocessing bug, set __opts__['test'] back to
         # value from before this function was run.
@@ -1665,7 +1626,6 @@ def sls(
                     high_["__exclude__"].extend(exclude)
                 else:
                     high_["__exclude__"] = exclude
-            snapper_pre = _snapper_pre(opts, kwargs.get("__pub_jid", "called localy"))
             ret = st_.state.call_high(high_, orchestration_jid)
         finally:
             st_.pop_active()
@@ -1701,7 +1661,6 @@ def sls(
                 cfn,
             )
 
-    _snapper_post(opts, kwargs.get("__pub_jid", "called localy"), snapper_pre)
     return ret
 
 
@@ -1797,7 +1756,6 @@ def top(topfn, test=None, queue=None, **kwargs):
         if "saltenv" in kwargs:
             st_.opts["state_top_saltenv"] = kwargs["saltenv"]
         try:
-            snapper_pre = _snapper_pre(opts, kwargs.get("__pub_jid", "called localy"))
             ret = st_.call_highstate(
                 exclude=kwargs.get("exclude", []),
                 cache=kwargs.get("cache", None),
@@ -1810,7 +1768,6 @@ def top(topfn, test=None, queue=None, **kwargs):
         _set_retcode(ret, highstate=st_.building_highstate)
         # Work around Windows multiprocessing bug, set __opts__['test'] back to
         # value from before this function was run.
-        _snapper_post(opts, kwargs.get("__pub_jid", "called localy"), snapper_pre)
         __opts__["test"] = orig_test
         return ret
 
@@ -2617,7 +2574,6 @@ def single(fun, name, test=None, queue=None, **kwargs):
         return err
 
     st_._mod_init(kwargs)
-    snapper_pre = _snapper_pre(opts, kwargs.get("__pub_jid", "called localy"))
     state_ret = st_.call(kwargs)
     if isinstance(state_ret, dict):
         # A single state runs without requisites, so force_mod_watch has no
@@ -2627,7 +2583,6 @@ def single(fun, name, test=None, queue=None, **kwargs):
     _set_retcode(ret)
     # Work around Windows multiprocessing bug, set __opts__['test'] back to
     # value from before this function was run.
-    _snapper_post(opts, kwargs.get("__pub_jid", "called localy"), snapper_pre)
     __opts__["test"] = orig_test
     return ret
 
@@ -2719,7 +2674,6 @@ def pkg(pkg_path, pkg_sum, hash_type, test=None, **kwargs):
             continue
         popts["file_roots"][fn_] = [full]
     st_ = salt.state.State(popts, pillar_override=pillar_override)
-    snapper_pre = _snapper_pre(popts, kwargs.get("__pub_jid", "called locally"))
     chunks, errors = st_.order_chunks(lowstate)
     if errors:
         ret = errors
@@ -2731,7 +2685,6 @@ def pkg(pkg_path, pkg_sum, hash_type, test=None, **kwargs):
     except OSError:
         pass
     _set_retcode(ret)
-    _snapper_post(popts, kwargs.get("__pub_jid", "called locally"), snapper_pre)
     return ret
 
 

@@ -617,47 +617,6 @@ def sync_returners(
     return ret
 
 
-def sync_proxymodules(
-    saltenv=None, refresh=False, extmod_whitelist=None, extmod_blacklist=None
-):
-    """
-    .. versionadded:: 2015.8.2
-
-    Sync proxy modules from ``salt://_proxy`` to the minion
-
-    saltenv
-        The fileserver environment from which to sync. To sync from more than
-        one environment, pass a comma-separated list.
-
-        If not passed, then all environments configured in the :ref:`top files
-        <states-top>` will be checked for proxy modules to sync. If no top
-        files are found, then the ``base`` environment will be synced.
-
-    refresh : True
-        If ``True``, refresh the available execution modules on the minion.
-        This refresh will be performed even if no new proxy modules are synced.
-        Set to ``False`` to prevent this refresh.
-
-    extmod_whitelist : None
-        comma-separated list of modules to sync
-
-    extmod_blacklist : None
-        comma-separated list of modules to blacklist based on type
-
-    CLI Examples:
-
-    .. code-block:: bash
-
-        salt '*' saltutil.sync_proxymodules
-        salt '*' saltutil.sync_proxymodules saltenv=dev
-        salt '*' saltutil.sync_proxymodules saltenv=base,dev
-    """
-    ret = _sync("proxy", saltenv, extmod_whitelist, extmod_blacklist)
-    if refresh:
-        refresh_modules()
-    return ret
-
-
 def sync_matchers(
     saltenv=None, refresh=False, extmod_whitelist=None, extmod_blacklist=None
 ):
@@ -738,46 +697,6 @@ def sync_engines(
     return ret
 
 
-def sync_thorium(
-    saltenv=None, refresh=False, extmod_whitelist=None, extmod_blacklist=None
-):
-    """
-    .. versionadded:: 2018.3.0
-
-    Sync Thorium modules from ``salt://_thorium`` to the minion
-
-    saltenv
-        The fileserver environment from which to sync. To sync from more than
-        one environment, pass a comma-separated list.
-
-        If not passed, then all environments configured in the :ref:`top files
-        <states-top>` will be checked for engines to sync. If no top files are
-        found, then the ``base`` environment will be synced.
-
-    refresh: ``True``
-        If ``True``, refresh the available execution modules on the minion.
-        This refresh will be performed even if no new Thorium modules are synced.
-        Set to ``False`` to prevent this refresh.
-
-    extmod_whitelist
-        comma-separated list of modules to sync
-
-    extmod_blacklist
-        comma-separated list of modules to blacklist based on type
-
-    CLI Examples:
-
-    .. code-block:: bash
-
-        salt '*' saltutil.sync_thorium
-        salt '*' saltutil.sync_thorium saltenv=base,dev
-    """
-    ret = _sync("thorium", saltenv, extmod_whitelist, extmod_blacklist)
-    if refresh:
-        refresh_modules()
-    return ret
-
-
 def sync_output(
     saltenv=None, refresh=True, extmod_whitelist=None, extmod_blacklist=None
 ):
@@ -818,43 +737,6 @@ def sync_output(
 
 
 sync_outputters = salt.utils.functools.alias_function(sync_output, "sync_outputters")
-
-
-def sync_clouds(
-    saltenv=None, refresh=True, extmod_whitelist=None, extmod_blacklist=None
-):
-    """
-    .. versionadded:: 2017.7.0
-
-    Sync cloud modules from ``salt://_cloud`` to the minion
-
-    saltenv : base
-        The fileserver environment from which to sync. To sync from more than
-        one environment, pass a comma-separated list.
-
-    refresh : True
-        If ``True``, refresh the available execution modules on the minion.
-        This refresh will be performed even if no new utility modules are
-        synced. Set to ``False`` to prevent this refresh.
-
-    extmod_whitelist : None
-        comma-separated list of modules to sync
-
-    extmod_blacklist : None
-        comma-separated list of modules to blacklist based on type
-
-    CLI Examples:
-
-    .. code-block:: bash
-
-        salt '*' saltutil.sync_clouds
-        salt '*' saltutil.sync_clouds saltenv=dev
-        salt '*' saltutil.sync_clouds saltenv=base,dev
-    """
-    ret = _sync("clouds", saltenv, extmod_whitelist, extmod_blacklist)
-    if refresh:
-        refresh_modules()
-    return ret
 
 
 def sync_utils(
@@ -1146,55 +1028,6 @@ def sync_executors(
     return ret
 
 
-def sync_wrapper(
-    saltenv=None, refresh=True, extmod_whitelist=None, extmod_blacklist=None
-):
-    """
-    .. versionadded:: 3007.0
-
-    Sync salt-ssh wrapper modules from ``salt://_wrapper`` to the minion.
-
-    saltenv
-        The fileserver environment from which to sync. To sync from more than
-        one environment, pass a comma-separated list.
-
-        If not passed, then all environments configured in the :ref:`top files
-        <states-top>` will be checked for wrappers to sync. If no top files
-        are found, then the ``base`` environment will be synced.
-
-    refresh : True
-        If ``True``, refresh the available wrapper modules on the minion.
-        This refresh will be performed even if no wrappers are synced.
-        Set to ``False`` to prevent this refresh.
-
-    extmod_whitelist : None
-        comma-seperated list of modules to sync
-
-    extmod_blacklist : None
-        comma-seperated list of modules to blacklist based on type
-
-    .. note::
-        This function will raise an error if executed on a traditional (i.e.
-        not masterless) minion.
-
-    CLI Examples:
-
-    .. code-block:: bash
-
-        salt '*' saltutil.sync_wrapper
-        salt '*' saltutil.sync_wrapper saltenv=dev
-        salt '*' saltutil.sync_wrapper saltenv=base,dev
-    """
-    if __opts__["file_client"] != "local":
-        raise CommandExecutionError(
-            "Wrapper modules can only be synced to masterless minions"
-        )
-    ret = _sync("wrapper", saltenv, extmod_whitelist, extmod_blacklist)
-    if refresh:
-        refresh_modules()
-    return ret
-
-
 def sync_all(
     saltenv=None,
     refresh=True,
@@ -1265,7 +1098,6 @@ def sync_all(
     if __opts__["file_client"] == "local":
         # Sync tops first since this might influence the other syncs
         ret["tops"] = sync_tops(saltenv, refresh, extmod_whitelist, extmod_blacklist)
-    ret["clouds"] = sync_clouds(saltenv, False, extmod_whitelist, extmod_blacklist)
     ret["beacons"] = sync_beacons(saltenv, False, extmod_whitelist, extmod_blacklist)
     ret["modules"] = sync_modules(saltenv, False, extmod_whitelist, extmod_blacklist)
     ret["states"] = sync_states(saltenv, False, extmod_whitelist, extmod_blacklist)
@@ -1285,11 +1117,7 @@ def sync_all(
     ret["executors"] = sync_executors(
         saltenv, False, extmod_whitelist, extmod_blacklist
     )
-    ret["proxymodules"] = sync_proxymodules(
-        saltenv, False, extmod_whitelist, extmod_blacklist
-    )
     ret["engines"] = sync_engines(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["thorium"] = sync_thorium(saltenv, False, extmod_whitelist, extmod_blacklist)
     ret["serializers"] = sync_serializers(
         saltenv, False, extmod_whitelist, extmod_blacklist
     )
@@ -1299,9 +1127,6 @@ def sync_all(
     )
     if __opts__["file_client"] == "local":
         ret["pillar"] = sync_pillar(saltenv, False, extmod_whitelist, extmod_blacklist)
-        ret["wrapper"] = sync_wrapper(
-            saltenv, False, extmod_whitelist, extmod_blacklist
-        )
     if refresh:
         # we don't need to call refresh_modules here because it's done by refresh_pillar
         refresh_pillar(clean_cache=clean_pillar_cache)

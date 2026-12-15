@@ -461,5 +461,3 @@ class Minion(
 
 
     # pylint: enable=no-member
-
-

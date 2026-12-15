@@ -1348,21 +1348,7 @@ def mount(
         salt '*' mount.mount /mnt/foo /dev/sdz1 True
     """
     if util != "mount":
-        # This functionality used to live in img.mount_image
-        if util == "guestfs":
-            return __salt__["guestfs.mount"](name, root=device)
-        elif util == "qemu_nbd":
-            mnt = __salt__["qemu_nbd.init"](name, device)
-            if not mnt:
-                return False
-            first = next(iter(mnt.keys()))
-            __context__[f"img.mnt_{first}"] = mnt
-            return first
         return False
-
-    # Darwin doesn't expect defaults when mounting without other options
-    if "defaults" in opts and __grains__["os"] in ["MacOS", "Darwin", "AIX"]:
-        opts = None
 
     if isinstance(opts, str):
         opts = opts.split(",")
@@ -1477,15 +1463,8 @@ def umount(name, device=None, user=None, util="mount", lazy=False):
 
         salt '*' mount.umount /mnt/foo /dev/xvdc1
     """
-    if util == "guestfs":
-        __salt__["guestfs.umount"](name, disk=device)
-        return
-    elif util == "qemu_nbd":
-        # This functionality used to live in img.umount_image
-        if "qemu_nbd.clear" in __salt__:
-            if f"img.mnt_{name}" in __context__:
-                __salt__["qemu_nbd.clear"](__context__[f"img.mnt_{name}"])
-                return
+    if util != "mount":
+        return False
 
     mnts = active()
     if name not in mnts:

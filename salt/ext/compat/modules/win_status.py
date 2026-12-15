@@ -16,7 +16,7 @@ import salt.utils.event
 import salt.utils.platform
 import salt.utils.stringutils
 import salt.utils.win_pdh
-from salt.modules.status import ping_master, time_
+from salt.modules.status import time_
 from salt.utils.functools import namespaced_function
 from salt.utils.network import host_to_ips as _host_to_ips
 
@@ -42,7 +42,6 @@ except ImportError:
     HAS_PSUTIL = False
 
 if salt.utils.platform.is_windows():
-    ping_master = namespaced_function(ping_master, globals())
     time_ = namespaced_function(time_, globals())
 
 __virtualname__ = "status"

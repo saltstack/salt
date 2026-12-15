@@ -37,7 +37,6 @@ def find_file(path, saltenv="base", **kwargs):
     """
     Search the environment for the relative path.
     """
-    actual_saltenv = saltenv
     if "env" in kwargs:
         # "env" is not supported; Use "saltenv".
         kwargs.pop("env")
@@ -46,20 +45,8 @@ def find_file(path, saltenv="base", **kwargs):
     fnd = {"path": "", "rel": ""}
     if os.path.isabs(path):
         return fnd
-    if saltenv not in __opts__["file_roots"]:
-        if "__env__" in __opts__["file_roots"]:
-            log.debug(
-                "salt environment '%s' maps to __env__ file_roots directory", saltenv
-            )
-            saltenv = "__env__"
-        else:
-            log.debug(
-                "Failed to find file(path: %s; saltenv: %s): saltenv not found "
-                "in file_roots",
-                path,
-                saltenv,
-            )
-            return fnd
+    if saltenv != "base" or saltenv not in __opts__["file_roots"]:
+        return fnd
 
     def _add_file_stat(fnd):
         """
@@ -100,13 +87,11 @@ def find_file(path, saltenv="base", **kwargs):
             fnd["path"] = full
             fnd["rel"] = path
             log.debug(
-                "Found file(path: %s; saltenv: %s): %s", path, actual_saltenv, full
+                "Found file(path: %s; saltenv: %s): %s", path, saltenv, full
             )
             return _add_file_stat(fnd)
         return fnd
     for root in __opts__["file_roots"][saltenv]:
-        if saltenv == "__env__":
-            root = root.replace("__env__", actual_saltenv)
         full = os.path.join(root, path)
 
         # Refuse to serve file that is not under the root.
@@ -119,16 +104,16 @@ def find_file(path, saltenv="base", **kwargs):
             fnd["path"] = full
             fnd["rel"] = path
             log.debug(
-                "Found file(path: %s; saltenv: %s): %s", path, actual_saltenv, full
+                "Found file(path: %s; saltenv: %s): %s", path, saltenv, full
             )
             return _add_file_stat(fnd)
     log.debug(
         "Failed to find file(path: %s; saltenv: %s): No file matching '%s' was "
         "found in the '%s' saltenv",
         path,
-        actual_saltenv,
+        saltenv,
         path,
-        actual_saltenv,
+        saltenv,
     )
     return fnd
 
@@ -157,19 +142,12 @@ def serve_file(load, fnd):
     gzip = load.get("gzip", None)
     fpath = os.path.normpath(fnd["path"])
 
-    actual_saltenv = saltenv = load["saltenv"]
-    if saltenv not in __opts__["file_roots"]:
-        if "__env__" in __opts__["file_roots"]:
-            log.debug(
-                "salt environment '%s' maps to __env__ file_roots directory", saltenv
-            )
-            saltenv = "__env__"
-        else:
-            return fnd
+    saltenv = load["saltenv"]
+    if saltenv != "base" or saltenv not in __opts__["file_roots"]:
+        return ret
+
     file_in_root = False
     for root in __opts__["file_roots"][saltenv]:
-        if saltenv == "__env__":
-            root = root.replace("__env__", actual_saltenv)
         # Refuse to serve file that is not under the root.
         if salt.utils.verify.clean_path(
             root, fpath, subdir=True, realpath=not __opts__["fileserver_followsymlinks"]
@@ -273,8 +251,8 @@ def file_hash(load, fnd):
         return ""
     path = fnd["path"]
     saltenv = load["saltenv"]
-    if saltenv not in __opts__["file_roots"] and "__env__" in __opts__["file_roots"]:
-        saltenv = "__env__"
+    if saltenv != "base":
+        return {}
     ret = {}
 
     # if the file doesn't exist, we can't get a hash
@@ -352,15 +330,8 @@ def _file_lists(load, form):
         load.pop("env")
 
     saltenv = load["saltenv"]
-    actual_saltenv = saltenv
-    if saltenv not in __opts__["file_roots"]:
-        if "__env__" in __opts__["file_roots"]:
-            log.debug(
-                "salt environment '%s' maps to __env__ file_roots directory", saltenv
-            )
-            saltenv = "__env__"
-        else:
-            return []
+    if saltenv != "base" or saltenv not in __opts__["file_roots"]:
+        return []
 
     list_cachedir = os.path.join(__opts__["cachedir"], "file_lists", "roots")
     if not os.path.isdir(list_cachedir):
@@ -371,11 +342,11 @@ def _file_lists(load, form):
             return []
     list_cache = os.path.join(
         list_cachedir,
-        f"{salt.utils.files.safe_filename_leaf(actual_saltenv)}.p",
+        f"{salt.utils.files.safe_filename_leaf(saltenv)}.p",
     )
     w_lock = os.path.join(
         list_cachedir,
-        f".{salt.utils.files.safe_filename_leaf(actual_saltenv)}.w",
+        f".{salt.utils.files.safe_filename_leaf(saltenv)}.w",
     )
     cache_match, refresh_cache, save_cache = salt.fileserver.check_file_list_cache(
         __opts__, form, list_cache, w_lock
@@ -460,8 +431,6 @@ def _file_lists(load, form):
                             ret["links"][rel_path] = _translate_sep(link_dest)
 
         for path in __opts__["file_roots"][saltenv]:
-            if saltenv == "__env__":
-                path = path.replace("__env__", actual_saltenv)
             for root, dirs, files in salt.utils.path.os_walk(
                 path, followlinks=__opts__["fileserver_followsymlinks"]
             ):
@@ -514,10 +483,7 @@ def symlink_list(load):
         load.pop("env")
 
     ret = {}
-    if (
-        load["saltenv"] not in __opts__["file_roots"]
-        and "__env__" not in __opts__["file_roots"]
-    ):
+    if load["saltenv"] != "base":
         return ret
 
     prefix = load.get("prefix", "")

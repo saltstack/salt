@@ -2998,5 +2998,3 @@ class SaltRunOptionParser(
 
     def setup_config(self):
         return config.client_config(self.get_config_file_path())
-
-

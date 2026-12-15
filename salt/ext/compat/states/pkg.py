@@ -2790,14 +2790,6 @@ def latest(
                 msg = f"No information found for '{pkg}'."
                 log.error(msg)
                 problems.append(msg)
-            elif (
-                watch_flags
-                and __grains__.get("os") == "Gentoo"
-                and __salt__["portage_config.is_changed_uses"](pkg)
-            ):
-                # Package is up-to-date, but Gentoo USE flags are changing so
-                # we need to add it to the targets
-                targets[pkg] = cur[pkg]
         else:
             # Package either a) is not installed, or b) is installed and has an
             # upgrade available
@@ -3724,53 +3716,6 @@ def mod_watch(name, **kwargs):
         "comment": f"pkg.{sfun} does not work with the watch requisite",
         "result": False,
     }
-
-
-def mod_beacon(name, **kwargs):
-    """
-    Create a beacon to monitor a package or packages
-    based on a beacon state argument.
-
-    .. note::
-        This state exists to support special handling of the ``beacon``
-        state argument for supported state functions. It should not be called directly.
-
-    """
-    ret = {"name": name, "changes": {}, "result": True, "comment": ""}
-
-    sfun = kwargs.pop("sfun", None)
-    supported_funcs = ["installed", "removed"]
-
-    if sfun in supported_funcs:
-        if kwargs.get("beacon"):
-            beacon_module = "pkg"
-
-            beacon_name = f"beacon_{beacon_module}_{name}"
-
-            beacon_kwargs = {
-                "name": beacon_name,
-                "pkgs": kwargs.get("pkgs", [name]),
-                "interval": 60,
-                "beacon_module": beacon_module,
-            }
-
-            ret = __states__["beacon.present"](**beacon_kwargs)
-            return ret
-        else:
-            return {
-                "name": name,
-                "changes": {},
-                "comment": "Not adding beacon.",
-                "result": True,
-            }
-
-    else:
-        return {
-            "name": name,
-            "changes": {},
-            "comment": f"pkg.{sfun} does not work with the mod_beacon state function",
-            "result": False,
-        }
 
 
 def held(name, version=None, pkgs=None, replace=False, **kwargs):

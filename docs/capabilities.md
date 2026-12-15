@@ -79,7 +79,9 @@ Verify generated Jinja dispatch, legacy aliases, Python-rendered SLS, conditiona
 checkout includes and module.run targets against sanitized fixtures. Confirm
 sources for hassio, hermes, openwrt.run, alternatives states, Open vSwitch and
 pdbedit before certification. Stock availability varies even at the reference
-revision. Some Python-like templates fail AST parsing, and the broad walk
-reported three checkout and two configuration exceptions including access or
-parse errors. No inference of absence from inaccessible files. Confirm actual
+revision. Three checkout Python files outside the usual provider directories have
+Python 2 print syntax. One computed template subscript needs runtime evidence.
+The configuration walk encountered two permission errors. The 13 readable
+configuration files establish positive requirements only. No directories
+were probed with elevated privileges for discovery. Confirm actual
 Windows update and winrepo paths offline. No endpoint census was attempted.

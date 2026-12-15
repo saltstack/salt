@@ -11,7 +11,6 @@ import time
 import salt.cache
 import salt.exceptions
 import salt.payload
-import salt.roster
 import salt.transport
 import salt.utils.args
 import salt.utils.data
@@ -1733,16 +1732,6 @@ class CkMinions:
                 and not (isinstance(fun, str) and fun in _MERGE_RESOURCE_FUNS)
             ):
                 _res["minions"] = self._augment_with_resources(_res["minions"])
-            _res["ssh_minions"] = False
-            if self.opts.get("enable_ssh_minions", False) is True and isinstance(
-                "tgt", str
-            ):
-                roster = salt.roster.Roster(self.opts, self.opts.get("roster", "flat"))
-                ssh_minions = roster.targets(expr, tgt_type)
-                if ssh_minions:
-                    _res["minions"].extend(ssh_minions)
-                    _res["ssh_minions"] = True
-                roster.destroy()
         except TargetingError:
             # Matching nothing instead would make a compound "not" match every
             # minion and pass ACL subset checks.

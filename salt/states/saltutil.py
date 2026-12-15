@@ -99,20 +99,6 @@ def sync_beacons(name, **kwargs):
     return _sync_single(name, "beacons", **kwargs)
 
 
-def sync_clouds(name, **kwargs):
-    """
-    Performs the same task as saltutil.sync_clouds module
-    See :mod:`saltutil module for full list of options <salt.modules.saltutil>`
-
-    .. code-block:: yaml
-
-        sync_everything:
-          saltutil.sync_clouds:
-            - refresh: True
-    """
-    return _sync_single(name, "clouds", **kwargs)
-
-
 def sync_engines(name, **kwargs):
     """
     Performs the same task as saltutil.sync_engines module
@@ -225,20 +211,6 @@ def sync_pillar(name, **kwargs):
     return _sync_single(name, "pillar", **kwargs)
 
 
-def sync_proxymodules(name, **kwargs):
-    """
-    Performs the same task as saltutil.sync_proxymodules module
-    See :mod:`saltutil module for full list of options <salt.modules.saltutil>`
-
-    .. code-block:: yaml
-
-        sync_everything:
-          saltutil.sync_proxymodules:
-            - refresh: True
-    """
-    return _sync_single(name, "proxymodules", **kwargs)
-
-
 def sync_matchers(name, **kwargs):
     """
     Performs the same task as saltutil.sync_matchers module
@@ -337,20 +309,6 @@ def sync_resources(name, **kwargs):
     return _sync_single(name, "resources", **kwargs)
 
 
-def sync_thorium(name, **kwargs):
-    """
-    Performs the same task as saltutil.sync_thorium module
-    See :mod:`saltutil module for full list of options <salt.modules.saltutil>`
-
-    .. code-block:: yaml
-
-        sync_everything:
-          saltutil.sync_thorium:
-            - refresh: True
-    """
-    return _sync_single(name, "thorium", **kwargs)
-
-
 def sync_utils(name, **kwargs):
     """
     Performs the same task as saltutil.sync_utils module
@@ -377,19 +335,3 @@ def sync_serializers(name, **kwargs):
             - refresh: True
     """
     return _sync_single(name, "serializers", **kwargs)
-
-
-def sync_wrapper(name, **kwargs):
-    """
-    .. versionadded:: 3007.0
-
-    Performs the same task as saltutil.sync_wrapper module
-    See :mod:`saltutil module for full list of options <salt.modules.saltutil>`
-
-    .. code-block:: yaml
-
-        sync_everything:
-          saltutil.sync_wrapper:
-            - refresh: True
-    """
-    return _sync_single(name, "wrapper", **kwargs)

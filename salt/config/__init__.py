@@ -837,47 +837,10 @@ VALID_OPTS = immutabletypes.freeze(
         "proxy_keep_alive_interval": int,
         # Update intervals
         "roots_update_interval": int,
-        "gitfs_update_interval": int,
-        "git_pillar_update_interval": int,
         "hgfs_update_interval": int,
         "minionfs_update_interval": int,
         "s3fs_update_interval": int,
         "svnfs_update_interval": int,
-        # NOTE: git_pillar_base, git_pillar_fallback, git_pillar_branch,
-        # git_pillar_env, and git_pillar_root omitted here because their values
-        # could conceivably be loaded as non-string types, which is OK because
-        # git_pillar will normalize them to strings. But rather than include all the
-        # possible types they could be, we'll just skip type-checking.
-        "git_pillar_ssl_verify": bool,
-        "git_pillar_global_lock": bool,
-        "git_pillar_user": str,
-        "git_pillar_password": str,
-        "git_pillar_insecure_auth": bool,
-        "git_pillar_privkey": str,
-        "git_pillar_pubkey": str,
-        "git_pillar_passphrase": str,
-        "git_pillar_refspecs": list,
-        "git_pillar_includes": bool,
-        "git_pillar_verify_config": bool,
-        "git_pillar_proxy": str,
-        # NOTE: gitfs_base, gitfs_fallback, gitfs_mountpoint, and gitfs_root omitted
-        # here because their values could conceivably be loaded as non-string types,
-        # which is OK because gitfs will normalize them to strings. But rather than
-        # include all the possible types they could be, we'll just skip type-checking.
-        "gitfs_remotes": list,
-        "gitfs_insecure_auth": bool,
-        "gitfs_privkey": str,
-        "gitfs_pubkey": str,
-        "gitfs_passphrase": str,
-        "gitfs_saltenv_whitelist": list,
-        "gitfs_saltenv_blacklist": list,
-        "gitfs_ssl_verify": bool,
-        "gitfs_global_lock": bool,
-        "gitfs_saltenv": list,
-        "gitfs_ref_types": list,
-        "gitfs_refspecs": list,
-        "gitfs_disable_saltenv_mapping": bool,
-        "gitfs_proxy": str,
         "hgfs_remotes": list,
         "hgfs_mountpoint": str,
         "hgfs_root": str,
@@ -1540,52 +1503,10 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "gpg_decrypt_must_succeed": True,
         # Update intervals
         "roots_update_interval": DEFAULT_INTERVAL,
-        "gitfs_update_interval": DEFAULT_INTERVAL,
-        "git_pillar_update_interval": DEFAULT_INTERVAL,
         "hgfs_update_interval": DEFAULT_INTERVAL,
         "minionfs_update_interval": DEFAULT_INTERVAL,
         "s3fs_update_interval": DEFAULT_INTERVAL,
         "svnfs_update_interval": DEFAULT_INTERVAL,
-        "git_pillar_base": "master",
-        "git_pillar_branch": "master",
-        "git_pillar_env": "",
-        "git_pillar_fallback": "",
-        "git_pillar_root": "",
-        "git_pillar_ssl_verify": True,
-        "git_pillar_global_lock": True,
-        "git_pillar_user": "",
-        "git_pillar_password": "",
-        "git_pillar_insecure_auth": False,
-        "git_pillar_privkey": "",
-        "git_pillar_pubkey": "",
-        "git_pillar_passphrase": "",
-        "git_pillar_refspecs": _DFLT_REFSPECS,
-        "git_pillar_includes": True,
-        "git_pillar_proxy": "",
-        "git_pillar_depth": 1,
-        "git_pillar_ref_types": ["branch", "tag", "sha"],
-        "git_pillar_disable_saltenv_mapping": False,
-        "gitfs_remotes": [],
-        "gitfs_mountpoint": "",
-        "gitfs_root": "",
-        "gitfs_base": "master",
-        "gitfs_fallback": "",
-        "gitfs_user": "",
-        "gitfs_password": "",
-        "gitfs_insecure_auth": False,
-        "gitfs_privkey": "",
-        "gitfs_pubkey": "",
-        "gitfs_passphrase": "",
-        "gitfs_saltenv_whitelist": [],
-        "gitfs_saltenv_blacklist": [],
-        "gitfs_global_lock": True,
-        "gitfs_ssl_verify": True,
-        "gitfs_saltenv": [],
-        "gitfs_ref_types": ["branch", "tag", "sha"],
-        "gitfs_refspecs": _DFLT_REFSPECS,
-        "gitfs_disable_saltenv_mapping": False,
-        "gitfs_proxy": "",
-        "gitfs_depth": 1,
         "unique_jid": False,
         "hash_type": DEFAULT_HASH_TYPE,
         "optimization_order": [0, 1, 2],
@@ -1897,53 +1818,10 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "local": True,
         # Update intervals
         "roots_update_interval": DEFAULT_INTERVAL,
-        "gitfs_update_interval": DEFAULT_INTERVAL,
-        "git_pillar_update_interval": DEFAULT_INTERVAL,
         "hgfs_update_interval": DEFAULT_INTERVAL,
         "minionfs_update_interval": DEFAULT_INTERVAL,
         "s3fs_update_interval": DEFAULT_INTERVAL,
         "svnfs_update_interval": DEFAULT_INTERVAL,
-        "git_pillar_base": "master",
-        "git_pillar_branch": "master",
-        "git_pillar_env": "",
-        "git_pillar_fallback": "",
-        "git_pillar_root": "",
-        "git_pillar_ssl_verify": True,
-        "git_pillar_global_lock": True,
-        "git_pillar_user": "",
-        "git_pillar_password": "",
-        "git_pillar_insecure_auth": False,
-        "git_pillar_privkey": "",
-        "git_pillar_pubkey": "",
-        "git_pillar_passphrase": "",
-        "git_pillar_refspecs": _DFLT_REFSPECS,
-        "git_pillar_includes": True,
-        "git_pillar_verify_config": True,
-        "git_pillar_proxy": "",
-        "git_pillar_depth": 1,
-        "git_pillar_ref_types": ["branch", "tag", "sha"],
-        "git_pillar_disable_saltenv_mapping": False,
-        "gitfs_remotes": [],
-        "gitfs_mountpoint": "",
-        "gitfs_root": "",
-        "gitfs_base": "master",
-        "gitfs_fallback": "",
-        "gitfs_user": "",
-        "gitfs_password": "",
-        "gitfs_insecure_auth": False,
-        "gitfs_privkey": "",
-        "gitfs_pubkey": "",
-        "gitfs_passphrase": "",
-        "gitfs_saltenv_whitelist": [],
-        "gitfs_saltenv_blacklist": [],
-        "gitfs_global_lock": True,
-        "gitfs_ssl_verify": True,
-        "gitfs_saltenv": [],
-        "gitfs_ref_types": ["branch", "tag", "sha"],
-        "gitfs_refspecs": _DFLT_REFSPECS,
-        "gitfs_disable_saltenv_mapping": False,
-        "gitfs_proxy": "",
-        "gitfs_depth": 1,
         "hgfs_remotes": [],
         "hgfs_mountpoint": "",
         "hgfs_root": "",
@@ -2435,120 +2313,6 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "returner.sqlalchemy.retry_delay": 5,
     }
 )
-
-
-# ----- Salt Proxy Minion Configuration Defaults ----------------------------------->
-# These are merged with DEFAULT_MINION_OPTS since many of them also apply here.
-DEFAULT_PROXY_MINION_OPTS = immutabletypes.freeze(
-    {
-        "conf_file": os.path.join(salt.syspaths.CONFIG_DIR, "proxy"),
-        "log_file": os.path.join(salt.syspaths.LOGS_DIR, "proxy"),
-        "add_proxymodule_to_opts": False,
-        "proxy_merge_grains_in_module": True,
-        "extension_modules": os.path.join(salt.syspaths.CACHE_DIR, "proxy", "extmods"),
-        "append_minionid_config_dirs": [
-            "cachedir",
-            "pidfile",
-            "default_include",
-            "extension_modules",
-        ],
-        "default_include": "proxy.d/*.conf",
-        "proxy_merge_pillar_in_opts": False,
-        "proxy_deep_merge_pillar_in_opts": False,
-        "proxy_merge_pillar_in_opts_strategy": "smart",
-        "proxy_mines_pillar": True,
-        # By default, proxies will preserve the connection.
-        # If this option is set to False,
-        # the connection with the remote dumb device
-        # is closed after each command request.
-        "proxy_always_alive": True,
-        "proxy_keep_alive": True,  # by default will try to keep alive the connection
-        "proxy_keep_alive_interval": 1,  # frequency of the proxy keepalive in minutes
-        "pki_dir": os.path.join(salt.syspaths.LIB_STATE_DIR, "pki", "proxy"),
-        "cachedir": os.path.join(salt.syspaths.CACHE_DIR, "proxy"),
-        "sock_dir": os.path.join(salt.syspaths.SOCK_DIR, "proxy"),
-        "features": {},
-    }
-)
-
-# ----- Salt Cloud Configuration Defaults ----------------------------------->
-DEFAULT_CLOUD_OPTS = immutabletypes.freeze(
-    {
-        "verify_env": True,
-        "default_include": "cloud.conf.d/*.conf",
-        # Global defaults
-        "ssh_auth": "",
-        "cachedir": os.path.join(salt.syspaths.CACHE_DIR, "cloud"),
-        "keysize": 4096,
-        "os": "",
-        "script": "bootstrap-salt",
-        "start_action": None,
-        "enable_hard_maps": False,
-        "delete_sshkeys": False,
-        # Custom deploy scripts
-        "deploy_scripts_search_path": "cloud.deploy.d",
-        # Logging defaults
-        "log_file": os.path.join(salt.syspaths.LOGS_DIR, "cloud"),
-        "log_level": "warning",
-        "log_level_logfile": None,
-        "log_datefmt": DFLT_LOG_DATEFMT,
-        "log_datefmt_logfile": DFLT_LOG_DATEFMT_LOGFILE,
-        "log_fmt_console": DFLT_LOG_FMT_CONSOLE,
-        "log_fmt_logfile": DFLT_LOG_FMT_LOGFILE,
-        "log_fmt_jid": DFLT_LOG_FMT_JID,
-        "log_fmt_minion_id": DFLT_LOG_FMT_MINION_ID,
-        "log_granular_levels": {},
-        "log_rotate_max_bytes": 0,
-        "log_rotate_backup_count": 0,
-        "bootstrap_delay": 0,
-        "cache": "localfs",
-        "features": {},
-    }
-)
-
-DEFAULT_API_OPTS = immutabletypes.freeze(
-    {
-        # ----- Salt master settings overridden by Salt-API --------------------->
-        "api_pidfile": os.path.join(salt.syspaths.PIDFILE_DIR, "salt-api.pid"),
-        "api_logfile": os.path.join(salt.syspaths.LOGS_DIR, "api"),
-        "rest_timeout": 300,
-        # <---- Salt master settings overridden by Salt-API ----------------------
-    }
-)
-
-DEFAULT_SPM_OPTS = immutabletypes.freeze(
-    {
-        # ----- Salt master settings overridden by SPM --------------------->
-        "spm_conf_file": os.path.join(salt.syspaths.CONFIG_DIR, "spm"),
-        "formula_path": salt.syspaths.SPM_FORMULA_PATH,
-        "pillar_path": salt.syspaths.SPM_PILLAR_PATH,
-        "reactor_path": salt.syspaths.SPM_REACTOR_PATH,
-        "spm_logfile": os.path.join(salt.syspaths.LOGS_DIR, "spm"),
-        "spm_default_include": "spm.d/*.conf",
-        # spm_repos_config also includes a .d/ directory
-        "spm_repos_config": "/etc/salt/spm.repos",
-        "spm_cache_dir": os.path.join(salt.syspaths.CACHE_DIR, "spm"),
-        "spm_build_dir": os.path.join(salt.syspaths.SRV_ROOT_DIR, "spm_build"),
-        "spm_build_exclude": ["CVS", ".hg", ".git", ".svn"],
-        "spm_db": os.path.join(salt.syspaths.CACHE_DIR, "spm", "packages.db"),
-        "cache": "localfs",
-        "spm_repo_dups": "ignore",
-        # If set, spm_node_type will be either master or minion, but they should
-        # NOT be a default
-        "spm_node_type": "",
-        "spm_share_dir": os.path.join(salt.syspaths.SHARE_DIR, "spm"),
-        # <---- Salt master settings overridden by SPM ----------------------
-    }
-)
-
-VM_CONFIG_DEFAULTS = immutabletypes.freeze(
-    {"default_include": "cloud.profiles.d/*.conf"}
-)
-
-PROVIDER_CONFIG_DEFAULTS = immutabletypes.freeze(
-    {"default_include": "cloud.providers.d/*.conf"}
-)
-# <---- Salt Cloud Configuration Defaults ------------------------------------
 
 
 def _validate_local_roots(opts):
@@ -3513,6 +3277,8 @@ def apply_minion_config(
             opts["saltenv"] = opts["environment"]
 
     _validate_local_roots(opts)
+    if opts.get("master_type") not in ("str", "disable") or not isinstance(opts.get("master"), str):
+        raise salt.exceptions.SaltConfigurationError("Configure a single master address")
 
     opts["__cli"] = salt.utils.stringutils.to_unicode(
         os.path.basename(salt.utils.path.expand(sys.argv[0]))
@@ -3600,7 +3366,6 @@ def apply_minion_config(
 
     # Check and update TLS/SSL configuration
     _update_ssl_config(opts)
-    _update_discovery_config(opts)
 
     if opts["encryption_algorithm"] not in salt.crypt.VALID_ENCRYPTION_ALGORITHMS:
         raise salt.exceptions.SaltConfigurationError(
@@ -3661,36 +3426,6 @@ def _update_disabled_grains(opts):
                 pass
 
 
-def _update_discovery_config(opts):
-    """
-    Update discovery config for all instances.
-
-    :param opts:
-    :return:
-    """
-    if opts.get("discovery") not in (None, False):
-        if opts["discovery"] is True:
-            opts["discovery"] = {}
-        discovery_config = {
-            "attempts": 3,
-            "pause": 5,
-            "port": 4520,
-            "match": "any",
-            "mapping": {},
-        }
-        for key in opts["discovery"]:
-            if key not in discovery_config:
-                raise salt.exceptions.SaltConfigurationError(
-                    f"Unknown discovery option: {key}"
-                )
-        if opts.get("__role") != "minion":
-            for key in ["attempts", "pause", "match"]:
-                del discovery_config[key]
-        opts["discovery"] = salt.utils.dictupdate.update(
-            discovery_config, opts["discovery"], True, True
-        )
-
-
 def master_config(
     path, env_var="SALT_MASTER_CONFIG", defaults=None, exit_on_config_errors=False
 ):
@@ -3747,57 +3482,6 @@ def master_config(
     salt.features.setup_features(opts)
     # Convert to OptsDict for memory efficiency
     return salt.utils.optsdict.OptsDict.from_dict(opts, name="master_config")
-
-
-#: Built-in per-bank cache routing defaults.  Operator-supplied entries
-#: in ``cluster_cache_routing`` win over these; banks absent from both
-#: default to ``"replicate"`` at the call site.  ``"jobs"`` is pinned to
-#: ``"ring"`` so today's single-owner job-return behaviour is preserved
-#: on upgrade (backward compat).
-#:
-#: The lookup uses longest-prefix match on the ``/``-delimited bank name
-#: (``salt/cache/__init__.py:_resolve_bank_routing``), so these keys
-#: match any compound bank below them -- e.g. ``jobs`` catches
-#: ``jobs/loads``, ``jobs/returns/<jid>``, and ``cluster/consensus``
-#: catches both ``cluster/consensus/<node>/cluster`` and
-#: ``cluster/consensus/<node>/cluster/log`` which Raft writes to.
-#:
-#: ``"none"`` means "skip replication entirely" -- used for banks whose
-#: contents are already replicated by a dedicated transport (Raft log
-#: for ``cluster/consensus``, state-sync chunking for
-#: ``cluster/state_sync``) and MUST NOT be fanned out via the cache
-#: facade, since the peer's handler would overwrite its own authoritative
-#: copy with another master's state.
-_CLUSTER_CACHE_ROUTING_DEFAULTS = {
-    "jobs": "ring",
-    "cluster/consensus": "none",
-    "cluster/state_sync": "none",
-}
-
-
-def get_cluster_cache_routing(opts):
-    """
-    Return the effective per-bank cache routing for this master.
-
-    Merges operator-supplied ``opts["cluster_cache_routing"]`` with the
-    built-in defaults.  Operator entries win; built-in entries from
-    ``_CLUSTER_CACHE_ROUTING_DEFAULTS`` (``jobs``, ``cluster/consensus``,
-    ``cluster/state_sync``) are injected only when the operator has not
-    supplied an entry for the same key.  ``"none"`` entries must survive
-    the merge since they are the opt-out marker for banks that own their
-    own replication transport.
-
-    Banks absent from the result default to ``"replicate"`` at the read
-    site (``salt/cache/__init__.py:_resolve_bank_routing`` -- longest-
-    prefix match).
-
-    :param opts: Master opts dict.
-    :returns:    Dict of ``{bank_prefix: "ring"|"replicate"|"none"}``.
-    """
-    merged = dict(opts.get("cluster_cache_routing") or {})
-    for _bank, _mode in _CLUSTER_CACHE_ROUTING_DEFAULTS.items():
-        merged.setdefault(_bank, _mode)
-    return merged
 
 
 def apply_master_config(overrides=None, defaults=None):
@@ -3930,6 +3614,8 @@ def apply_master_config(overrides=None, defaults=None):
 
     prepend_root_dir(opts, prepend_root_dirs)
 
+    if opts.get("syndic_master") not in (None, False, "masterofmasters"):
+        raise salt.exceptions.SaltConfigurationError("Syndic configuration is unsupported")
     if any(opts.get(key) for key in (
         "cluster_id", "cluster_peers", "topology_enabled", "order_masters",
         "enable_ssh_minions", "cluster_cache_replication",
@@ -4005,7 +3691,6 @@ def apply_master_config(overrides=None, defaults=None):
 
     # Check and update TLS/SSL configuration
     _update_ssl_config(opts)
-    _update_discovery_config(opts)
 
     if opts["publish_signing_algorithm"] not in salt.crypt.VALID_SIGNING_ALGORITHMS:
         raise salt.exceptions.SaltConfigurationError(
@@ -4231,5 +3916,3 @@ def client_config(path, env_var="SALT_CLIENT_CONFIG", defaults=None, profile=Non
     _validate_opts(opts)
     salt.features.setup_features(opts)
     return salt.utils.optsdict.OptsDict.from_dict(opts, name="client_config")
-
-

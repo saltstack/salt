@@ -7,7 +7,32 @@ from pathlib import Path
 
 counts = Counter()
 deps = {"runtime": set(), "dev": set()}
-plugins = "auth beacons cache cloud/clouds engines executors fileserver log_handlers matchers metaproxy output pillar proxy queues renderers returners roster runners sdb serializers thorium tokens tops wheel".split()
+plugins = [
+    "auth",
+    "beacons",
+    "cache",
+    "cloud/clouds",
+    "engines",
+    "executors",
+    "fileserver",
+    "log_handlers",
+    "matchers",
+    "metaproxy",
+    "output",
+    "pillar",
+    "proxy",
+    "queues",
+    "renderers",
+    "returners",
+    "roster",
+    "runners",
+    "sdb",
+    "serializers",
+    "thorium",
+    "tokens",
+    "tops",
+    "wheel",
+]
 for name in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0"):
     p = Path(name)
     if not name or not (p.is_file() or p.is_symlink()):
@@ -42,7 +67,7 @@ for name in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\
         "build",
     ):
         deps["dev" if p.stem in ("pytest", "build") else "runtime"].update(
-            re.findall(r"^\w[\w.-]*", p.read_text().lower(), re.M)
+            re.findall(r"^\w[\w.-]*", p.read_text().lower(), re.MULTILINE)
         )
 print(counts)
 for k, v in deps.items():

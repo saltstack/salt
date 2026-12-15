@@ -8,6 +8,7 @@ description = "Portable, distributed, remote execution and configuration managem
 readme = "README.rst"
 requires-python = ">=3.8"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "AUTHORS"]
 authors = [
   {name = "Thomas S Hatch", email = "thatch45@gmail.com"},
 ]
@@ -21,9 +22,6 @@ salt-key = "salt.scripts:salt_key"
 salt-master = "salt.scripts:salt_master"
 salt-minion = "salt.scripts:salt_minion"
 salt-run = "salt.scripts:salt_run"
-
-[tool.setuptools]
-license-files = ["LICENSE", "NOTICE", "AUTHORS"]
 
 [tool.setuptools.dynamic]
 version = {attr = "salt.version.__version__"}

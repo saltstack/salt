@@ -49,7 +49,7 @@ from salt.utils.event import tagify
 from salt.utils.platform import get_machine_identifier as _get_machine_identifier
 from salt.utils.versions import Version
 
-VALID_REF_TYPES = _DEFAULT_MASTER_OPTS["gitfs_ref_types"]
+VALID_REF_TYPES = ("branch", "tag", "sha")
 
 # Optional per-remote params that can only be used on a per-remote basis, and
 # thus do not have defaults in salt/config.py.

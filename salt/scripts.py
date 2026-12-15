@@ -459,5 +459,3 @@ def _supervisor_drop_privileges(config_loader, config_name):
     if user == salt.utils.user.get_user():
         return
     salt.utils.verify.check_user(user)
-
-
