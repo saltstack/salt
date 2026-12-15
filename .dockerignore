@@ -1,0 +1,9 @@
+*
+!salt/
+!requirements/
+!tests/
+!pyproject.toml
+!README.rst
+!LICENSE
+!NOTICE
+!AUTHORS

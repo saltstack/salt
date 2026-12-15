@@ -1,3 +1,0 @@
-towncrier==25.8.0
-looseversion
-packaging

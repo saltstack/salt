@@ -1,0 +1,14 @@
+name: Debian integration
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -f tests/Dockerfile -t reduced-salt .
+      - run: docker run --rm --network none --init reduced-salt
