@@ -718,7 +718,11 @@ class AsyncPubChannel:
             self.connected = True
             if self.event:
                 self.event.fire_event(
-                    {"master": self.opts["master"]}, "__master_connected"
+                    {
+                        "master": self.opts["master"],
+                        "master_port": int(self.opts["master_port"]),
+                    },
+                    "__master_connected",
                 )
             if self._reconnected:
                 # On reconnects, fire a master event to notify that the minion is
@@ -762,7 +766,13 @@ class AsyncPubChannel:
         if self._closing:
             return
         self.connected = False
-        self.event.fire_event({"master": self.opts["master"]}, "__master_disconnected")
+        self.event.fire_event(
+            {
+                "master": self.opts["master"],
+                "master_port": int(self.opts["master_port"]),
+            },
+            "__master_disconnected",
+        )
 
     def _verify_master_signature(self, payload):
         if self.opts.get("sign_pub_messages"):
