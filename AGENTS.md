@@ -16,7 +16,7 @@ Read [ROADMAP.md](ROADMAP.md) before selecting work. This charter defines enduri
 - Native resources expose create, get, update, delete and list with standardized schemas. A generic state implementation provides present, absent and describe. Preserve imperative calls, idempotence and nonmutating dry runs.
 - Prefer current stable Python, uv-managed reproducible environments, native asyncio and uvloop where supported. Isolate blocking operations. Evaluate Cython or Rust with measured evidence; do not invent cryptography.
 - Use Typer for a unified zalt CLI, including master/minion service lifecycle, key management, configuration get/set and Salt-style remote execution. Provide an explicit exec escape for reserved target names.
-- Prefer aio-yte for new templates; preserve Jinja and salt:// compatibility. Keep Salt and Zalt runtime paths separate during migration.
+- The intended default renderer is `yte|jinja`, powered by aio-yte. Define and test its stage ordering and data types explicitly before switching defaults; preserve existing `jinja|yaml` formulas, renderer overrides and salt:// compatibility. Keep Salt and Zalt runtime paths separate during migration.
 - Provide structured events, resource inventory, health, drift and audit history for dashboards and agents. Alert users through Hermes or OpenClaw first; mutations require explicit authorization.
 
 ## Contributor and agent workflow
