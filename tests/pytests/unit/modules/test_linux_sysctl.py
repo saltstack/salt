@@ -580,6 +580,30 @@ def test_resolve_name_ambiguous(proc_sys):
     assert linux_sysctl._resolve_name("a.b.c.d") == "a.b.c.d"
 
 
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "net.ipv4.conf.flannel.1.forwarding = 1",
+        "net.ipv4.conf.flannel/1.forwarding = 1",
+    ],
+)
+def test_assign_dot_in_interface_name(proc_sys, stdout):
+    """
+    Tests assign for an interface which has a dot in its name. sysctl prints
+    the name back with dots, although it was given with a slash.
+    """
+    mock_cmd = MagicMock(
+        return_value={"pid": 1337, "retcode": 0, "stderr": "", "stdout": stdout}
+    )
+    with patch.dict(linux_sysctl.__salt__, {"cmd.run_all": mock_cmd}):
+        ret = linux_sysctl.assign("net.ipv4.conf.flannel.1.forwarding", 1)
+    assert ret == {stdout.split(" = ")[0]: "1"}
+    mock_cmd.assert_called_once_with(
+        ["/usr/sbin/sysctl", "-w", "net.ipv4.conf.flannel/1.forwarding=1"],
+        python_shell=False,
+    )
+
+
 def test_get_dot_in_interface_name(proc_sys):
     """
     Tests get for an interface which has a dot in its name
@@ -612,7 +636,7 @@ def test_persist_dot_in_interface_name(proc_sys, tmp_path, existing):
             "pid": 1337,
             "retcode": 0,
             "stderr": "",
-            "stdout": "net.ipv4.conf.flannel/1.forwarding = 1",
+            "stdout": "net.ipv4.conf.flannel.1.forwarding = 1",
         }
     )
     with patch.dict(linux_sysctl.__salt__, {"cmd.run_all": mock_cmd}):

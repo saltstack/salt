@@ -184,7 +184,9 @@ def assign(name, value):
     # Example:
     #    # sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216"
     #    net.ipv4.tcp_rmem = 4096 87380 16777216
-    regex = re.compile(rf"^{re.escape(name)}\s+=\s+{re.escape(value)}$")
+    # sysctl prints the name with dots, even when it was given with slashes
+    names = "|".join(re.escape(n) for n in {name, name.replace("/", ".")})
+    regex = re.compile(rf"^(?:{names})\s+=\s+{re.escape(value)}$")
 
     if not regex.match(out) or "Invalid argument" in str(err):
         if data["retcode"] != 0 and err:
