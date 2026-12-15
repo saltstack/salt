@@ -2063,6 +2063,16 @@ class MinionManager(MinionBase):
         ):
             masters = [masters]
 
+        # Child opts retain only one endpoint after the manager splits the list.
+        ports_by_host = collections.defaultdict(set)
+        if len(masters) > 1:
+            for address in masters:
+                host, port = parse_host_port(address)
+                ports_by_host[host].add(port or int(self.opts["master_port"]))
+        ambiguous_hosts = frozenset(
+            host for host, ports in ports_by_host.items() if len(ports) > 1
+        )
+
         beacons_leader = True
         schedule_leader = True
         for master in masters:
@@ -2090,6 +2100,7 @@ class MinionManager(MinionBase):
                 loaded_base_name="salt.loader.{}".format(s_opts["master"]),
                 jid_queue=self.jid_queue,
             )
+            minion._ambiguous_master_hosts = ambiguous_hosts
             self._spawn_background(self._connect_minion(minion))
         self.io_loop.call_later(timeout, self._check_minions)
 
@@ -5256,6 +5267,19 @@ class Minion(MinionBase):
                 del self._mine_send_pending[key]
                 del self._mine_send_locks[key]
 
+    _ambiguous_master_hosts = frozenset()
+
+    def _matches_master_event(self, data):
+        master = self.opts["master"]
+        if data["master"] != master:
+            return False
+        if "master_port" in data:
+            return str(data["master_port"]) == str(self.opts["master_port"])
+        if master in self._ambiguous_master_hosts:
+            log.warning("Ignoring ambiguous event for %s without master_port", master)
+            return False
+        return True
+
     async def handle_event(self, package):
         """
         Handle an event from the epull_sock (all local minion events)
@@ -5282,6 +5306,15 @@ class Minion(MinionBase):
         elif tag.startswith("__master_req_channel_payload"):
             request_id, job_master = tag.rsplit("/", 2)[1:]
             if job_master == self.opts["master"]:
+                if _minion.req_channel is None:
+                    # Other channels for this host can still answer the same request.
+                    log.warning(
+                        "Skipping request %s for %s:%s while reconnecting",
+                        request_id,
+                        job_master,
+                        _minion.opts["master_port"],
+                    )
+                    return
                 ret = None
                 try:
                     ret = await _minion.req_channel.send(
@@ -5376,12 +5409,10 @@ class Minion(MinionBase):
         elif tag.startswith(master_event(type="disconnected")) or tag.startswith(
             master_event(type="failback")
         ):
-            # if the master disconnect event is for a different master, raise an exception
             if (
                 tag.startswith(master_event(type="disconnected"))
-                and data["master"] != self.opts["master"]
+                and not self._matches_master_event(data)
             ):
-                # not mine master, ignore
                 return
             if tag.startswith(master_event(type="failback")):
                 # if the master failback event is not for the top master, raise an exception
@@ -5509,6 +5540,8 @@ class Minion(MinionBase):
                     self.io_loop.stop()
 
         elif tag.startswith(master_event(type="connected")):
+            if not self._matches_master_event(data):
+                return
             # handle this event only once. otherwise it will pollute the log
             # also if master type is failover all the reconnection work is done
             # by `disconnected` event handler and this event must never happen,
