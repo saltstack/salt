@@ -10,7 +10,6 @@ import salt.utils.kinds as kinds
 from salt.exceptions import SaltClientError, SaltSystemExit, get_error_message
 from salt.utils import migrations
 from salt.utils import ostruststore as _ostruststore
-from salt.utils.platform import is_junos
 from salt.utils.process import HAS_PSUTIL
 
 # All salt related deprecation warnings should be shown once each!

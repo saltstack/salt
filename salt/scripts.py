@@ -2,18 +2,15 @@
 This module contains the function calls to execute command line scripts
 """
 
-import contextlib
 import functools
 import logging
 import multiprocessing
 import os
 import signal
-import subprocess
 import sys
 import threading
 import time
 import traceback
-import warnings
 from random import randint
 
 import salt.defaults.exitcodes

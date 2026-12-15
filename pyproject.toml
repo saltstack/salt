@@ -39,3 +39,29 @@ salt = ["_pkg.txt", "templates/**/*"]
 [tool.ruff]
 line-length = 88
 exclude = ["ext/pop"]
+builtins = [
+    "__opts__",
+    "__utils__",
+    "__salt__",
+    "__pillar__",
+    "__grains__",
+    "__context__",
+    "__runner__",
+    "__ret__",
+    "__env__",
+    "__low__",
+    "__states__",
+    "__lowstate__",
+    "__running__",
+    "__active_provider_name__",
+    "__master_opts__",
+    "__jid_event__",
+    "__instance_id__",
+    "__salt_system_encoding__",
+    "__proxy__",
+    "__serializers__",
+    "__reg__",
+    "__executors__",
+    "__events__",
+    "__resource_funcs__",
+]

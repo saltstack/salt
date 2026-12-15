@@ -4,7 +4,6 @@ Classes that manage file clients
 
 import contextlib
 import errno
-import ftplib  # nosec
 import http.server
 import logging
 import os

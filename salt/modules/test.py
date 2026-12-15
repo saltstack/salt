@@ -2,13 +2,10 @@
 Module for running arbitrary tests
 """
 
-import builtins
 import logging
 import os
-import random
 import sys
 import time
-import traceback
 
 import salt.exceptions
 import salt.loader
@@ -18,8 +15,6 @@ import salt.utils.hashutils
 import salt.utils.platform
 import salt.utils.versions
 import salt.version
-from salt.config import DEFAULT_HASH_TYPE
-from salt.utils.decorators import depends
 
 __proxyenabled__ = ["*"]
 

@@ -2,7 +2,6 @@
 Return cached data from minions
 """
 
-import fnmatch
 import logging
 import os
 
@@ -12,8 +11,6 @@ import salt.payload
 import salt.syspaths
 import salt.utils.args
 import salt.utils.master
-from salt.exceptions import SaltInvocationError
-from salt.fileserver import clear_lock as _clear_lock
 
 log = logging.getLogger(__name__)
 

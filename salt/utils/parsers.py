@@ -12,7 +12,6 @@
 # pylint: disable=attribute-defined-outside-init,no-self-use
 
 import copy
-import getpass
 import logging
 import optparse  # pylint: disable=deprecated-module
 import os

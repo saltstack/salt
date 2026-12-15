@@ -2551,6 +2551,16 @@ PROVIDER_CONFIG_DEFAULTS = immutabletypes.freeze(
 # <---- Salt Cloud Configuration Defaults ------------------------------------
 
 
+def _validate_local_roots(opts):
+    if opts.get("fileserver_backend") != ["roots"]:
+        raise salt.exceptions.SaltConfigurationError("Only the roots fileserver is supported")
+    if any(opts.get(key) not in (None, "", "base") for key in ("saltenv", "pillarenv")):
+        raise salt.exceptions.SaltConfigurationError("Only the base environment is supported")
+    for key in ("file_roots", "pillar_roots"):
+        if set(opts.get(key, {})) - {"base"}:
+            raise salt.exceptions.SaltConfigurationError(f"{key} supports only base")
+
+
 def _normalize_roots(file_roots):
     """
     Normalize file or pillar roots.
@@ -3502,13 +3512,7 @@ def apply_minion_config(
             )
             opts["saltenv"] = opts["environment"]
 
-    for idx, val in enumerate(opts["fileserver_backend"]):
-        if val in ("git", "hg", "svn", "minion"):
-            new_val = val + "fs"
-            log.debug(
-                "Changed %s to %s in minion opts' fileserver_backend list", val, new_val
-            )
-            opts["fileserver_backend"][idx] = new_val
+    _validate_local_roots(opts)
 
     opts["__cli"] = salt.utils.stringutils.to_unicode(
         os.path.basename(salt.utils.path.expand(sys.argv[0]))
@@ -3868,13 +3872,7 @@ def apply_master_config(overrides=None, defaults=None):
             )
             opts["saltenv"] = opts["environment"]
 
-    for idx, val in enumerate(opts["fileserver_backend"]):
-        if val in ("git", "hg", "svn", "minion"):
-            new_val = val + "fs"
-            log.debug(
-                "Changed %s to %s in master opts' fileserver_backend list", val, new_val
-            )
-            opts["fileserver_backend"][idx] = new_val
+    _validate_local_roots(opts)
 
     if len(opts["sock_dir"]) > len(opts["cachedir"]) + 10:
         opts["sock_dir"] = os.path.join(opts["cachedir"], ".salt-unix")
@@ -3932,53 +3930,14 @@ def apply_master_config(overrides=None, defaults=None):
 
     prepend_root_dir(opts, prepend_root_dirs)
 
-    # When a cluster id is defined, make sure the other necessary bits are
-    # defined.
-    if "cluster_id" not in opts:
-        opts["cluster_id"] = None
-    if opts["cluster_id"] is not None:
-        if not opts.get("cluster_peers", None) and not opts.get("cluster_secret", None):
-            log.warning("Cluster id defined without defining cluster peers")
-            opts["cluster_peers"] = []
-        if not opts.get("cluster_pki_dir", None):
-            log.warning(
-                "Cluster id defined without defining cluster pki, falling back to pki_dir"
-            )
-            opts["cluster_pki_dir"] = opts["pki_dir"]
-    else:
-        if opts.get("cluster_peers", None):
-            log.warning("Cluster peers defined without a cluster_id, ignoring.")
-            opts["cluster_peers"] = []
-        if opts.get("cluster_pki_dir", None):
-            log.warning("Cluster pki dir defined without a cluster_id, ignoring.")
-            opts["cluster_pki_dir"] = None
-
-    # Resolve cache-replication defaults.  The raw DEFAULT_MASTER_OPTS
-    # value is False (non-clustered masters never fan out); flip the
-    # default to True on clustered masters running with an isolated
-    # per-member filesystem, since that's where peers can't see each
-    # other's writes through the cachedir.  Operators can still force
-    # False explicitly in the master config.
-    if (
-        "cluster_cache_replication" not in opts
-        or opts["cluster_cache_replication"] is None
-    ):
-        opts["cluster_cache_replication"] = bool(
-            opts.get("cluster_id") and opts.get("cluster_isolated_filesystem")
-        )
-    # Join-time cache-bank catch-up follows the same master-switch --
-    # enabled when replication is on, operator can force False to
-    # opt out of the join-time bandwidth.
-    if (
-        "cluster_state_sync_cache_banks" not in opts
-        or opts["cluster_state_sync_cache_banks"] is None
-    ):
-        opts["cluster_state_sync_cache_banks"] = bool(
-            opts.get("cluster_cache_replication")
-        )
-    # Merge the default per-bank routing map via the public resolver so
-    # the merge rule has a single source of truth.
-    opts["cluster_cache_routing"] = get_cluster_cache_routing(opts)
+    if any(opts.get(key) for key in (
+        "cluster_id", "cluster_peers", "topology_enabled", "order_masters",
+        "enable_ssh_minions", "cluster_cache_replication",
+    )):
+        raise salt.exceptions.SaltConfigurationError("Only a single master with persistent minions is supported")
+    opts["cluster_cache_replication"] = False
+    opts["cluster_state_sync_cache_banks"] = False
+    opts["cluster_cache_routing"] = {}
 
     # Enabling open mode requires that the value be set to True, and
     # nothing else!
