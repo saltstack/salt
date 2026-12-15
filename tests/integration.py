@@ -1,6 +1,7 @@
 import os
 import pwd
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,11 @@ from pathlib import Path
 import salt.client
 import salt.config
 import salt.key
+import salt.loader
+import salt.modules.aptpkg
+import salt.states.pkg
+import salt.grains.core
+import salt.utils.mount
 import yaml
 
 
@@ -88,6 +94,12 @@ blocked:
             time.sleep(3)
     config = str(master / "master")
     options = salt.config.master_config(config)
+    assert salt.modules.aptpkg.__virtualname__ == "pkg"
+    assert callable(salt.states.pkg.installed)
+    assert salt.grains.core.saltpath()["saltpath"] == salt.syspaths.INSTALL_DIR
+    assert "compat" in Path(salt.utils.mount.__file__).parts
+    raw = salt.loader.raw_mod(options, "pkg_resource", None)
+    assert callable(raw["pkg_resource.parse_targets"])
     keys = salt.key.Key(options)
     for _ in range(90):
         if (Path(options["cachedir"]) / f".{user}_key").exists():
@@ -97,14 +109,13 @@ blocked:
         assert client.key
 
         def call(tgt, fun, *args, **kwargs):
-            answer = client.cmd(
+            return client.cmd(
                 tgt,
                 fun,
                 list(args),
                 kwarg=kwargs,
                 timeout=5 if fun == "test.ping" else 60,
             )
-            return answer
 
         def wait_for(check):
             for _ in range(100):
@@ -156,6 +167,14 @@ blocked:
 
 
 if __name__ == "__main__":
+    if (
+        not __debug__
+        or os.getuid() == 0
+        or {name for _, name in socket.if_nameindex()} != {"lo"}
+    ):
+        sys.exit(
+            "Run unprivileged inside the isolated test image with assertions enabled"
+        )
     processes = []
     with tempfile.TemporaryDirectory() as tmp:
         try:

@@ -133,6 +133,11 @@ def _module_dirs(
         tag = ext_type
     sys_types = [os.path.join(base_path or str(SALT_BASE_PATH), int_type or ext_type)]
 
+    kind = int_type or ext_type
+    if base_path is None and kind in ("modules", "states", "grains", "utils"):
+        # External extensions and core retain precedence over bundled providers.
+        sys_types.append(str(SALT_BASE_PATH / "ext" / "compat" / kind))
+
     if opts.get("extension_modules"):
         ext_types = [os.path.join(opts["extension_modules"], ext_type)]
     else:
@@ -1672,7 +1677,7 @@ def call(fun, **kwargs):
     loaded_base_name = kwargs.pop("loaded_base_name", None)
 
     funcs = LazyLoader(
-        [str(SALT_BASE_PATH / "modules")] + dirs,
+        _module_dirs({}, "modules", ext_dirs=False) + dirs,
         None,
         tag="modules",
         virtual_enable=False,

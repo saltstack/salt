@@ -625,21 +625,11 @@ __saltstack_version__ = SaltStackVersion.next_release()
 
 # ----- Dynamic/Runtime Salt Version Information -------------------------------------------------------------------->
 def __discover_version(saltstack_version):
-    # This might be a 'python setup.py develop' installation type. Let's
-    # discover the version information at runtime.
     import subprocess
 
-    if "SETUP_DIRNAME" in globals():
-        # This is from the exec() call in Salt's setup.py
-        cwd = SETUP_DIRNAME  # pylint: disable=E0602
-        if not os.path.exists(os.path.join(cwd, ".git")):
-            # This is not a Salt git checkout!!! Don't even try to parse...
-            return saltstack_version
-    else:
-        cwd = os.path.abspath(os.path.dirname(__file__))
-        if not os.path.exists(os.path.join(os.path.dirname(cwd), ".git")):
-            # This is not a Salt git checkout!!! Don't even try to parse...
-            return saltstack_version
+    cwd = os.path.abspath(os.path.dirname(__file__))
+    if not os.path.exists(os.path.join(os.path.dirname(cwd), ".git")):
+        return saltstack_version
 
     try:
         kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)

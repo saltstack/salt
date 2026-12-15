@@ -75,15 +75,7 @@ else:
                 __generated_syspaths, key, None
             )  # missing variables defaulted to None
 
-# Let's find out the path of this module
-if "SETUP_DIRNAME" in globals():
-    # This is from the exec() call in Salt's setup.py
-    # pylint: disable=undefined-variable
-    __THIS_FILE = os.path.join(SETUP_DIRNAME, "salt", "syspaths.py")
-    # pylint: enable=undefined-variable
-else:
-    __THIS_FILE = __file__
-
+__THIS_FILE = __file__
 
 # These values are always relative to salt's installation directory
 INSTALL_DIR = os.path.dirname(os.path.realpath(__THIS_FILE))

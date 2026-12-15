@@ -3265,8 +3265,9 @@ def saltpath():
     """
     # Provides:
     #   saltpath
-    salt_path = os.path.abspath(os.path.join(__file__, os.path.pardir))
-    return {"saltpath": os.path.dirname(salt_path)}
+    import salt.syspaths
+
+    return {"saltpath": salt.syspaths.INSTALL_DIR}
 
 
 def saltversion():
