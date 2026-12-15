@@ -20,7 +20,7 @@ Score = I / E. Select the highest-scoring ready task; dependencies, security fix
 | Z05 | Zalt package and Typer CLI | 5 | 2 | 2.50 | Z03,Z04 | Separate entry point/runtime paths; ping/highstate forwarding, structured output, exit codes and reserved-target escape |
 | Z06 | Configuration and service CLI | 4 | 2 | 2.00 | Z05 | Schema-aware get/set/list/validate, secret masking, idempotent master/minion install/start/stop/status/uninstall |
 | Z07 | POP characterization and integration | 4 | 2 | 2.00 | Z00,Z03 | Existing POP tests run; inspect hub/loader/contracts; local package integrates through uv |
-| Z08 | Default `yte\|jinja` renderer (aio-yte) | 4 | 2 | 2.00 | Z03,Z04 | Specify stage ordering and intermediate data types; test native YTE, mixed templates, existing `jinja\|yaml` formulas, renderer overrides and salt:// behavior before changing the default |
+| Z08 | Default `jinja\|yte` renderer (aio-yte) | 4 | 2 | 2.00 | Z03,Z04 | Run Jinja text preprocessing then aio-yte structured YAML rendering; verify intermediate data types; test native YTE, mixed templates, existing `jinja\|yaml` formulas, renderer overrides and salt:// behavior before changing the default |
 | Z09 | Structured event and audit schema | 4 | 2 | 2.00 | Z04,Z05 | Versioned events with severity, actor, target, correlation, outcome; redaction and authorization tested |
 | Z10 | Compatibility comparison suite | 5 | 3 | 1.67 | Z04,Z05 | Independent equivalent fixtures compare normalized results, final state, requisites and failures |
 | Z11 | CRUD+List resource contract | 5 | 3 | 1.67 | Z07,Z10 | Typed create/get/update/delete/list, stable resource ID, normalized output, explicit errors, dry-run contract |
