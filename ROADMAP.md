@@ -57,3 +57,14 @@ Apache-2.0 is the intended project license. Existing third-party rights and noti
 Python-first, with optional measured Cython/Rust experiments. Do not replace secure transport or cryptography without a reviewed design. Preserve compatibility via adapters rather than requiring all legacy extensions to adopt native contracts. Keep operational secrets and real infrastructure details outside this public repository.
 
 AI agents should observe and alert first. Every mutation must be authorized, deterministic and auditable. Production changes are outside contributor authority.
+
+## Phase 1 evidence
+
+See [the reduction report](docs/reduction-report.md) and
+[capability manifest](docs/capabilities.md). These items remain open.
+
+- Z00 verified 281 ordinary POP files and the former gitlink revision. Rights and notices still need confirmation.
+- Z01 recorded the reference and static inventory in 0a02131e34. Dynamic extension coverage remains incomplete.
+- Z04 replaced the upstream matrix in fea1af3fac. The reference source and reduced wheel passed the representative Debian harness. Hosted CI and locked tooling remain unverified.
+- Z15 pruned providers in 2b5548316d and separated bundled compatibility paths in 628a09b453. Independent packages and full formula replay are pending.
+- Z02 and Z19 restricted roots and topology in e5d6b232f4, c686ee7dd1 and 4349577d4a. Local base highstate passed. Checkout pinning, remaining environment logic and whole-lab parity are open.
