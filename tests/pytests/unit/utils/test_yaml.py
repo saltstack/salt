@@ -1,3 +1,4 @@
+import io
 import textwrap
 
 import pytest
@@ -6,6 +7,7 @@ from yaml.constructor import ConstructorError
 
 import salt.utils.files
 import salt.utils.yaml as salt_yaml
+import salt.utils.yamlloader as yamlloader
 from tests.support.mock import mock_open, patch
 
 
@@ -185,3 +187,114 @@ def test_load_binary_invalid():
 def test_not_yaml_monkey_patching():
     if hasattr(yaml, "CSafeLoader"):
         assert yaml.SafeLoader != yaml.CSafeLoader
+
+
+# -----------------------------------------------------------------------------
+# Issue #33437: explicit-vs-implicit null sentinel in pillar YAML path.
+# -----------------------------------------------------------------------------
+#
+# When loaded with ``mark_explicit_none=True`` (what the pillar YAML renderer
+# does), the SaltYamlSafeLoader must distinguish an implicit empty ``key:``
+# (which should be collapsed to ``None`` and later dropped by the pillar merge
+# fix for #33437) from an explicit user-written ``null`` / ``~`` (which must
+# still overwrite as before). The implementation marks explicit nulls with
+# ``EXPLICIT_NONE`` so the pillar merge can tell them apart; the compiler
+# unwraps the sentinel before returning. When ``mark_explicit_none=False`` --
+# the default -- all null forms resolve to plain ``None`` just as before, so
+# non-pillar consumers (state SLS, etc.) see no behavior change.
+
+
+def _load_with_explicit_none(src):
+    """Load ``src`` with the pillar-flavored (sentinel-marking) loader."""
+    return yaml.load(
+        io.StringIO(src),
+        Loader=lambda stream: yamlloader.SaltYamlSafeLoader(
+            stream, mark_explicit_none=True
+        ),
+    )
+
+
+def _load_default(src):
+    """Load ``src`` with the default loader (no sentinel marking)."""
+    return yaml.load(io.StringIO(src), Loader=yamlloader.SaltYamlSafeLoader)
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "key: null",
+        "key: ~",
+        "key: Null",
+        "key: NULL",
+    ],
+)
+def test_explicit_null_is_marked_with_sentinel(src):
+    """
+    With ``mark_explicit_none=True``, the user-written forms ``null`` / ``~``
+    / ``Null`` / ``NULL`` must produce the ``EXPLICIT_NONE`` sentinel so the
+    pillar merge treats them as an intentional overwrite.
+    """
+    data = _load_with_explicit_none(src)
+    assert "key" in data
+    value = data["key"]
+    assert isinstance(value, yamlloader._ExplicitNone)
+    assert value is not None
+    # The sentinel must be falsy so templates that guard with ``if value``
+    # continue to work as if the value were ``None``.
+    assert not value
+
+
+def test_implicit_empty_remains_plain_none_with_sentinel_opt_in():
+    """
+    An implicit empty ``key:`` must stay a plain ``None`` even when the loader
+    is marking explicit nulls -- this is what lets the pillar merge drop it
+    without losing an intentional overwrite elsewhere.
+    """
+    data = _load_with_explicit_none("key:")
+    assert data == {"key": None}
+    assert not isinstance(data["key"], yamlloader._ExplicitNone)
+
+
+def test_sentinel_leaves_non_null_values_alone():
+    """
+    Sentinel marking must not touch non-null scalars.
+    """
+    data = _load_with_explicit_none(
+        textwrap.dedent(
+            """
+            a: 1
+            b: hello
+            c: true
+            d: null
+            e:
+            """
+        )
+    )
+    assert data["a"] == 1
+    assert data["b"] == "hello"
+    assert data["c"] is True
+    assert isinstance(data["d"], yamlloader._ExplicitNone)
+    assert data["e"] is None
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "key:",
+        "key: null",
+        "key: ~",
+        "key: Null",
+        "key: NULL",
+    ],
+)
+def test_default_loader_unchanged_no_sentinel(src):
+    """
+    Regression guard: with the default loader (``mark_explicit_none`` left at
+    the default of ``False``), every null form must still resolve to plain
+    ``None`` -- the sentinel is pillar-only and must not leak into state
+    renders or other non-pillar consumers.
+    """
+    data = _load_default(src)
+    assert data == {"key": None}
+    assert data["key"] is None
+    assert not isinstance(data["key"], yamlloader._ExplicitNone)

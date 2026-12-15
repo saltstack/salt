@@ -15,7 +15,41 @@ import salt.utils.stringutils
 BaseLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
-__all__ = ["SaltYamlSafeLoader", "load", "safe_load"]
+__all__ = ["EXPLICIT_NONE", "SaltYamlSafeLoader", "load", "safe_load"]
+
+
+class _ExplicitNone:
+    """
+    Sentinel marker for an explicit ``null`` / ``~`` / ``Null`` / ``NULL``
+    scalar in a pillar YAML source, distinguishing user-intended null from
+    an implicit empty ``key:`` (which PyYAML otherwise collapses to the same
+    Python ``None``).
+
+    This only appears when a :class:`SaltYamlSafeLoader` is instantiated with
+    ``mark_explicit_none=True`` (the pillar YAML renderer path). The pillar
+    compiler unwraps the sentinel back to :data:`None` before returning data
+    to consumers, so this type must not leak outside ``salt/pillar/``.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "<_ExplicitNone>"
+
+    def __bool__(self):
+        return False
+
+    def __eq__(self, other):
+        return isinstance(other, _ExplicitNone)
+
+    def __hash__(self):
+        return hash(_ExplicitNone)
+
+
+#: Singleton instance of :class:`_ExplicitNone`. Callers should compare using
+#: ``isinstance(x, _ExplicitNone)`` rather than identity, but this constant is
+#: what the loader emits.
+EXPLICIT_NONE = _ExplicitNone()
 
 
 # with code integrated from https://gist.github.com/844388
@@ -26,7 +60,7 @@ class SaltYamlSafeLoader(BaseLoader):
     to make things like sls file more intuitive.
     """
 
-    def __init__(self, stream, dictclass=dict):
+    def __init__(self, stream, dictclass=dict, mark_explicit_none=False):
         super().__init__(stream)
         if dictclass is not dict:
             # then assume ordered dict and use it for both !map and !omap
@@ -42,7 +76,22 @@ class SaltYamlSafeLoader(BaseLoader):
         self.add_constructor(
             "tag:yaml.org,2002:binary", type(self).construct_yaml_binary
         )
+        if mark_explicit_none:
+            # Only the pillar YAML renderer opts into sentinel-marking so that
+            # ``_filter_none_overwrites`` can tell an explicit user-written
+            # ``null`` / ``~`` from an implicit empty ``key:`` (issue #33437).
+            #
+            # NOTE: PyYAML's ``add_constructor`` is a classmethod that mutates
+            # the loader class, so we can't use it here -- that would leak the
+            # sentinel-emitting constructor into every future instance,
+            # including non-pillar loads. Install the override on this
+            # instance's own ``yaml_constructors`` dict instead.
+            self.yaml_constructors = dict(self.yaml_constructors)
+            self.yaml_constructors["tag:yaml.org,2002:null"] = type(
+                self
+            ).construct_yaml_explicit_null
         self.dictclass = dictclass
+        self.mark_explicit_none = mark_explicit_none
 
     def construct_yaml_map(self, node):
         data = self.dictclass()
@@ -110,6 +159,27 @@ class SaltYamlSafeLoader(BaseLoader):
     def construct_yaml_str(self, node):
         value = self.construct_scalar(node)
         return salt.utils.stringutils.to_unicode(value)
+
+    def construct_yaml_explicit_null(self, node):
+        """
+        Null-scalar constructor used when ``mark_explicit_none=True``.
+
+        Returns :data:`EXPLICIT_NONE` for a user-written ``null`` / ``~`` /
+        ``Null`` / ``NULL``, and the normal :data:`None` for an implicit empty
+        ``key:``.
+
+        PyYAML represents an implicit empty value as a scalar node whose
+        ``value`` is an empty string and whose ``style`` is unset. The pure
+        Python loader uses ``style is None`` for a plain (unquoted) scalar
+        whereas the C binding uses ``style == ''`` -- both are "no quoting",
+        so we treat either as the implicit form. A rare edge case like
+        ``!!null ''`` (empty string, quoted) is treated as implicit since it
+        is indistinguishable from the unquoted empty at the Python layer; the
+        user can write ``null`` or ``~`` explicitly if they want an overwrite.
+        """
+        if node.value == "" and not node.style:
+            return None
+        return EXPLICIT_NONE
 
     def construct_yaml_binary(self, node):
         try:

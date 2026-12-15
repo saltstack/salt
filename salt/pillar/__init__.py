@@ -24,8 +24,10 @@ import salt.utils.data
 import salt.utils.dictupdate
 import salt.utils.secret
 import salt.utils.url
+import salt.utils.yamlloader
 from salt.exceptions import SaltClientError
 from salt.template import compile_template
+from salt.utils.yamlloader import _ExplicitNone
 from salt.version import __version__
 
 log = logging.getLogger(__name__)
@@ -42,6 +44,77 @@ def update_minion_snapshot(load):
     ``snapshot`` field do not send it, so it defaults to True for them.
     """
     return bool(load.get("snapshot", True)) and not load.get("pillar_override")
+
+
+def _filter_none_overwrites(existing, new_data):
+    """
+    Recursively drop *implicit* ``None`` values that would overwrite an
+    existing non-empty dict during pillar merge.
+
+    Fix for Issue #33437: When a pillar file produces a structure with
+    implicit ``None`` values (e.g., ``{'program': {'modules': None}}`` because
+    a conditional did not match or ``modules:`` was left blank), those values
+    should not silently wipe out data that was previously merged from another
+    pillar file.
+
+    An **explicit** null that the user wrote on purpose (``key: null`` or
+    ``key: ~``) is tagged by the pillar YAML loader with
+    :data:`salt.utils.yamlloader.EXPLICIT_NONE`. Those sentinels are left in
+    place so they still overwrite existing data as before -- the sentinel is
+    unwrapped back to ``None`` in :meth:`Pillar.compile_pillar` before the
+    rendered pillar is returned to consumers.
+    """
+    if not isinstance(new_data, dict):
+        return new_data
+    filtered = {}
+    for key, value in new_data.items():
+        existing_value = existing.get(key) if isinstance(existing, dict) else None
+
+        # EXPLICIT_NONE is not Python ``None``, so the ``value is None`` check
+        # below naturally lets it fall through to the else-branch and be
+        # merged as-is. The isinstance guard here is defensive/documentary.
+        if value is None and not isinstance(value, _ExplicitNone):
+            # If existing value is a non-empty dict, skip this implicit None
+            # to preserve it.
+            if isinstance(existing_value, dict) and existing_value:
+                continue
+            # Otherwise, include None (it's a valid value)
+            filtered[key] = None
+        elif isinstance(value, dict):
+            if isinstance(existing_value, dict):
+                # Recursively filter nested dicts
+                filtered_value = _filter_none_overwrites(existing_value, value)
+                if filtered_value:
+                    filtered[key] = filtered_value
+            else:
+                filtered[key] = value
+        else:
+            filtered[key] = value
+    return filtered
+
+
+def _unwrap_explicit_none(data):
+    """
+    Walk ``data`` and replace :data:`EXPLICIT_NONE` sentinels (left behind by
+    the pillar YAML loader when ``mark_explicit_none=True``) with real
+    :data:`None` values.
+
+    Called once at the very end of :meth:`Pillar.compile_pillar` so downstream
+    consumers of pillar data never see the sentinel type.
+    """
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if isinstance(value, _ExplicitNone):
+                data[key] = None
+            elif isinstance(value, (dict, list)):
+                _unwrap_explicit_none(value)
+    elif isinstance(data, list):
+        for idx, value in enumerate(data):
+            if isinstance(value, _ExplicitNone):
+                data[idx] = None
+            elif isinstance(value, (dict, list)):
+                _unwrap_explicit_none(value)
+    return data
 
 
 def get_pillar(
@@ -1142,9 +1215,16 @@ class Pillar:
                                 ", ".join([f"'{e}'" for e in errors]),
                             )
                             continue
+                        # Fix for Issue #33437: Filter out None values that
+                        # would overwrite existing non-empty dicts before
+                        # merging. If pstate is empty, or only contains None
+                        # values that would overwrite, skip merging entirely.
+                        filtered_pstate = _filter_none_overwrites(pillar, pstate)
+                        if not filtered_pstate:
+                            continue
                         pillar = salt.utils.dictupdate.merge(
                             pillar,
-                            pstate,
+                            filtered_pstate,
                             self.merge_strategy,
                             self.opts.get("renderer", "yaml"),
                             self.opts.get("pillar_merge_lists", False),
@@ -1356,6 +1436,12 @@ class Pillar:
             decrypt_errors = self.decrypt_pillar(pillar)
             if decrypt_errors:
                 pillar.setdefault("_errors", []).extend(decrypt_errors)
+            # Fix for Issue #33437: Unwrap EXPLICIT_NONE sentinels produced by
+            # the pillar YAML loader back to plain ``None`` before any
+            # downstream consumer (log-redaction registry, states, runners,
+            # salt-call, ext pillars that re-read the result) sees the data.
+            # The sentinel must not leak outside this module.
+            _unwrap_explicit_none(pillar)
             self.pillar_data.update(pillar)
             self._update_loader_packs()
             if self.opts.get("pillar_mask_output", False) and self.opts.get(

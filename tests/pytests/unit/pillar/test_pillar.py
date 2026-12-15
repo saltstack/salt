@@ -402,3 +402,232 @@ def test_ext_pillar_after_dunder_pillar(temp_salt_minion):
     assert pillar.functions.pack["__pillar__"]["ext"] == "value"
     assert pillar.functions["pillar.get"]("ext", unmask=True) == "value"
     assert pillar.functions["pillar.get"]("normal", unmask=True) == "value"
+
+
+def test_issue_33437_pillar_merge_empty_pillar_should_preserve_data(
+    temp_salt_minion, tmp_path
+):
+    """
+    Test that merging pillars when one is empty should preserve the non-empty data.
+
+    Issue #33437: When merging pillar data, if one pillar file is empty (e.g., due to
+    conditional rendering that produces no output), None values were overwriting
+    existing non-empty dictionaries. This test verifies that the fix preserves
+    existing data when merging with empty/None values.
+    """
+    # Create pillar roots
+    pillar_base = tmp_path / "base"
+    pillar_base.mkdir(parents=True)
+
+    # First pillar file with data
+    common_pillar = pillar_base / "common.sls"
+    common_pillar.write_text(
+        """
+program:
+  modules:
+    00-definitions.conf: null
+    01-cleanup.conf: null
+"""
+    )
+
+    # Second pillar file that may be empty (conditional rendering)
+    modules_pillar = pillar_base / "modules.sls"
+    modules_pillar.write_text(
+        """
+program:
+  modules:
+    {% if 'test' in grains.get('roles', []) %}
+    10-dostuff.conf: null
+    {% endif %}
+"""
+    )
+
+    # Create top.sls
+    top_sls = pillar_base / "top.sls"
+    top_sls.write_text(
+        """
+base:
+  '*':
+    - common
+    - modules
+"""
+    )
+
+    opts = temp_salt_minion.config.copy()
+    opts["pillar_roots"] = {"base": [str(pillar_base)]}
+
+    # Test case 1: Minion with 'test' role - modules.sls has content
+    grains_with_role = salt.loader.grains(opts)
+    grains_with_role["roles"] = ["test"]
+
+    pillar_with_role = salt.pillar.Pillar(
+        opts, grains_with_role, temp_salt_minion.id, "base"
+    )
+    pillar_data_with_role = pillar_with_role.compile_pillar()
+
+    # Should have all three modules
+    assert "program" in pillar_data_with_role
+    assert "modules" in pillar_data_with_role["program"]
+    modules_with_role = pillar_data_with_role["program"]["modules"]
+    assert "00-definitions.conf" in modules_with_role
+    assert "01-cleanup.conf" in modules_with_role
+    assert "10-dostuff.conf" in modules_with_role
+
+    # Test case 2: Minion without 'test' role - modules.sls produces None for modules
+    # THIS IS WHERE THE BUG OCCURRED - None was overwriting existing data
+    grains_without_role = salt.loader.grains(opts)
+    grains_without_role["roles"] = ["saltmaster"]
+
+    pillar_without_role = salt.pillar.Pillar(
+        opts, grains_without_role, temp_salt_minion.id, "base"
+    )
+    pillar_data_without_role = pillar_without_role.compile_pillar()
+
+    # Expected: Should have the two modules from common.sls (None should not overwrite)
+    assert "program" in pillar_data_without_role, (
+        "Bug: When modules.sls produces None, the entire pillar becomes empty. "
+        "Expected: program key should exist with data from common.sls"
+    )
+    assert (
+        "modules" in pillar_data_without_role["program"]
+    ), "Bug: modules key is missing. Expected: Should have modules from common.sls"
+    modules_without_role = pillar_data_without_role["program"]["modules"]
+    assert (
+        modules_without_role is not None
+    ), "Bug: modules is None. Expected: Should be a dict with data from common.sls"
+    assert "00-definitions.conf" in modules_without_role, (
+        "Bug: Data from common.sls is lost when modules.sls produces None. "
+        "Expected: 00-definitions.conf should be present"
+    )
+    assert "01-cleanup.conf" in modules_without_role, (
+        "Bug: Data from common.sls is lost when modules.sls produces None. "
+        "Expected: 01-cleanup.conf should be present"
+    )
+    # Should NOT have the conditional module
+    assert "10-dostuff.conf" not in modules_without_role
+
+
+@pytest.mark.parametrize(
+    "overwrite_src",
+    [
+        pytest.param(
+            """
+program:
+  modules: null
+""",
+            id="explicit-null",
+        ),
+        pytest.param(
+            """
+program:
+  modules: ~
+""",
+            id="explicit-tilde",
+        ),
+    ],
+)
+def test_issue_33437_explicit_null_still_overwrites(
+    temp_salt_minion, tmp_path, overwrite_src
+):
+    """
+    Counter-test for the #33437 fix: an *explicit* ``null`` / ``~`` written
+    by the user in a later pillar source MUST still overwrite the existing
+    value (replacing it with Python ``None``). Only the *implicit* empty
+    ``key:`` form -- which is typically the accidental result of a Jinja
+    branch producing no content -- is preserved. This proves the fix does
+    not break the behavior that Sxderp flagged in review on PR #68533.
+    """
+    pillar_base = tmp_path / "base"
+    pillar_base.mkdir(parents=True)
+
+    (pillar_base / "common.sls").write_text(
+        """
+program:
+  modules:
+    00-definitions.conf: null
+    01-cleanup.conf: null
+"""
+    )
+    # Explicit null/tilde overwrite - the user wrote this on purpose.
+    (pillar_base / "overwrite.sls").write_text(overwrite_src)
+    (pillar_base / "top.sls").write_text(
+        """
+base:
+  '*':
+    - common
+    - overwrite
+"""
+    )
+
+    opts = temp_salt_minion.config.copy()
+    opts["pillar_roots"] = {"base": [str(pillar_base)]}
+    grains = salt.loader.grains(opts)
+
+    pillar_data = salt.pillar.Pillar(
+        opts, grains, temp_salt_minion.id, "base"
+    ).compile_pillar()
+
+    # The explicit null must have replaced the dict with None.
+    assert "program" in pillar_data
+    assert "modules" in pillar_data["program"]
+    assert pillar_data["program"]["modules"] is None
+
+
+def test_issue_33437_sentinel_does_not_leak_into_compiled_pillar(
+    temp_salt_minion, tmp_path
+):
+    """
+    Regression guard: the ``_ExplicitNone`` sentinel used internally by the
+    pillar YAML loader must never appear in the pillar dict that
+    ``compile_pillar`` returns -- consumers (states, runners, salt-call) only
+    ever see plain Python values. ``compile_pillar`` must unwrap the sentinel
+    back to ``None`` before returning.
+    """
+    import salt.utils.yamlloader
+
+    pillar_base = tmp_path / "base"
+    pillar_base.mkdir(parents=True)
+    (pillar_base / "init.sls").write_text(
+        """
+a:
+  nested: null
+b: ~
+c:
+  deeper:
+    - 1
+    - null
+    - 3
+"""
+    )
+    (pillar_base / "top.sls").write_text(
+        """
+base:
+  '*':
+    - init
+"""
+    )
+
+    opts = temp_salt_minion.config.copy()
+    opts["pillar_roots"] = {"base": [str(pillar_base)]}
+    grains = salt.loader.grains(opts)
+
+    pillar_data = salt.pillar.Pillar(
+        opts, grains, temp_salt_minion.id, "base"
+    ).compile_pillar()
+
+    def _walk(obj):
+        if isinstance(obj, salt.utils.yamlloader._ExplicitNone):
+            return True
+        if isinstance(obj, dict):
+            return any(_walk(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_walk(v) for v in obj)
+        return False
+
+    assert not _walk(pillar_data), (
+        "EXPLICIT_NONE sentinel leaked into compiled pillar: " f"{pillar_data!r}"
+    )
+    # And the explicit nulls should have been unwrapped to plain None.
+    assert pillar_data["a"]["nested"] is None
+    assert pillar_data["b"] is None
+    assert pillar_data["c"]["deeper"][1] is None
