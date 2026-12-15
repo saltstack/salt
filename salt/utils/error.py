@@ -33,7 +33,7 @@ def pack_exception(exc):
     if hasattr(exc, "pack"):
         packed_exception = exc.pack()
     else:
-        packed_exception = {"message": exc.__unicode__(), "args": exc.args}
+        packed_exception = {"message": str(exc), "args": exc.args}
     return packed_exception
 
 
