@@ -2339,7 +2339,9 @@ def filter_by_networks(values, networks):
     """
 
     def _filter(ips, networks):
-        return [ip for ip in ips for net in networks if ipaddress.ip_address(ip) in net]
+        return [
+            ip for ip in ips if any(ipaddress.ip_address(ip) in net for net in networks)
+        ]
 
     if networks is not None:
         networks = [ipaddress.ip_network(network) for network in networks]

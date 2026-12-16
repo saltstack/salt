@@ -1097,6 +1097,12 @@ def test_filter_by_networks_interfaces_dict():
     assert ret == expected
 
 
+def test_filter_by_networks_overlapping_networks():
+    ips = ["10.0.0.1", "10.1.0.1", "192.168.1.1"]
+    networks = ["10.0.0.0/8", "10.0.0.0/24"]
+    assert network.filter_by_networks(ips, networks) == ["10.0.0.1", "10.1.0.1"]
+
+
 def test_filter_by_networks_catch_all():
     ips = [
         "10.0.123.200",
