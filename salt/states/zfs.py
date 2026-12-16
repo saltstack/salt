@@ -524,11 +524,17 @@ def _dataset_present(
             )
         else:
             ## NOTE: create the dataset
+            ##       volume_size already sets volsize (zfs create -V), and zfs
+            ##       create refuses a volsize property in addition to -V
             mod_res = __salt__["zfs.create"](
                 name,
                 **{
                     "create_parent": create_parent,
-                    "properties": properties,
+                    "properties": {
+                        prop: value
+                        for prop, value in properties.items()
+                        if prop != "volsize"
+                    },
                     "volume_size": volume_size,
                     "sparse": sparse,
                 },
