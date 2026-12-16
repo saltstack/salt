@@ -650,6 +650,35 @@ def test_volume_present_new(utils_patch):
         assert ret == zfs.volume_present("myzpool/volume", volume_size="1G")
 
 
+def test_volume_present_new_passes_size_once(utils_patch):
+    """
+    Test that creating a volume passes the size only as volume_size
+
+    zfs create -V sets volsize, and zfs create refuses a volsize property
+    in addition to -V.
+    """
+    mock_exists = MagicMock(return_value=False)
+    mock_create = MagicMock(return_value=OrderedDict([("created", True)]))
+    with patch.dict(zfs.__salt__, {"zfs.exists": mock_exists}), patch.dict(
+        zfs.__salt__, {"zfs.create": mock_create}
+    ), patch.dict(zfs.__utils__, utils_patch):
+        ret = zfs.volume_present(
+            "myzpool/volume", volume_size="1G", properties={"compression": "lz4"}
+        )
+
+    mock_create.assert_called_once_with(
+        "myzpool/volume",
+        create_parent=False,
+        properties={"compression": "lz4"},
+        volume_size=1073741824,
+        sparse=False,
+    )
+    assert ret["result"] is True
+    assert ret["changes"] == {
+        "myzpool/volume": {"compression": "lz4", "volsize": 1073741824}
+    }
+
+
 def test_volume_present_update(utils_patch):
     """
     Test if volume is present (non existing volume)
