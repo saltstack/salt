@@ -2283,6 +2283,7 @@ def parse_host_port(host_port):
       - hostname.domain.tld
       - hostname.domain.tld:5678
       - [1234::5]:5678
+      - [1234::5]
       - 1234::5
       - 10.11.12.13:4567
       - 10.11.12.13
@@ -2290,15 +2291,15 @@ def parse_host_port(host_port):
     host, port = None, None  # default
 
     _s_ = host_port[:]
-    if _s_[0] == "[":
-        if "]" in host_port:
-            host, _s_ = _s_.lstrip("[").rsplit("]", 1)
-            host = ipaddress.IPv6Address(host).compressed
-            if _s_[0] == ":":
-                port = int(_s_.lstrip(":"))
-            else:
-                if len(_s_) > 1:
-                    raise ValueError(f'found ambiguous "{_s_}" port in "{host_port}"')
+    if _s_.startswith("["):
+        if "]" not in host_port:
+            raise ValueError(f'missing "]" in "{host_port}"')
+        host, _s_ = _s_.lstrip("[").rsplit("]", 1)
+        host = ipaddress.IPv6Address(host).compressed
+        if _s_.startswith(":"):
+            port = int(_s_.lstrip(":"))
+        elif _s_:
+            raise ValueError(f'found ambiguous "{_s_}" port in "{host_port}"')
     else:
         if _s_.count(":") == 1:
             host, _hostport_separator_, port = _s_.partition(":")

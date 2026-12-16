@@ -410,6 +410,8 @@ def test_is_loopback(addr, expected):
                 1234,
             ),
         ),
+        ("[2001:0db8:85a3::7334]", (_ip("2001:0db8:85a3::7334").compressed, None)),
+        ("[::1]", ("::1", None)),
     ),
 )
 def test_parse_host_port_good(addr, expected):
@@ -427,6 +429,8 @@ def test_parse_host_port_good(addr, expected):
         "host name",
         "host name:1234",
         "10.10.0.3:abcd",
+        "[::1]x",
+        "[::1",
     ),
 )
 def test_parse_host_port_bad_raises_value_error(addr):
