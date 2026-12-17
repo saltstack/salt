@@ -877,10 +877,11 @@ if [ $1 -gt 1 ] ; then
   # it when ``%pre minion`` detected that case; ``%posttrans minion``
   # (and the FAQ ``cmd.run bg: True`` pattern) restart the service
   # after the transaction completes. See issue #69656.
-  # Guard against non-systemd contexts (image-build chroots). See #71137.
-  if [ ! -f /tmp/.salt-minion-self-upgrade ] \
-     && [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
-    /bin/systemctl try-restart salt-minion.service >/dev/null 2>&1 || :
+  if [ ! -f /tmp/.salt-minion-self-upgrade ]; then
+    # Guard against non-systemd contexts (image-build chroots). See #71137.
+    if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+      /bin/systemctl try-restart salt-minion.service >/dev/null 2>&1 || :
+    fi
   fi
 else
   # Initial installation
