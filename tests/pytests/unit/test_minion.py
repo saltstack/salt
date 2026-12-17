@@ -5356,6 +5356,61 @@ async def test_master_failover_reinit_respects_master_alive_interval(
         assert not calls
 
 
+async def test_master_req_channel_payload_fires_error_when_channel_none(minion_opts):
+    """
+    If a ``__master_req_channel_payload`` event is dispatched while
+    ``req_channel`` is ``None`` -- the window ``_handle_tag_master_disconnected``
+    opens between nulling the old channel and rebuilding the new one -- the
+    ``.send`` attribute lookup raises ``AttributeError``.  The branch must
+    catch that at the use site (an ``is None`` pre-check would race with
+    the same teardown) and fire an explicit ``channel_unavailable`` error
+    on the matching ``__master_req_channel_return/{request_id}`` tag.
+
+    Prior behavior: the ``AttributeError`` propagated to
+    ``MinionManager.handle_event`` which swallowed it with the log line
+    ``Error dispatching event. 'NoneType' object has no attribute 'send'``,
+    and the originating request hung until its own timeout -- which
+    operators saw as a hard failure on a job whose underlying state had
+    actually succeeded.
+    """
+    minion_opts["master"] = "master1"
+    minion = salt.minion.Minion(
+        minion_opts, io_loop=MagicMock(spec=asyncio.AbstractEventLoop)
+    )
+    minion.ready = True
+    minion.req_channel = None
+
+    fired = []
+
+    class _CapturingEvent:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        async def fire_event_async(self, data, tag):
+            fired.append((tag, data))
+
+    request_id = "req-abc-123"
+    tag = f"__master_req_channel_payload/{request_id}/master1"
+    package = salt.utils.event.SaltEvent.pack(
+        tag, {"cmd": "_return", "ret": "irrelevant"}
+    )
+
+    try:
+        with patch("salt.utils.event.get_event", return_value=_CapturingEvent()):
+            await minion.handle_event(package)
+    finally:
+        minion.destroy()
+
+    assert fired, "Expected __master_req_channel_return event to be fired"
+    event_tag, event_data = fired[0]
+    assert event_tag == f"__master_req_channel_return/{request_id}"
+    assert event_data["ret"] is None
+    assert event_data["error"] == "channel_unavailable"
+
+
 async def test_pillar_refresh_marks_request_as_regular_fetch():
     """
     The minion's own pillar refresh is what updates the master's targeting
