@@ -827,7 +827,9 @@ class LazyLoader(salt.utils.lazy.LazyDict):
                         opt_level = 0
                     try:
                         opt_index = self.opts["optimization_order"].index(opt_level)
-                    except KeyError:
+                    except (KeyError, ValueError):
+                        # list.index() raises ValueError when the level is not
+                        # in optimization_order
                         log.trace(
                             "Disallowed optimization level %d for module "
                             "name '%s', skipping. Add %d to the "
