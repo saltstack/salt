@@ -27,6 +27,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import textwrap
 
 import pytest
 
@@ -252,4 +253,220 @@ def test_rpm_built_scriptlets_guarded():
         msg = ["Unguarded systemctl call in built-RPM scriptlet output:"]
         for name, section, line in offenders:
             msg.append(f"  [{name} / {section}] {line}")
+        pytest.fail("\n".join(msg))
+
+
+# Marker the stub systemctl writes when invoked. Real Salt scriptlets
+# redirect ``>/dev/null 2>&1`` on every systemctl call, so stderr/stdout
+# are not reliable signal channels. The stub instead appends to a log
+# file whose path is exported in ``POI_CHROOT_STUB_LOG``; the test reads
+# that file after the scriptlet exits. Filesystem writes survive shell
+# redirects on the calling line.
+_STUB_SENTINEL = "POI_CHROOT_STUB_SYSTEMCTL_INVOKED"
+
+_STUB_SYSTEMCTL = textwrap.dedent(
+    f"""\
+    #!/bin/sh
+    if [ -n "${{POI_CHROOT_STUB_LOG:-}}" ]; then
+        echo "{_STUB_SENTINEL}: $0 $*" >>"$POI_CHROOT_STUB_LOG"
+    fi
+    echo "{_STUB_SENTINEL}: $0 $*" >&2
+    exit 2
+    """
+)
+
+
+def _discover_built_rpms():
+    """
+    Return a list of candidate built-RPM paths using the same discovery
+    rules as ``test_rpm_built_scriptlets_guarded``.
+    """
+    import os
+
+    candidates = []
+    env_path = os.environ.get("SALT_RPM_PATH")
+    if env_path and pathlib.Path(env_path).is_file():
+        candidates.append(pathlib.Path(env_path))
+    repo_root = SPEC_PATH.parents[2]
+    for subdir in ("artifacts/pkg", "artifacts", "pkg/rpm"):
+        d = repo_root / subdir
+        if d.is_dir():
+            candidates.extend(sorted(d.glob("salt-*.rpm")))
+    return [c for c in candidates if c.is_file()]
+
+
+def _split_rpm_scriptlets(scripts_text):
+    """
+    Split ``rpm -qp --scripts`` output into a list of ``(section, body)``
+    tuples. ``section`` is the header line reported by rpm (e.g.
+    ``"preinstall scriptlet (using /bin/sh):"``); ``body`` is the raw
+    shell text under it.
+    """
+    sections = []
+    current_section = None
+    current_body = []
+    for raw in scripts_text.splitlines():
+        if raw.endswith("scriptlet (using /bin/sh):"):
+            if current_section is not None:
+                sections.append((current_section, "\n".join(current_body)))
+            current_section = raw.strip()
+            current_body = []
+            continue
+        if current_section is None:
+            continue
+        current_body.append(raw)
+    if current_section is not None:
+        sections.append((current_section, "\n".join(current_body)))
+    return sections
+
+
+def _rewrite_for_poi_simulation(body, stub_path, missing_path):
+    """
+    Produce a scriptlet body that behaves as if running in a non-systemd
+    chroot:
+
+    * Every absolute ``/bin/systemctl`` / ``/usr/bin/systemctl`` reference
+      is rewritten to ``stub_path``, which writes ``_STUB_SENTINEL`` to
+      stderr when invoked. Absolute paths bypass ``PATH``, so this textual
+      rewrite is the portable alternative to a bind-mount via ``unshare``.
+    * Every ``/run/systemd/system`` reference is rewritten to
+      ``missing_path``, a sentinel path guaranteed not to exist on the
+      test runner (even on a systemd host). A correctly guarded scriptlet
+      will test that path, see it absent, and take the no-op branch.
+
+    The invariant we are testing is: in simulated non-systemd mode, the
+    scriptlet must never invoke systemctl. Both rewrites preserve that
+    invariant exactly.
+    """
+    # Order matters: rewrite the longer / more specific pattern first so
+    # ``/usr/bin/systemctl`` is caught before a bare ``systemctl``.
+    rewritten = body
+    rewritten = rewritten.replace("/usr/bin/systemctl", str(stub_path))
+    rewritten = rewritten.replace("/bin/systemctl", str(stub_path))
+    # Catch bare ``systemctl`` tokens (unlikely in Salt's spec, but cheap
+    # to be safe). Word-boundary regex avoids mangling, e.g.,
+    # ``my_systemctl_helper``.
+    rewritten = re.sub(
+        r"(?<![\w./-])systemctl(?!\w)",
+        str(stub_path),
+        rewritten,
+    )
+    rewritten = rewritten.replace("/run/systemd/system", str(missing_path))
+    return rewritten
+
+
+def _run_scriptlet_in_simulation(body, stub_path, missing_path, arg, cwd):
+    """
+    Execute a rewritten scriptlet body under ``bash`` with ``$1=arg``.
+    Return ``(completed_process, stub_log_contents)``. Callers inspect
+    ``stub_log_contents`` for ``_STUB_SENTINEL`` -- it is written by the
+    stub systemctl via an append to a path in ``POI_CHROOT_STUB_LOG``,
+    which survives the ``>/dev/null 2>&1`` redirects on real systemctl
+    call sites.
+    """
+    rewritten = _rewrite_for_poi_simulation(body, stub_path, missing_path)
+    script_file = cwd / f"scriptlet.{arg}.sh"
+    script_file.write_text(rewritten)
+    stub_log = cwd / "stub.log"
+    env = {
+        "PATH": f"{stub_path.parent}:/usr/bin:/bin",
+        "HOME": str(cwd),
+        "POI_CHROOT_STUB_LOG": str(stub_log),
+    }
+    result = subprocess.run(
+        ["bash", str(script_file), str(arg)],
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    log_contents = stub_log.read_text() if stub_log.exists() else ""
+    return result, log_contents
+
+
+@pytest.mark.skipif(
+    not shutil.which("rpm"), reason="rpm tool required to inspect built RPMs"
+)
+@pytest.mark.skipif(
+    not shutil.which("bash"), reason="bash required to execute scriptlets"
+)
+def test_rpm_scriptlets_short_circuit_in_poi_chroot_simulation(tmp_path):
+    """
+    End-to-end regression test for saltstack/salt#71137.
+
+    For every scriptlet in a built salt RPM, simulate a Photon OS POI
+    stage-1 chroot by:
+
+    * textually rewriting every ``/bin/systemctl`` / ``/usr/bin/systemctl``
+      to a stub shell script that writes a unique sentinel to stderr and
+      exits 2, and
+    * textually rewriting every ``/run/systemd/system`` reference to a
+      sentinel path guaranteed not to exist on the runner.
+
+    We then execute the rewritten scriptlet under ``bash`` for both
+    ``$1=1`` (fresh install) and ``$1=2`` (upgrade). The invariant: in a
+    non-systemd environment, the scriptlet must never invoke systemctl.
+    If the sentinel appears in stderr, a guard is missing or broken.
+
+    Exit code is intentionally ignored -- scriptlets call ``useradd``,
+    ``chown``, procfs walkers, etc., which may fail outside a real RPM
+    transaction. The only failure signal is the stub sentinel.
+
+    Textual rewrite is used in place of a ``unshare`` + ``mount --bind``
+    sandbox so the test runs anywhere ``bash`` + ``rpm`` are available
+    (no CAP_SYS_ADMIN, no user namespaces required). The rewrite
+    preserves the invariant exactly: a correctly guarded scriptlet still
+    tests the (now non-existent) sentinel path and takes the no-op
+    branch; a broken guard still reaches the (now-stubbed) systemctl and
+    is caught by the sentinel.
+    """
+    candidates = _discover_built_rpms()
+    if not candidates:
+        pytest.skip("no built salt RPM available (set SALT_RPM_PATH)")
+
+    stub_path = tmp_path / "bin" / "systemctl"
+    stub_path.parent.mkdir(parents=True, exist_ok=True)
+    stub_path.write_text(_STUB_SYSTEMCTL)
+    stub_path.chmod(0o755)
+
+    # Sentinel path for ``/run/systemd/system``. Keep it under tmp_path
+    # so each pytest run uses a unique, non-existent absolute path.
+    missing_path = tmp_path / "no-such-run-systemd-system"
+    assert not missing_path.exists()
+
+    offenders = []
+    for rpm_path in candidates:
+        try:
+            scripts = subprocess.run(
+                ["rpm", "-qp", "--scripts", str(rpm_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        except subprocess.CalledProcessError as exc:
+            pytest.skip(f"rpm -qp failed on {rpm_path}: {exc}")
+        for section, body in _split_rpm_scriptlets(scripts):
+            if not body.strip():
+                continue
+            for arg in (1, 2):
+                run_cwd = tmp_path / f"{rpm_path.name}.{section.split()[0]}.{arg}"
+                run_cwd.mkdir(parents=True, exist_ok=True)
+                _result, log = _run_scriptlet_in_simulation(
+                    body, stub_path, missing_path, arg, run_cwd
+                )
+                if _STUB_SENTINEL in log:
+                    offenders.append((rpm_path.name, section, arg, log.strip()))
+
+    if offenders:
+        msg = [
+            "systemctl invoked from scriptlet in simulated non-systemd "
+            "POI chroot. The /run/systemd/system guard is missing or "
+            "broken on one or more scriptlet branches:",
+        ]
+        for name, section, arg, log in offenders:
+            msg.append(f"  [{name} / {section} / $1={arg}]")
+            for line in log.splitlines():
+                msg.append(f"    {line}")
         pytest.fail("\n".join(msg))
