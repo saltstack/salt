@@ -37,10 +37,24 @@ SPEC_PATH = pathlib.Path(__file__).resolve().parents[3] / "pkg" / "rpm" / "salt.
 _SCRIPTLET_SECTIONS = ("%pre", "%post", "%preun", "%postun", "%posttrans")
 
 # Any shell line that would reach for systemctl -- the direct binary or
-# the ``%systemd_*`` macros that expand to systemctl calls.
+# the ``%systemd_*`` macros that expand to systemctl calls. We strip
+# ``[ ... ]`` test expressions before matching so that the guard line
+# itself (which uses ``[ -x /bin/systemctl ]``) does not appear to be
+# a systemctl invocation.
 _SYSTEMCTL_CALL = re.compile(
     r"(?:^|\s)(?:/bin/|/usr/bin/)?systemctl\s|%systemd_(?:post|preun|postun)\b"
 )
+_TEST_EXPR = re.compile(r"\[\s[^]]*\s\]")
+
+
+def _strip_test_expressions(line):
+    """
+    Remove ``[ ... ]`` shell test expressions from a line so
+    ``[ -x /bin/systemctl ]`` in a guard condition does not look like
+    a systemctl call to ``_SYSTEMCTL_CALL``.
+    """
+    return _TEST_EXPR.sub("", line)
+
 
 # The canonical guard. Must appear on a line preceding the systemctl
 # call within the same scriptlet, with no intervening ``fi`` that would
@@ -135,7 +149,7 @@ def _find_unguarded_systemctl(body_lines):
             if stack:
                 stack.pop()
             continue
-        if _SYSTEMCTL_CALL.search(line) and not any(stack):
+        if _SYSTEMCTL_CALL.search(_strip_test_expressions(line)) and not any(stack):
             offenders.append((lineno, line.rstrip()))
     return offenders
 
@@ -212,27 +226,28 @@ def test_rpm_built_scriptlets_guarded():
             ).stdout
         except subprocess.CalledProcessError as exc:
             pytest.skip(f"rpm -qp failed on {rpm_path}: {exc}")
-        # Section header lines look like ``preinstall scriptlet (using /bin/sh):``
+        # Split ``rpm -qp --scripts`` output into per-scriptlet bodies,
+        # then run the same stacked-frame walker the static-spec test
+        # uses so function-scoped ``fi``s and multi-line ``if`` guard
+        # conditions are handled identically.
         current_section = None
-        guard_depth = 0
-        for raw in scripts.splitlines():
+        body = []
+        for raw_lineno, raw in enumerate(scripts.splitlines(), start=1):
             if raw.endswith("scriptlet (using /bin/sh):"):
+                if current_section is not None:
+                    for _lineno, line in _find_unguarded_systemctl(body):
+                        offenders.append(
+                            (rpm_path.name, current_section, line.rstrip())
+                        )
                 current_section = raw.strip()
-                guard_depth = 0
+                body = []
                 continue
             if current_section is None:
                 continue
-            stripped = raw.strip()
-            if _line_is_in_comment(raw):
-                continue
-            if stripped.startswith("if ") and _GUARD.search(stripped):
-                guard_depth += 1
-                continue
-            if stripped == "fi" and guard_depth > 0:
-                guard_depth -= 1
-                continue
-            if _SYSTEMCTL_CALL.search(raw) and guard_depth == 0:
-                offenders.append((rpm_path.name, current_section, raw.rstrip()))
+            body.append((raw_lineno, raw))
+        if current_section is not None:
+            for _lineno, line in _find_unguarded_systemctl(body):
+                offenders.append((rpm_path.name, current_section, line.rstrip()))
     if offenders:
         msg = ["Unguarded systemctl call in built-RPM scriptlet output:"]
         for name, section, line in offenders:
