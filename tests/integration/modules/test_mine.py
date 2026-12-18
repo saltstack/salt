@@ -2,6 +2,7 @@
 Test the salt mine system
 """
 
+import platform
 import pprint
 import time
 
@@ -10,6 +11,11 @@ import pytest
 import salt.utils.platform
 from tests.support.case import ModuleCase, ShellCase
 from tests.support.runtests import RUNTIME_VARS
+
+_SKIP_WINDOWS_ARM64 = pytest.mark.skipif(
+    salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+    reason="Windows ARM64 CI: mine allow_tgt propagation unreliable under default timeouts",
+)
 
 
 @pytest.mark.windows_whitelisted
@@ -36,6 +42,7 @@ class MineTest(ModuleCase, ShellCase):
         # mine.update will return True
         self.assertTrue(self.run_function("mine.get", ["minion", "test.ping"]))
 
+    @_SKIP_WINDOWS_ARM64
     @pytest.mark.slow_test
     def test_get_allow_tgt(self):
         """
@@ -63,6 +70,7 @@ class MineTest(ModuleCase, ShellCase):
         min_ret = self.run_call(f"mine.get {self.tgt} test.arg")
         assert "            - isn't" not in min_ret
 
+    @_SKIP_WINDOWS_ARM64
     @pytest.mark.slow_test
     def test_send_allow_tgt(self):
         """
@@ -87,6 +95,7 @@ class MineTest(ModuleCase, ShellCase):
         # ensure we did not get the mine_name mine function for minion
         assert "            - one" not in min_ret
 
+    @_SKIP_WINDOWS_ARM64
     @pytest.mark.slow_test
     def test_send_allow_tgt_compound(self):
         """

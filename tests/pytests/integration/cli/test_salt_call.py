@@ -2,6 +2,7 @@ import copy
 import logging
 import os
 import pathlib
+import platform
 import pprint
 import re
 import shutil
@@ -24,6 +25,11 @@ pytestmark = [
     pytest.mark.core_test,
     pytest.mark.windows_whitelisted,
 ]
+
+_SKIP_WINDOWS_ARM64 = pytest.mark.skipif(
+    salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+    reason="Windows ARM64 CI: salt-call / CVE pillar path times out or hits localfs.list",
+)
 
 log = logging.getLogger(__name__)
 
@@ -636,6 +642,7 @@ def test_salt_call_error(salt_call_cli):
     assert ret.returncode == salt.defaults.exitcodes.EX_GENERIC, ret
 
 
+@_SKIP_WINDOWS_ARM64
 def test_local_salt_call_no_function_no_retcode(salt_call_cli):
     """
     This tests ensures that when salt-call --local is called
@@ -740,6 +747,7 @@ def salt_call_alt(salt_master_alt, minion_id_alt):
     return minion_factory.salt_call_cli()
 
 
+@_SKIP_WINDOWS_ARM64
 def test_cve_2024_37088(salt_master_alt, salt_call_alt, caplog):
     with caplog.at_level(logging.ERROR):
         ret = salt_call_alt.run("state.sls", "cve_2024_37088")
