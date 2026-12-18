@@ -1316,6 +1316,12 @@ VALID_OPTS = immutabletypes.freeze(
         # when enabled, salt daemons emit counters, histograms and
         # observable gauges via OTLP push or a Prometheus pull endpoint.
         "metrics": dict,
+        # List of UDP ports the ``ntp_check.verify`` state is allowed to
+        # probe; any other port is refused before DNS resolution.
+        "ntp_check_allowed_ports": list,
+        # When False (default), ``ntp_check.verify`` rejects resolved
+        # addresses in loopback/link-local/multicast/broadcast ranges.
+        "ntp_check_allow_private": bool,
     }
 )
 
@@ -1405,6 +1411,8 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "default_top": "base",
         "file_recv": False,
         "file_recv_max_size": 100,
+        "ntp_check_allowed_ports": [123],
+        "ntp_check_allow_private": False,
         "file_ignore_regex": [],
         "file_ignore_glob": [],
         "fileserver_backend": ["roots"],
@@ -1899,6 +1907,8 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "module_dirs": [],
         "file_recv": False,
         "file_recv_max_size": 100,
+        "ntp_check_allowed_ports": [123],
+        "ntp_check_allow_private": False,
         "file_buffer_size": 1048576,
         "file_ignore_regex": [],
         "file_ignore_glob": [],
