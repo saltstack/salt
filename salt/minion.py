@@ -2927,9 +2927,22 @@ class Minion(MinionBase):
         top level process in the main thread only. Worker threads and
         processess should call _send_req_sync or _send_req_async as nessecery.
         """
-        return await self.req_channel.send(
-            load, timeout=timeout, tries=self.opts["return_retry_tries"]
-        )
+        try:
+            return await self.req_channel.send(
+                load, timeout=timeout, tries=self.opts["return_retry_tries"]
+            )
+        except AttributeError as exc:
+            # ``_handle_tag_master_disconnected`` nulls ``self.req_channel``
+            # while ``eval_master`` rebuilds it; a send that lands in that
+            # window raises ``AttributeError`` on the ``.send`` lookup.
+            # Callers on this path -- ``_fire_master_main``,
+            # ``_return_pub_main`` (scheduled-job returns), resource-chunk
+            # registration -- already handle ``SaltReqTimeoutError``, so
+            # surface the condition that way rather than invent a new
+            # exception type.
+            raise SaltReqTimeoutError(
+                f"req_channel unavailable (master reconnect in progress): {exc}"
+            ) from exc
 
     def _fire_master_prepare(
         self, data, tag, events, pretag, include_startup_grains=False
