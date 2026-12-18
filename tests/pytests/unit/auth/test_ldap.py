@@ -312,3 +312,39 @@ def test_auth_without_bind_account_uses_bind_directly():
         with patch("salt.auth.ldap._bind", return_value=Bind) as mock_bind:
             assert salt.auth.ldap.auth("saltuser", "password")
     mock_bind.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "entry, search_base",
+    (
+        ("ldap(dc=example,dc=com)", "dc=example,dc=com"),
+        ("ldap(DC=example,DC=com)", "DC=example,DC=com"),
+        ("ldap(l=Pune,dc=example,dc=com)", "l=Pune,dc=example,dc=com"),
+        ("ldap(OU=webservers,dc=example,dc=com)", "OU=webservers,dc=example,dc=com"),
+    ),
+)
+def test_process_acl_search_base(entry, search_base):
+    """
+    The text inside ldap() is passed to the LDAP server unchanged
+    """
+    bind = MagicMock()
+    bind.search_s.return_value = []
+    with patch("salt.auth.ldap._bind_for_search", return_value=bind):
+        salt.auth.ldap.process_acl([{entry: ["test.ping"]}], opts={})
+    assert bind.search_s.call_args[0][0] == search_base
+
+
+@pytest.mark.parametrize("stripdomains", ([], [".example.com"]))
+def test_process_acl_minion_ids(stripdomains):
+    """
+    Minion IDs found in LDAP are added to the ACL as strings
+    """
+    cn = b"WEB1.example.com" if stripdomains else b"WEB1"
+    bind = MagicMock()
+    bind.search_s.return_value = [("cn=web1,dc=example,dc=com", {"cn": [cn]})]
+    with patch("salt.auth.ldap._bind_for_search", return_value=bind):
+        ret = salt.auth.ldap.process_acl(
+            [{"ldap(dc=example,dc=com)": ["test.ping"]}],
+            opts={"auth.ldap.minion_stripdomains": stripdomains},
+        )
+    assert ret == [{"web1": ["test.ping"]}]
