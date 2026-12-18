@@ -36,6 +36,18 @@ class DateutilsTestCase(TestCase):
             else:
                 raise
 
+    def test_date_cast_date(self):
+        self.assertEqual(
+            salt.utils.dateutils.date_cast(datetime.date(2002, 12, 25)),
+            datetime.datetime(2002, 12, 25),
+        )
+
+    def test_strftime_date(self):
+        self.assertEqual(
+            salt.utils.dateutils.strftime(datetime.date(2002, 12, 25), "%Y-%m-%d"),
+            "2002-12-25",
+        )
+
     @pytest.mark.skipif(not HAS_TIMELIB, reason="'timelib' is not installed")
     def test_strftime(self):
 
