@@ -22,6 +22,7 @@ Common cross-type modules:
     :maxdepth: 1
 
     salt.resources.modules.grains
+    salt.resources.modules.pillar
     salt.resources.modules.saltutil
     salt.resources.modules.state
     salt.resources.modules.sys
