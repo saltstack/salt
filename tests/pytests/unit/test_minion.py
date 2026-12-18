@@ -383,6 +383,33 @@ async def test_send_req_async_raises_when_return_has_error(minion_opts):
             minion.destroy()
 
 
+async def test_send_req_async_main_raises_when_req_channel_none(minion_opts):
+    """
+    ``_send_req_async_main`` is the main-process send path used by
+    ``_fire_master_main``, ``_return_pub_main`` (scheduled-job returns)
+    and resource-chunk registration.  If a master-disconnect nulls
+    ``self.req_channel`` while one of those sends is in flight, the
+    ``.send`` attribute lookup raises ``AttributeError``.  The method
+    must convert that into ``SaltReqTimeoutError`` -- which every caller
+    already handles -- rather than let the ``AttributeError`` propagate
+    up to ``MinionManager.handle_event`` and be silently swallowed as
+    ``'NoneType' object has no attribute 'send'``.
+    """
+    minion_opts["random_startup_delay"] = 0
+    minion_opts["return_retry_tries"] = 1
+    minion_opts["grains"] = {}
+    with patch("salt.loader.grains"):
+        minion = salt.minion.Minion(minion_opts)
+        try:
+            minion.req_channel = None
+            with pytest.raises(
+                SaltReqTimeoutError, match="master reconnect in progress"
+            ):
+                await minion._send_req_async_main({"load": "value"}, timeout=1)
+        finally:
+            minion.destroy()
+
+
 async def test_mine_send_tries(minion_opts):
     channel_enter = MagicMock()
     channel_enter.send = AsyncMock(side_effect=lambda load, timeout, tries: tries)
