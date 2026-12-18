@@ -135,9 +135,16 @@ def assign(name, value):
     """
     value = str(value)
 
-    tran_tab = name.translate("".maketrans("./", "/."))
-
-    sysctl_file = f"/proc/sys/{tran_tab}"
+    # As in sysctl.d, a leading slash separator keeps dots literal.
+    first_separator = re.search(r"[./]", name)
+    proc_name = (
+        name.translate(str.maketrans("./", "/."))
+        if first_separator and first_separator.group() == "."
+        else name
+    )
+    if any(part in ("", ".", "..") for part in proc_name.split("/")):
+        raise CommandExecutionError(f"Invalid sysctl name: {name}")
+    sysctl_file = f"/proc/sys/{proc_name}"
     if not os.path.exists(sysctl_file):
         raise CommandExecutionError(f"sysctl {name} does not exist")
 
@@ -151,7 +158,9 @@ def assign(name, value):
     # Example:
     #    # sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216"
     #    net.ipv4.tcp_rmem = 4096 87380 16777216
-    regex = re.compile(rf"^{re.escape(name)}\s+=\s+{re.escape(value)}$")
+    reported_name = proc_name.replace("/", ".")
+    name_pattern = "|".join(re.escape(key) for key in (name, reported_name))
+    regex = re.compile(rf"^(?:{name_pattern})\s+=\s+{re.escape(value)}$")
 
     if not regex.match(out) or "Invalid argument" in str(err):
         if data["retcode"] != 0 and err:
