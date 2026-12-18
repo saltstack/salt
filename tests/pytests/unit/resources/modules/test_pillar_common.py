@@ -343,3 +343,111 @@ def test_get_merge_list_does_not_mutate_caller_default(pillar_module):
     snapshot = list(caller_default)
     pillar_module.get("roles", default=caller_default, merge=True)
     assert caller_default == snapshot
+
+
+# --- Review follow-ups (saltstack/salt#71147) -----------------------------
+
+
+def test_get_returns_deep_copy_of_container(pillar_module):
+    """
+    ``get`` returns a deep copy of a container pillar value so an SLS
+    template cannot mutate ``opts["pillar"]`` for later renders in the
+    same dispatch.
+    """
+    ret = pillar_module.get("pkg:apache")
+    ret["port"] = 65535
+    # Second call sees the untouched value.
+    assert pillar_module.get("pkg:apache") == {"port": 80}
+
+
+def test_get_rejects_pillarenv(pillar_module):
+    """
+    ``get`` raises :class:`SaltInvocationError` when ``pillarenv`` is
+    set -- resource dispatch has no way to re-render pillar against a
+    different environment.
+    """
+    from salt.exceptions import SaltInvocationError
+
+    with pytest.raises(SaltInvocationError, match="pillarenv"):
+        pillar_module.get("owner", pillarenv="prod")
+
+
+def test_get_rejects_saltenv(pillar_module):
+    """``get`` raises when ``saltenv`` is set."""
+    from salt.exceptions import SaltInvocationError
+
+    with pytest.raises(SaltInvocationError, match="saltenv"):
+        pillar_module.get("owner", saltenv="dev")
+
+
+def test_get_rejects_unmask(pillar_module):
+    """``get`` raises when ``unmask`` is set."""
+    from salt.exceptions import SaltInvocationError
+
+    with pytest.raises(SaltInvocationError, match="unmask"):
+        pillar_module.get("owner", unmask=True)
+
+
+def test_get_rejects_pillar_enc(pillar_module):
+    """``get`` raises when ``pillar_enc`` is set."""
+    from salt.exceptions import SaltInvocationError
+
+    with pytest.raises(SaltInvocationError, match="pillar_enc"):
+        pillar_module.get("owner", pillar_enc="gpg")
+
+
+def test_get_env_kwargs_none_is_allowed(pillar_module):
+    """
+    Explicit ``None`` for the environment kwargs is the documented
+    "unset" marker and must not raise.
+    """
+    assert (
+        pillar_module.get(
+            "owner",
+            pillarenv=None,
+            saltenv=None,
+            unmask=None,
+            pillar_enc=None,
+        )
+        == "alice"
+    )
+
+
+def test_items_rejects_env_kwargs(pillar_module):
+    """``items`` raises when any env kwarg is set to non-``None``."""
+    from salt.exceptions import SaltInvocationError
+
+    with pytest.raises(SaltInvocationError, match="pillarenv"):
+        pillar_module.items(pillarenv="prod")
+
+
+def test_item_returns_deep_copy_of_container(pillar_module):
+    """
+    ``item`` returns a deep copy per value so a mutating caller cannot
+    corrupt ``opts["pillar"]``.
+    """
+    ret = pillar_module.item("pkg:apache", "roles")
+    ret["pkg:apache"]["port"] = 65535
+    ret["roles"].append("sentinel")
+    assert pillar_module.get("pkg:apache") == {"port": 80}
+    assert pillar_module.get("roles") == ["web", "db"]
+
+
+def test_item_rejects_unsupported_kwargs(pillar_module):
+    """
+    ``item`` rejects any kwarg beyond ``default`` / ``delimiter`` --
+    stock-style ``pillarenv=`` / ``saltenv=`` / typos raise rather than
+    silently return data from the wrong environment.
+    """
+    from salt.exceptions import SaltInvocationError
+
+    with pytest.raises(SaltInvocationError, match="pillarenv"):
+        pillar_module.item("owner", pillarenv="prod")
+    with pytest.raises(SaltInvocationError, match="typo_kwarg"):
+        pillar_module.item("owner", typo_kwarg="x")
+
+
+def test_item_accepts_default_and_delimiter_only(pillar_module):
+    """``item`` accepts the documented kwargs and no others."""
+    ret = pillar_module.item("pkg|apache|port", default="missing", delimiter="|")
+    assert ret == {"pkg|apache|port": 80}

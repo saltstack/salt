@@ -62,6 +62,41 @@ from collections.abc import Mapping
 import salt.utils.data
 import salt.utils.dictupdate
 from salt.defaults import DEFAULT_TARGET_DELIM, NOT_SET
+from salt.exceptions import SaltInvocationError
+
+# Stock :mod:`salt.modules.pillar` verbs accept these kwargs to re-render
+# pillar against a specific environment / masking state. They have no
+# meaning for a salt resource -- resource dispatch reuses the managing
+# minion's already-rendered pillar and does not round-trip the master to
+# switch environments -- so each verb raises
+# :exc:`salt.exceptions.SaltInvocationError` when a caller sets them
+# instead of silently ignoring the request and returning data from the
+# default environment.
+_UNSUPPORTED_ENV_KWARGS = ("pillarenv", "saltenv", "unmask", "pillar_enc")
+
+
+def _reject_env_kwargs(verb, **kwargs):
+    """
+    Raise :exc:`salt.exceptions.SaltInvocationError` when an SLS passes a
+    pillar-environment kwarg that resource dispatch cannot honor.
+
+    Called from the public verbs with their accepted env-related kwargs.
+    Only ``None`` is treated as "unset"; any other value raises so a
+    caller never silently gets data from the wrong environment. The
+    exception path (``SaltInvocationError``) mirrors how stock Salt
+    modules surface "this option isn't available in this context" --
+    callers get a clear message instead of an opaque ``TypeError`` or
+    the wrong value.
+    """
+    bad = [name for name, value in kwargs.items() if value is not None]
+    if bad:
+        raise SaltInvocationError(
+            f"pillar.{verb}: {', '.join(sorted(bad))} is not supported by "
+            "the resource common pillar module; salt resources reuse the "
+            "managing minion's rendered pillar and cannot re-render "
+            "against a different pillarenv/saltenv/unmask/pillar_enc"
+        )
+
 
 log = logging.getLogger(__name__)
 
@@ -99,25 +134,32 @@ def get(
     merge=False,
     merge_nested_lists=None,
     delimiter=DEFAULT_TARGET_DELIM,
+    *,
+    pillarenv=None,
+    saltenv=None,
+    unmask=None,
+    pillar_enc=None,
 ):
     """
     Return the value of ``key`` from the managing minion's in-memory
     pillar, reused for the current salt resource dispatch.
 
     Signature mirrors :func:`salt.modules.pillar.get` so existing SLS
-    templates work unchanged under a resource target.
-
-    ``pillarenv`` / ``saltenv`` / ``unmask`` are intentionally omitted:
-    salt resources reuse the managing minion's already-rendered pillar
-    (resources do not compile independent pillar), so there is no master
-    round-trip to switch environments against.
+    templates work unchanged under a resource target. The
+    environment-switching kwargs (``pillarenv``, ``saltenv``, ``unmask``,
+    ``pillar_enc``) are accepted for signature parity but raise
+    :exc:`salt.exceptions.SaltInvocationError` when set -- salt resources
+    reuse the managing minion's rendered pillar and cannot round-trip the
+    master to re-render against a different environment. The returned
+    value is deep-copied when it is a container so that an SLS cannot
+    mutate state shared with later renders in the same dispatch.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt my-sr-id pillar.get pkg:apache
-        salt my-sr-id pillar.get 'abc::def|ghi' delimiter='|'
+        salt -C 'T@dummy:dummy-0000001' pillar.get pkg:apache
+        salt -C 'T@dummy:dummy-0000001' pillar.get 'abc::def|ghi' delimiter='|'
 
     :param str key: Pillar key (optionally nested via ``delimiter``).
     :param default: Value returned when the key is absent. When unset and
@@ -129,8 +171,18 @@ def get(
         :conf_minion:`pillar_merge_lists` for this call. Only consulted
         when ``merge`` is true.
     :param str delimiter: Nested-key delimiter; default ``":"``.
+    :raises salt.exceptions.SaltInvocationError: if ``pillarenv``,
+        ``saltenv``, ``unmask``, or ``pillar_enc`` is set to a non-``None``
+        value.
     :returns: The value at ``key`` in the in-memory pillar, or ``default``.
     """
+    _reject_env_kwargs(
+        "get",
+        pillarenv=pillarenv,
+        saltenv=saltenv,
+        unmask=unmask,
+        pillar_enc=pillar_enc,
+    )
     opts = __opts__  # noqa: F821
     pillar_dict = _pillar_dict()
 
@@ -189,61 +241,98 @@ def get(
     ret = salt.utils.data.traverse_dict_and_list(pillar_dict, key, default, delimiter)
     if ret is KeyError:
         raise KeyError(f"Pillar key not found: {key}")
+    # Deep-copy the container return so a mutating caller cannot corrupt
+    # opts["pillar"] for later renders in the same dispatch; primitive
+    # returns (str/int/None) are safe to return as-is.
+    if isinstance(ret, (Mapping, list, set)):
+        return copy.deepcopy(ret)
     return ret
 
 
-def items(*args):
+def items(*args, pillarenv=None, saltenv=None, unmask=None, pillar_enc=None):
     """
     Return the full in-memory pillar dict for this salt resource dispatch.
 
-    Matches the common case of :func:`salt.modules.pillar.items` (no
-    ``pillar=`` override, no master round-trip): the managing minion's
-    rendered pillar is reused, so there is nothing to recompile.
-    Positional args are accepted and ignored for signature parity.
+    Stock :func:`salt.modules.pillar.items` accepts ``pillar=`` to
+    override the compiled pillar and the usual environment-switching
+    kwargs. Salt resources reuse the managing minion's rendered pillar
+    for the current dispatch, so the override and the environment
+    kwargs have no meaning here. Positional args are accepted and
+    ignored for signature parity (stock accepts them and ignores them
+    too); the environment kwargs raise
+    :exc:`salt.exceptions.SaltInvocationError` when set so an SLS does
+    not silently get data from the wrong environment. The returned
+    dict is deep-copied.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt my-sr-id pillar.items
+        salt -C 'T@dummy:dummy-0000001' pillar.items
 
+    :raises salt.exceptions.SaltInvocationError: if ``pillarenv``,
+        ``saltenv``, ``unmask``, or ``pillar_enc`` is set to a non-``None``
+        value.
     :rtype: dict
     :returns: The in-memory pillar mapping.
     """
+    _reject_env_kwargs(
+        "items",
+        pillarenv=pillarenv,
+        saltenv=saltenv,
+        unmask=unmask,
+        pillar_enc=pillar_enc,
+    )
     return copy.deepcopy(_pillar_dict())
 
 
-def item(*args, **kwargs):
+def item(*args, default="", delimiter=DEFAULT_TARGET_DELIM, **unsupported):
     """
     Return one or more pillar keys as a dict.
 
     Mirrors the common-case signature of :func:`salt.modules.pillar.item`:
     pass one or more keys positionally and receive ``{key: value, ...}``.
     Missing keys land in the result with ``default=""`` (matching stock);
-    the ``default`` keyword arg overrides that, and ``delimiter`` selects
-    the nested-key delimiter.
+    ``default`` and ``delimiter`` are the only supported keyword args.
+    Any other keyword raises :exc:`salt.exceptions.SaltInvocationError`
+    so a caller never silently gets data from the wrong environment or
+    ignores a typo. Each returned value is deep-copied.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt my-sr-id pillar.item pkg:apache
-        salt my-sr-id pillar.item pkg:apache pkg:nginx delimiter=':'
+        salt -C 'T@dummy:dummy-0000001' pillar.item pkg:apache
+        salt -C 'T@dummy:dummy-0000001' pillar.item pkg:apache pkg:nginx delimiter=':'
 
     :param args: One or more pillar keys.
     :param default: Default value for missing keys (default: ``""``).
     :param str delimiter: Nested-key delimiter; default ``":"``.
+    :raises salt.exceptions.SaltInvocationError: if any unsupported
+        keyword argument is passed (including ``pillarenv`` / ``saltenv``
+        / ``unmask`` / ``pillar_enc``).
     :rtype: dict
     :returns: ``{key: value, ...}`` for every key in ``args``.
     """
-    default = kwargs.get("default", "")
-    delimiter = kwargs.get("delimiter", DEFAULT_TARGET_DELIM)
+    if unsupported:
+        raise SaltInvocationError(
+            f"pillar.item: {', '.join(sorted(unsupported))} is not supported "
+            "by the resource common pillar module; only 'default' and "
+            "'delimiter' are accepted (salt resources reuse the managing "
+            "minion's rendered pillar and cannot re-render against a "
+            "different environment)"
+        )
     pillar_dict = _pillar_dict()
     ret = {}
     for arg in args:
-        ret[arg] = salt.utils.data.traverse_dict_and_list(
+        value = salt.utils.data.traverse_dict_and_list(
             pillar_dict, arg, default, delimiter
         )
+        # Deep-copy container values so a mutating caller cannot corrupt
+        # opts["pillar"] for later renders in the same dispatch.
+        if isinstance(value, (Mapping, list, set)):
+            value = copy.deepcopy(value)
+        ret[arg] = value
     return ret
 
 
@@ -259,7 +348,7 @@ def keys(key, delimiter=DEFAULT_TARGET_DELIM):
 
     .. code-block:: bash
 
-        salt my-sr-id pillar.keys pkg
+        salt -C 'T@dummy:dummy-0000001' pillar.keys pkg
 
     :param str key: Pillar key (nested via ``delimiter``).
     :param str delimiter: Nested-key delimiter; default ``":"``.
@@ -292,8 +381,8 @@ def raw(key=None):
 
     .. code-block:: bash
 
-        salt my-sr-id pillar.raw
-        salt my-sr-id pillar.raw pkg:apache
+        salt -C 'T@dummy:dummy-0000001' pillar.raw
+        salt -C 'T@dummy:dummy-0000001' pillar.raw pkg:apache
 
     :param str key: Optional top-level pillar key; returns the whole
         pillar when omitted.
