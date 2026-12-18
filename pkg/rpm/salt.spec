@@ -609,21 +609,26 @@ if [ $1 -gt 1 ] ; then
     # is a no-op for an inactive unit, so the historical %post/%posttrans
     # try-restart calls cannot recover from the stop below on their own
     # (see issue #69605).
-    if /bin/systemctl is-active --quiet salt-minion.service 2>/dev/null; then
-        touch /tmp/.salt-minion-upgrade-was-active
-    fi
-    if _salt_minion_upgrade_from_running_minion; then
-        # Minion is upgrading itself. Skip the blocking stop -- it would
-        # deadlock the transaction and cause systemd to SIGKILL the job.
-        # ``%post`` and ``%posttrans minion`` will honor the marker
-        # dropped here and leave the running minion alone so its state
-        # run returns cleanly; the FAQ ``cmd.run bg: True`` pattern then
-        # restarts the minion after the state completes. See #69656.
-        touch /tmp/.salt-minion-self-upgrade
-        touch /tmp/.salt-minion-upgrade-was-active
-        echo "salt-minion: skipping in-scriptlet stop; upgrade is driven by the running minion (issue #69656)" >&2
-    else
-        /bin/systemctl stop salt-minion.service >/dev/null 2>&1 || :
+    # Guard systemctl against non-systemd contexts (image-build chroots,
+    # hypothetical non-systemd hosts). /run/systemd/system is systemd's
+    # own documented "running as init" marker. See issue #71137.
+    if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+        if /bin/systemctl is-active --quiet salt-minion.service 2>/dev/null; then
+            touch /tmp/.salt-minion-upgrade-was-active
+        fi
+        if _salt_minion_upgrade_from_running_minion; then
+            # Minion is upgrading itself. Skip the blocking stop -- it would
+            # deadlock the transaction and cause systemd to SIGKILL the job.
+            # ``%post`` and ``%posttrans minion`` will honor the marker
+            # dropped here and leave the running minion alone so its state
+            # run returns cleanly; the FAQ ``cmd.run bg: True`` pattern then
+            # restarts the minion after the state completes. See #69656.
+            touch /tmp/.salt-minion-self-upgrade
+            touch /tmp/.salt-minion-upgrade-was-active
+            echo "salt-minion: skipping in-scriptlet stop; upgrade is driven by the running minion (issue #69656)" >&2
+        else
+            /bin/systemctl stop salt-minion.service >/dev/null 2>&1 || :
+        fi
     fi
 
     # Check if minion config specifies a non-root user. The configured
@@ -685,32 +690,44 @@ fi
 # %%systemd_preun salt-syndic.service > /dev/null 2>&1
 if [ $1 -eq 0 ] ; then
   # Package removal, not upgrade
-  /bin/systemctl --no-reload disable salt-syndic.service > /dev/null 2>&1 || :
-  /bin/systemctl stop salt-syndic.service > /dev/null 2>&1 || :
+  # Guard against non-systemd contexts (image-build chroots). See #71137.
+  if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+    /bin/systemctl --no-reload disable salt-syndic.service > /dev/null 2>&1 || :
+    /bin/systemctl stop salt-syndic.service > /dev/null 2>&1 || :
+  fi
 fi
 
 %preun syndic
 # %%systemd_preun salt-syndic.service
 if [ $1 -eq 0 ] ; then
   # Package removal, not upgrade
-  /bin/systemctl --no-reload disable salt-syndic.service > /dev/null 2>&1 || :
-  /bin/systemctl stop salt-syndic.service > /dev/null 2>&1 || :
+  # Guard against non-systemd contexts (image-build chroots). See #71137.
+  if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+    /bin/systemctl --no-reload disable salt-syndic.service > /dev/null 2>&1 || :
+    /bin/systemctl stop salt-syndic.service > /dev/null 2>&1 || :
+  fi
 fi
 
 %preun minion
 # %%systemd_preun salt-minion.service
 if [ $1 -eq 0 ] ; then
   # Package removal, not upgrade
-  /bin/systemctl --no-reload disable salt-minion.service > /dev/null 2>&1 || :
-  /bin/systemctl stop salt-minion.service > /dev/null 2>&1 || :
+  # Guard against non-systemd contexts (image-build chroots). See #71137.
+  if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+    /bin/systemctl --no-reload disable salt-minion.service > /dev/null 2>&1 || :
+    /bin/systemctl stop salt-minion.service > /dev/null 2>&1 || :
+  fi
 fi
 
 %preun api
 # %%systemd_preun salt-api.service
 if [ $1 -eq 0 ] ; then
   # Package removal, not upgrade
-  /bin/systemctl --no-reload disable salt-api.service > /dev/null 2>&1 || :
-  /bin/systemctl stop salt-api.service > /dev/null 2>&1 || :
+  # Guard against non-systemd contexts (image-build chroots). See #71137.
+  if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+    /bin/systemctl --no-reload disable salt-api.service > /dev/null 2>&1 || :
+    /bin/systemctl stop salt-api.service > /dev/null 2>&1 || :
+  fi
 fi
 
 
@@ -743,23 +760,29 @@ if [ $1 -lt 2 ]; then
   fi
 fi
 # %%systemd_post salt-master.service
-if [ $1 -gt 1 ] ; then
-  # Upgrade
-  /bin/systemctl try-restart salt-master.service >/dev/null 2>&1 || :
-else
-  # Initial installation
-  /bin/systemctl preset salt-master.service >/dev/null 2>&1 || :
+# Guard against non-systemd contexts (image-build chroots). See #71137.
+if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+  if [ $1 -gt 1 ] ; then
+    # Upgrade
+    /bin/systemctl try-restart salt-master.service >/dev/null 2>&1 || :
+  else
+    # Initial installation
+    /bin/systemctl preset salt-master.service >/dev/null 2>&1 || :
+  fi
 fi
 
 %post syndic
 ln -s -f /opt/saltstack/salt/salt-syndic %{_bindir}/salt-syndic
 # %%systemd_post salt-syndic.service
-if [ $1 -gt 1 ] ; then
-  # Upgrade
-  /bin/systemctl try-restart salt-syndic.service >/dev/null 2>&1 || :
-else
-  # Initial installation
-  /bin/systemctl preset salt-syndic.service >/dev/null 2>&1 || :
+# Guard against non-systemd contexts (image-build chroots). See #71137.
+if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+  if [ $1 -gt 1 ] ; then
+    # Upgrade
+    /bin/systemctl try-restart salt-syndic.service >/dev/null 2>&1 || :
+  else
+    # Initial installation
+    /bin/systemctl preset salt-syndic.service >/dev/null 2>&1 || :
+  fi
 fi
 
 %post minion
@@ -855,11 +878,17 @@ if [ $1 -gt 1 ] ; then
   # (and the FAQ ``cmd.run bg: True`` pattern) restart the service
   # after the transaction completes. See issue #69656.
   if [ ! -f /tmp/.salt-minion-self-upgrade ]; then
-    /bin/systemctl try-restart salt-minion.service >/dev/null 2>&1 || :
+    # Guard against non-systemd contexts (image-build chroots). See #71137.
+    if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+      /bin/systemctl try-restart salt-minion.service >/dev/null 2>&1 || :
+    fi
   fi
 else
   # Initial installation
-  /bin/systemctl preset salt-minion.service >/dev/null 2>&1 || :
+  # Guard against non-systemd contexts (image-build chroots). See #71137.
+  if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+    /bin/systemctl preset salt-minion.service >/dev/null 2>&1 || :
+  fi
 fi
 
 %post ssh
@@ -868,12 +897,15 @@ ln -s -f /opt/saltstack/salt/salt-ssh %{_bindir}/salt-ssh
 %post api
 ln -s -f /opt/saltstack/salt/salt-api %{_bindir}/salt-api
 # %%systemd_post salt-api.service
-if [ $1 -gt 1 ] ; then
-  # Upgrade
-  /bin/systemctl try-restart salt-api.service >/dev/null 2>&1 || :
-else
-  # Initial installation
-  /bin/systemctl preset salt-api.service >/dev/null 2>&1 || :
+# Guard against non-systemd contexts (image-build chroots). See #71137.
+if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+  if [ $1 -gt 1 ] ; then
+    # Upgrade
+    /bin/systemctl try-restart salt-api.service >/dev/null 2>&1 || :
+  else
+    # Initial installation
+    /bin/systemctl preset salt-api.service >/dev/null 2>&1 || :
+  fi
 fi
 
 
@@ -1291,11 +1323,14 @@ fi
 # running here -- ``%pre`` skipped the stop -- so ``systemctl start``
 # is a no-op. The FAQ ``cmd.run bg: True`` pattern in the state that
 # drove this transaction restarts the minion once the state returns.
-if [ -f /tmp/.salt-minion-upgrade-was-active ]; then
-    /bin/systemctl start salt-minion.service >/dev/null 2>&1 || :
-    rm -f /tmp/.salt-minion-upgrade-was-active
-else
-    /bin/systemctl try-restart salt-minion.service >/dev/null 2>&1 || :
+# Guard against non-systemd contexts (image-build chroots). See #71137.
+if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+    if [ -f /tmp/.salt-minion-upgrade-was-active ]; then
+        /bin/systemctl start salt-minion.service >/dev/null 2>&1 || :
+        rm -f /tmp/.salt-minion-upgrade-was-active
+    else
+        /bin/systemctl try-restart salt-minion.service >/dev/null 2>&1 || :
+    fi
 fi
 rm -f /tmp/.salt-minion-self-upgrade
 
@@ -1309,10 +1344,13 @@ fi
 
 %postun master
 # %%systemd_postun_with_restart salt-master.service
-/bin/systemctl daemon-reload >/dev/null 2>&1 || :
-if [ $1 -ge 1 ] ; then
-  # Package upgrade, not uninstall
-  /bin/systemctl try-restart salt-master.service >/dev/null 2>&1 || :
+# Guard against non-systemd contexts (image-build chroots). See #71137.
+if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+  /bin/systemctl daemon-reload >/dev/null 2>&1 || :
+  if [ $1 -ge 1 ] ; then
+    # Package upgrade, not uninstall
+    /bin/systemctl try-restart salt-master.service >/dev/null 2>&1 || :
+  fi
 fi
 if [ $1 -eq 0 ]; then
   if [ $(cat /etc/os-release | grep VERSION_ID | cut -d '=' -f 2 | sed  's/\"//g' | cut -d '.' -f 1) = "8" ]; then
@@ -1330,18 +1368,24 @@ fi
 
 %postun syndic
 # %%systemd_postun_with_restart salt-syndic.service
-/bin/systemctl daemon-reload >/dev/null 2>&1 || :
-if [ $1 -ge 1 ] ; then
-  # Package upgrade, not uninstall
-  /bin/systemctl try-restart salt-syndic.service >/dev/null 2>&1 || :
+# Guard against non-systemd contexts (image-build chroots). See #71137.
+if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+  /bin/systemctl daemon-reload >/dev/null 2>&1 || :
+  if [ $1 -ge 1 ] ; then
+    # Package upgrade, not uninstall
+    /bin/systemctl try-restart salt-syndic.service >/dev/null 2>&1 || :
+  fi
 fi
 
 %postun minion
 # %%systemd_postun_with_restart salt-minion.service
-/bin/systemctl daemon-reload >/dev/null 2>&1 || :
-if [ $1 -ge 1 ] ; then
-  # Package upgrade, not uninstall
-  /bin/systemctl try-restart salt-minion.service >/dev/null 2>&1 || :
+# Guard against non-systemd contexts (image-build chroots). See #71137.
+if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+  /bin/systemctl daemon-reload >/dev/null 2>&1 || :
+  if [ $1 -ge 1 ] ; then
+    # Package upgrade, not uninstall
+    /bin/systemctl try-restart salt-minion.service >/dev/null 2>&1 || :
+  fi
 fi
 if [ $1 -eq 0 ]; then
   if [ $(cat /etc/os-release | grep VERSION_ID | cut -d '=' -f 2 | sed  's/\"//g' | cut -d '.' -f 1) = "8" ]; then
@@ -1359,10 +1403,13 @@ fi
 
 %postun api
 # %%systemd_postun_with_restart salt-api.service
-/bin/systemctl daemon-reload >/dev/null 2>&1 || :
-if [ $1 -ge 1 ] ; then
-  # Package upgrade, not uninstall
-  /bin/systemctl try-restart salt-api.service >/dev/null 2>&1 || :
+# Guard against non-systemd contexts (image-build chroots). See #71137.
+if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
+  /bin/systemctl daemon-reload >/dev/null 2>&1 || :
+  if [ $1 -ge 1 ] ; then
+    # Package upgrade, not uninstall
+    /bin/systemctl try-restart salt-api.service >/dev/null 2>&1 || :
+  fi
 fi
 
 %changelog
