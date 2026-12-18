@@ -853,6 +853,62 @@ def _ensure_primary_alive(topology, request):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _drain_minion_job_queues(topology, request):
+    """Purge per-minion job queues after each test on registry topologies.
+
+    Only runs on ``cluster3`` / ``cluster5`` (which exercise the
+    master-cluster coordination surface where accumulated backlog
+    affects subsequent tests).  Non-cluster topologies rely on the
+    short-lived minion processes to drop their queue state via
+    process restart.
+
+    Background: cluster-coord tests (``test_cluster_peer_unreachable``,
+    ``test_cluster_rolling_restart_with_traffic``, ``test_cluster_split_brain_simulate``,
+    etc.) leave queued job payloads under
+    ``/var/cache/salt/minion/queues/<master_uri>/job_queue/`` when a
+    minion couldn't publish-ack during the fault window.  Under a
+    tight full-suite sequence, those backlogs accumulate across
+    scenarios and compound into "all 5 missing" cascades on later
+    tests that need a fresh scratch window.  QA repro in
+    ``agents/reports/cluster-coord-audit/qa-local-repro.md`` confirmed
+    local fresh-stack runs PASS the same tests CI shows red, so the
+    delta is pure sequential-state accumulation.
+
+    Teardown-only: pre-test state is preserved so a test can
+    legitimately observe backlog from its OWN fault injection; the
+    purge runs after the test's assert_reconnect verdict is recorded.
+    Best-effort: a container that's mid-stop or missing the queues
+    dir is a no-op, never raises.  A rare queue miss during drain is
+    cheaper than a cascading suite failure.
+    """
+    yield
+    if topology.spec.name not in ("cluster3", "cluster5"):
+        return
+    for container in topology.spec.minion_containers:
+        try:
+            # Purge job_queue AND return_queue subdirs under every
+            # per-master queue dir.  ``find -delete`` is cheaper than
+            # ``rm -rf`` on large trees + won't follow symlinks.
+            topology.exec(
+                container,
+                "sh",
+                "-c",
+                (
+                    "find /var/cache/salt/minion/queues "
+                    "-type f \\( -name 'queued_*.p' -o -name 'return_*.p' \\) "
+                    "-delete 2>/dev/null || true"
+                ),
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            # Teardown must never raise -- the test's real verdict is
+            # already stashed, and a queue drain miss will at worst
+            # cause the NEXT test to surface a backlog it would have
+            # otherwise hidden.  Better signal, not silence.
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Function-scoped workload fixture
 # ---------------------------------------------------------------------------
