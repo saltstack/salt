@@ -304,6 +304,10 @@ async def test_cluster_aes_bootstrap_founder_commits_and_drops_pending(tmp_path)
     salted_bytes = channel._discover_token + delivered_aes
     fake_private_key = MagicMock()
     fake_private_key.decrypt.return_value = salted_bytes
+    # ``_cluster_decrypt`` dispatches to ``self.master_key.master_key.decrypt``
+    # for the legacy RSA-OAEP path; mock it so the decoded cluster_aes
+    # bytes flow into the state machine as real bytes rather than a MagicMock.
+    channel.master_key.master_key.decrypt.return_value = salted_bytes
 
     with patch("salt.crypt.PrivateKey.from_file", return_value=fake_private_key), patch(
         "salt.cache._cluster_replicator.drop_all_pending"
