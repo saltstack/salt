@@ -346,6 +346,14 @@
 # recon_max: 5000
 # recon_randomize: False
 #
+# With the TCP transport, recon_default is not used. A minion waits
+# tcp_reconnect_backoff seconds after its first failed connection to the master
+# and doubles the wait after each further failure in a row, up to recon_max
+# milliseconds. With recon_randomize, each wait is a random time between half
+# the wait and the full wait. The wait starts again at tcp_reconnect_backoff
+# after a connection succeeds.
+#tcp_reconnect_backoff: 1
+#
 #
 # The loop_interval sets how long in seconds the minion will wait between
 # evaluating the scheduler and running cleanup tasks.  This defaults to 1
