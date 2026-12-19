@@ -1318,6 +1318,63 @@ def test__check_queue(queue, wait_called, ret_value):
             assert state.__context__["retcode"] == 1
 
 
+@pytest.mark.parametrize("queue, max_queue", [(True, 0), (3, 3)])
+def test_check_queue_salt_call_local(tmp_path, queue, max_queue):
+    jid = "20260101000000000000"
+    opts = {
+        "cachedir": str(tmp_path),
+        "__cli": "salt-call",
+        "local": True,
+        "file_client": "local",
+    }
+    flag_seen = []
+
+    def prior_running_states(_jid):
+        flag_seen.append(bool(list(tmp_path.rglob(jid))))
+        return [{"pid": 1}] if len(flag_seen) == 1 else []
+
+    with (
+        patch.dict(state.__opts__, opts),
+        patch.object(state, "_prior_running_states", side_effect=prior_running_states),
+        patch.object(state, "_wait", wraps=state._wait) as wait,
+        patch.object(state.time, "sleep") as sleep,
+    ):
+        assert state._check_queue(queue, {"__pub_jid": jid}) is None
+        wait.assert_called_once_with(jid, max_queue=max_queue)
+        sleep.assert_called_once()
+        # The job waited in process, holding a flag file, and cleaned it up.
+        assert flag_seen == [True, True]
+        assert not list(tmp_path.rglob("queued_*.p"))
+        assert not list(tmp_path.rglob(jid))
+
+
+@pytest.mark.parametrize(
+    "cli, local, file_client",
+    [
+        ("salt-minion", False, "local"),
+        ("salt-minion", True, "local"),
+        ("salt-call", False, "remote"),
+        ("salt-call", False, "local"),
+    ],
+)
+def test_check_queue_persists_job(tmp_path, cli, local, file_client):
+    jid = "20260101000000000000"
+    opts = {
+        "cachedir": str(tmp_path),
+        "__cli": cli,
+        "file_client": file_client,
+        "local": local,
+    }
+    with (
+        patch.dict(state.__opts__, opts),
+        patch.object(state, "_prior_running_states", return_value=[{"pid": 1}]),
+    ):
+        result = state._check_queue(True, {"__pub_jid": jid})
+        assert result["queued"] is True
+        assert result["__no_return__"] is True
+        assert len(list(tmp_path.rglob(f"queued_*_{jid}.p"))) == 1
+
+
 def test_load_args_and_kwargs_propagates_pub_jid_for_state_modules():
     """
     Companion invariant for the queue=<int> flag-file design.
