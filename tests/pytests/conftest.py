@@ -184,6 +184,10 @@ def salt_master_factory(
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3 strict sig_algo/enc_algo match: master must
+        # advertise the same algorithms the minions are configured for.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         # Use optimized worker pools for integration/scenario tests
         # This demonstrates the worker pool feature and provides better performance
         "worker_pools_enabled": True,
@@ -516,6 +520,9 @@ def temp_salt_master(
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
     }
     factory = salt_factories.salt_master_daemon(
         random_string("temp-master-"),

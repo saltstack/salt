@@ -128,6 +128,10 @@ def master_systemd(salt_factories_systemd, install_salt_systemd, pkg_tests_accou
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3 requires sig_algo/enc_algo to match between sides;
+        # see tests/pytests/pkg/conftest.py for the longer comment.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         "open_mode": True,
         "user": "root",
     }
