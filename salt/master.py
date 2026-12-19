@@ -1147,7 +1147,12 @@ class Master(SMaster):
         _sym_algo = self.opts.get(
             "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
         )
-        _key_size = self.opts.get("keysize", 192)
+        # AES key size for the Crypticle under the legacy CBC path (the
+        # only value the pre-PR code ever used); ignored for the GCM
+        # opt-in which has a fixed 32-byte key. NOT ``opts["keysize"]``,
+        # which is the master RSA key size and has nothing to do with
+        # the symmetric session key length.
+        _session_key_bits = 192
         key = salt.crypt.Crypticle.read_key(path)
         # Regenerate not only when the file is missing, but also when it
         # was written under a previous ``symmetric_algorithm`` and would
@@ -1156,7 +1161,7 @@ class Master(SMaster):
         # would otherwise read a 56-byte key, hand it to Crypticle, and
         # crash with "aes-256-gcm key must be 32 bytes".
         if key and salt.crypt.Crypticle.key_matches_algorithm(
-            key, _key_size, _sym_algo
+            key, _session_key_bits, _sym_algo
         ):
             return key
         # The shared cluster aes file must be sized for the configured
@@ -1165,7 +1170,7 @@ class Master(SMaster):
         # layer blows up with ``aes-256-gcm key must be 32 bytes``.
         salt.crypt.Crypticle.write_key(
             path,
-            key_size=_key_size,
+            key_size=_session_key_bits,
             symmetric_algorithm=_sym_algo,
         )
         time.sleep(fs_wait)

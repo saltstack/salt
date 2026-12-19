@@ -409,7 +409,13 @@ class ReqServerChannel:
         _sym_algo = self.opts.get(
             "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
         )
-        _key_size = self.opts.get("keysize", 192)
+        # The Crypticle session-key *AES* size is 192 for the legacy CBC
+        # path (only value the pre-PR code ever used) and effectively
+        # ignored for AES-256-GCM (which uses ``_GCM_KEY_BYTES``). This is
+        # NOT ``opts["keysize"]`` -- that is the master's *RSA* key size,
+        # whose use here produces a session key too big for RSA-OAEP to
+        # wrap and breaks every publish return.
+        _session_key_bits = 192
         # Regenerate when the file is missing, older than publish_session,
         # OR when the persisted key doesn't match the current symmetric
         # algorithm's expected byte length. Without the size check,
@@ -421,14 +427,14 @@ class ReqServerChannel:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
                 needs_rewrite = True
             elif not salt.crypt.Crypticle.key_matches_algorithm(
-                salt.crypt.Crypticle.read_key(path), _key_size, _sym_algo
+                salt.crypt.Crypticle.read_key(path), _session_key_bits, _sym_algo
             ):
                 needs_rewrite = True
         except FileNotFoundError:
             needs_rewrite = True
         if needs_rewrite:
             salt.crypt.Crypticle.write_key(
-                path, key_size=_key_size, symmetric_algorithm=_sym_algo
+                path, key_size=_session_key_bits, symmetric_algorithm=_sym_algo
             )
 
         self.sessions[minion] = (
@@ -1109,7 +1115,13 @@ class PoolRoutingChannel:
         _sym_algo = self.opts.get(
             "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
         )
-        _key_size = self.opts.get("keysize", 192)
+        # The Crypticle session-key *AES* size is 192 for the legacy CBC
+        # path (only value the pre-PR code ever used) and effectively
+        # ignored for AES-256-GCM (which uses ``_GCM_KEY_BYTES``). This is
+        # NOT ``opts["keysize"]`` -- that is the master's *RSA* key size,
+        # whose use here produces a session key too big for RSA-OAEP to
+        # wrap and breaks every publish return.
+        _session_key_bits = 192
         # Regenerate when the file is missing, older than publish_session,
         # OR when the persisted key doesn't match the current symmetric
         # algorithm's expected byte length. Without the size check,
@@ -1121,14 +1133,14 @@ class PoolRoutingChannel:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
                 needs_rewrite = True
             elif not salt.crypt.Crypticle.key_matches_algorithm(
-                salt.crypt.Crypticle.read_key(path), _key_size, _sym_algo
+                salt.crypt.Crypticle.read_key(path), _session_key_bits, _sym_algo
             ):
                 needs_rewrite = True
         except FileNotFoundError:
             needs_rewrite = True
         if needs_rewrite:
             salt.crypt.Crypticle.write_key(
-                path, key_size=_key_size, symmetric_algorithm=_sym_algo
+                path, key_size=_session_key_bits, symmetric_algorithm=_sym_algo
             )
 
         self.sessions[minion] = (
