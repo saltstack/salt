@@ -371,24 +371,50 @@ class SMaster:
             new_key = new_key.encode()
         cluster_pki = pathlib.Path(opts["cluster_pki_dir"])
         algorithm = opts.get("cluster_encryption_algorithm", "OAEP-SHA1")
+        is_kex = algorithm in salt.crypt.KEX_ALGORITHMS
         for peer in opts.get("cluster_peers") or []:
-            peer_pub = cluster_pki / "peers" / f"{peer}.pub"
-            if not peer_pub.exists():
-                log.warning(
-                    "cluster rotate: peer pub key %s missing; peer %s will "
-                    "miss this rotation",
-                    peer_pub,
-                    peer,
-                )
-                continue
-            try:
-                pub = salt.crypt.PublicKey.from_file(peer_pub)
-                peers[peer] = pub.encrypt(new_key, algorithm=algorithm)
-            except Exception:  # pylint: disable=broad-except
-                log.exception(
-                    "cluster rotate: failed to encrypt new key for peer %s",
-                    peer,
-                )
+            if is_kex:
+                peer_pub_path = cluster_pki / "peers" / f"{peer}.wrap.pub"
+                if not peer_pub_path.exists():
+                    log.warning(
+                        "cluster rotate: peer wrap pub %s missing; peer %s "
+                        "will miss this rotation (needs to run with the "
+                        "same cluster_encryption_algorithm to publish it)",
+                        peer_pub_path,
+                        peer,
+                    )
+                    continue
+                try:
+                    wrap_pub_bytes = peer_pub_path.read_bytes()
+                    peers[peer] = salt.crypt.kem_wrap(
+                        wrap_pub_bytes,
+                        algorithm,
+                        new_key,
+                        context=peer.encode(),
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    log.exception(
+                        "cluster rotate: failed to KEM-wrap new key for peer %s",
+                        peer,
+                    )
+            else:
+                peer_pub = cluster_pki / "peers" / f"{peer}.pub"
+                if not peer_pub.exists():
+                    log.warning(
+                        "cluster rotate: peer pub key %s missing; peer %s will "
+                        "miss this rotation",
+                        peer_pub,
+                        peer,
+                    )
+                    continue
+                try:
+                    pub = salt.crypt.PublicKey.from_file(peer_pub)
+                    peers[peer] = pub.encrypt(new_key, algorithm=algorithm)
+                except Exception:  # pylint: disable=broad-except
+                    log.exception(
+                        "cluster rotate: failed to encrypt new key for peer %s",
+                        peer,
+                    )
         return peers
 
     def populate_secrets(self):
@@ -412,17 +438,27 @@ class SMaster:
                 "reload": self.read_or_generate_key,
             }
 
+        # Size the shared aes-key material by the master's configured bulk
+        # cipher. Legacy default (AES-192-CBC + HMAC-SHA256) still produces
+        # the exact same byte layout as pre-PR; the AEAD opt-in produces a
+        # shorter 32-byte key. The rotation callable is a bound partial so
+        # key rotations stay size-coherent.
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
+        _gen_key = functools.partial(
+            salt.crypt.Crypticle.generate_key_string,
+            symmetric_algorithm=_sym_algo,
+        )
         self.secrets["aes"] = {
             "secret": multiprocessing.Array(
                 ctypes.c_char,
-                salt.utils.stringutils.to_bytes(
-                    salt.crypt.Crypticle.generate_key_string()
-                ),
+                salt.utils.stringutils.to_bytes(_gen_key()),
             ),
             "serial": multiprocessing.Value(
                 ctypes.c_longlong, lock=False  # We'll use the lock from 'secret'
             ),
-            "reload": salt.crypt.Crypticle.generate_key_string,
+            "reload": _gen_key,
         }
 
 
@@ -1108,10 +1144,30 @@ class Master(SMaster):
         path = os.path.join(self.opts["cluster_pki_dir"], ".aes")
         if remove:
             os.remove(path)
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
+        _key_size = self.opts.get("keysize", 192)
         key = salt.crypt.Crypticle.read_key(path)
-        if key:
+        # Regenerate not only when the file is missing, but also when it
+        # was written under a previous ``symmetric_algorithm`` and would
+        # now decode to the wrong length. Peer masters that come up after
+        # an operator switches aes-192-cbc-hmac-sha256 -> aes-256-gcm-sha384
+        # would otherwise read a 56-byte key, hand it to Crypticle, and
+        # crash with "aes-256-gcm key must be 32 bytes".
+        if key and salt.crypt.Crypticle.key_matches_algorithm(
+            key, _key_size, _sym_algo
+        ):
             return key
-        salt.crypt.Crypticle.write_key(path)
+        # The shared cluster aes file must be sized for the configured
+        # bulk cipher; without this, every peer master reads a key of
+        # the wrong size at Crypticle construction and the session
+        # layer blows up with ``aes-256-gcm key must be 32 bytes``.
+        salt.crypt.Crypticle.write_key(
+            path,
+            key_size=_key_size,
+            symmetric_algorithm=_sym_algo,
+        )
         time.sleep(fs_wait)
         return salt.crypt.Crypticle.read_key(path)
 
@@ -1555,12 +1611,25 @@ class EventMonitor(salt.utils.process.SignalHandlingProcess):
                 master_id,
             )
             return
-        rsa_path = os.path.join(self.opts["pki_dir"], "master.pem")
+        algo = self.opts.get("cluster_encryption_algorithm", "OAEP-SHA1")
         try:
-            new_key = salt.crypt.PrivateKey.from_file(rsa_path).decrypt(
-                blob,
-                algorithm=self.opts.get("cluster_encryption_algorithm", "OAEP-SHA1"),
-            )
+            if algo in salt.crypt.KEX_ALGORITHMS:
+                priv_path = os.path.join(self.opts["pki_dir"], "cluster_wrap.priv")
+                with salt.utils.files.fopen(priv_path, "rb") as fp:
+                    wrap_priv = fp.read()
+                # Receiver-side binding: the sender wrapped under our id
+                # (``{peer}.encode()`` at the kem_wrap call site); unwrap
+                # with our own id so a wrap intended for a different peer
+                # fails AEAD-tag verification.
+                new_key = salt.crypt.kem_unwrap(
+                    wrap_priv, algo, blob, context=master_id.encode()
+                )
+            else:
+                rsa_path = os.path.join(self.opts["pki_dir"], "master.pem")
+                new_key = salt.crypt.PrivateKey.from_file(rsa_path).decrypt(
+                    blob,
+                    algorithm=algo,
+                )
         except Exception:  # pylint: disable=broad-except
             log.exception("cluster rotate: failed to decrypt new key for %s", master_id)
             return
@@ -1779,7 +1848,12 @@ class RoutingSessionKeys:
             ).read_bytes()
             self._cluster_pem = (cluster_aes, pem)
         return salt.crypt.Crypticle.derive_session_key(
-            self._cluster_pem[1], cluster_aes, minion_id
+            self._cluster_pem[1],
+            cluster_aes,
+            minion_id,
+            symmetric_algorithm=self.opts.get(
+                "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+            ),
         )
 
     def loads(self, payload):
@@ -4354,6 +4428,67 @@ class AuthFuncs(TransportMethods):
 
     expose_methods = ("_auth",)
 
+    def _kex_master_reply_fields(
+        self, load, enc_algo, sig_algo, minion_pub, aes_material, session_material
+    ):
+        """
+        Produce the KEX reply fields for a minion auth request.
+
+        Verifies the minion's ephemeral signature (proof-of-possession of
+        its long-term identity key), then calls
+        :func:`salt.crypt.kex_master_reply` to derive the shared AES key and
+        AEAD-wrap ``aes_material`` + ``session_material``. Returns a dict
+        suitable for ``ret.update(...)``, or ``None`` if the minion-side
+        signature fails verification.
+
+        CPU-bound (ECDH + ML-KEM + HKDF + RSA sign). Both the async and sync
+        auth paths call through here so the KEX logic has exactly one
+        implementation.
+        """
+        if "minion_ephemeral" not in load or "minion_ephemeral_sig" not in load:
+            log.warning(
+                "Minion %s selected KEX enc_algo %s without ephemeral fields",
+                load.get("id"),
+                enc_algo,
+            )
+            return None
+        if not salt.crypt.kex_verify_ephemeral(
+            minion_pub,
+            sig_algo,
+            enc_algo,
+            load["minion_ephemeral"],
+            load["minion_ephemeral_sig"],
+            load["id"],
+            load["nonce"],
+        ):
+            log.warning(
+                "Minion %s KEX ephemeral signature failed (long-term-key "
+                "possession not proven)",
+                load["id"],
+            )
+            return None
+
+        master_pub_bytes = salt.utils.stringutils.to_bytes(
+            self.master_key.get_pub_str()
+        )
+        minion_pub_bytes = salt.utils.stringutils.to_bytes(load["pub"])
+        if isinstance(aes_material, str):
+            aes_material = salt.utils.stringutils.to_bytes(aes_material)
+        if isinstance(session_material, str):
+            session_material = salt.utils.stringutils.to_bytes(session_material)
+        return salt.crypt.kex_master_reply(
+            enc_algo,
+            load["minion_ephemeral"],
+            self.master_key,
+            sig_algo,
+            master_pub_bytes,
+            minion_pub_bytes,
+            aes_material,
+            session_material,
+            load["id"],
+            load["nonce"],
+        )
+
     def __init__(self, opts):
         self.opts = opts
         self.cache = salt.cache.Cache(opts, driver=self.opts["keys.cache_driver"])
@@ -4410,7 +4545,12 @@ class AuthFuncs(TransportMethods):
                 pathlib.Path(self.opts["cluster_pki_dir"]) / "cluster.pem"
             ).read_bytes()
             key = salt.crypt.Crypticle.derive_session_key(
-                cluster_pem_bytes, cluster_aes, minion
+                cluster_pem_bytes,
+                cluster_aes,
+                minion,
+                symmetric_algorithm=self.opts.get(
+                    "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+                ),
             )
             with self._sessions_lock:
                 self.sessions[minion] = (cluster_aes, key)
@@ -4439,11 +4579,14 @@ class AuthFuncs(TransportMethods):
                 if disk_mtime is not None and disk_mtime <= cached[0]:
                     return cached[1]
 
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
         try:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
-                salt.crypt.Crypticle.write_key(path)
+                salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
         except FileNotFoundError:
-            salt.crypt.Crypticle.write_key(path)
+            salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
 
         entry = (
             path.stat().st_mtime,
@@ -4550,6 +4693,42 @@ class AuthFuncs(TransportMethods):
         loop = asyncio.get_running_loop()
         enc_algo = load.get("enc_algo", salt.crypt.OAEP_SHA1)
         sig_algo = load.get("sig_algo", salt.crypt.PKCS1v15_SHA1)
+
+        # Reject requests whose claimed sig/enc algorithms do not match
+        # this master's configured values. Without this check a MITM or
+        # a misconfigured minion can force the master to spend CPU on
+        # the wrong algorithm (DoS amplifier for expensive ML-DSA ops)
+        # and widens the handshake surface. The minion-side verify
+        # already uses opts["signing_algorithm"], so an attacker cannot
+        # actually achieve a downgrade, but refuse before doing work.
+        if sig_algo != self.opts["signing_algorithm"]:
+            log.warning(
+                "Rejecting auth from %s: sig_algo %r does not match "
+                "master signing_algorithm %r",
+                load.get("id"),
+                sig_algo,
+                self.opts["signing_algorithm"],
+            )
+            if sign_messages:
+                return await self._clear_signed(
+                    {"ret": False, "nonce": load["nonce"]},
+                    self.opts["signing_algorithm"],
+                )
+            return {"enc": "clear", "load": {"ret": False}}
+        if enc_algo != self.opts["encryption_algorithm"]:
+            log.warning(
+                "Rejecting auth from %s: enc_algo %r does not match "
+                "master encryption_algorithm %r",
+                load.get("id"),
+                enc_algo,
+                self.opts["encryption_algorithm"],
+            )
+            if sign_messages:
+                return await self._clear_signed(
+                    {"ret": False, "nonce": load["nonce"]},
+                    self.opts["signing_algorithm"],
+                )
+            return {"enc": "clear", "load": {"ret": False}}
 
         if not salt.utils.verify.valid_id(self.opts, load["id"]):
             log.info("Authentication request from invalid id %s", load["id"])
@@ -5036,7 +5215,35 @@ class AuthFuncs(TransportMethods):
                 )
                 ret.update({"pub_sig": binascii.b2a_base64(pub_sign)})
 
-        if self.opts["auth_mode"] >= 2:
+        if enc_algo in salt.crypt.KEX_ALGORITHMS:
+            # KEX path: ephemeral key-agreement + AEAD session wrap. The
+            # legacy RSA-OAEP token round-trip is replaced by the master's
+            # transcript signature over its own ephemeral.
+            # KEX mode uses the global aes key regardless of auth_mode; the
+            # auth_mode=2 token-echo variant (aes = "secret_|-token") has no
+            # analog since there is no minion token to echo back.
+            aes = self.aes_key
+            session_material = await loop.run_in_executor(
+                None, self.session_key, load["id"]
+            )
+            kex_fields = await loop.run_in_executor(
+                None,
+                self._kex_master_reply_fields,
+                load,
+                enc_algo,
+                sig_algo,
+                pub,
+                aes,
+                session_material,
+            )
+            if kex_fields is None:
+                if sign_messages:
+                    return await self._clear_signed(
+                        {"ret": False, "nonce": load["nonce"]}, sig_algo
+                    )
+                return {"enc": "clear", "load": {"ret": False}}
+            ret.update(kex_fields)
+        elif self.opts["auth_mode"] >= 2:
             if "token" in load:
                 try:
                     # RSA decrypt — offload to executor.
@@ -5105,10 +5312,15 @@ class AuthFuncs(TransportMethods):
                 load["id"],
             )
 
-        # Be aggressive about the signature. ``master_key.encrypt`` is an
-        # RSA sign; offload to keep the loop responsive.
-        digest = salt.utils.stringutils.to_bytes(hashlib.sha256(aes).hexdigest())
-        ret["sig"] = await loop.run_in_executor(None, self.master_key.encrypt, digest)
+        if enc_algo not in salt.crypt.KEX_ALGORITHMS:
+            # Legacy X9.31 "sign-as-encrypt" of sha256(aes). In KEX mode the
+            # transcript sig (kex_fields["master_ephemeral_sig"]) covers both
+            # the master ephemeral and the AEAD-wrapped blobs, so this
+            # additional digest signature is redundant.
+            digest = salt.utils.stringutils.to_bytes(hashlib.sha256(aes).hexdigest())
+            ret["sig"] = await loop.run_in_executor(
+                None, self.master_key.encrypt, digest
+            )
         if self.opts.get("auth_events") is True:
             eload = {
                 "result": True,
@@ -5155,6 +5367,37 @@ class AuthFuncs(TransportMethods):
         """Sync-shim body of ``_auth_impl`` (pre-PR verbatim)."""
         enc_algo = load.get("enc_algo", salt.crypt.OAEP_SHA1)
         sig_algo = load.get("sig_algo", salt.crypt.PKCS1v15_SHA1)
+
+        # Match _auth_impl: reject before doing work if the minion's
+        # claimed algorithms don't match the master's config.
+        if sig_algo != self.opts["signing_algorithm"]:
+            log.warning(
+                "Rejecting auth from %s: sig_algo %r does not match "
+                "master signing_algorithm %r",
+                load.get("id"),
+                sig_algo,
+                self.opts["signing_algorithm"],
+            )
+            if sign_messages:
+                return self._clear_signed_sync(
+                    {"ret": False, "nonce": load["nonce"]},
+                    self.opts["signing_algorithm"],
+                )
+            return {"enc": "clear", "load": {"ret": False}}
+        if enc_algo != self.opts["encryption_algorithm"]:
+            log.warning(
+                "Rejecting auth from %s: enc_algo %r does not match "
+                "master encryption_algorithm %r",
+                load.get("id"),
+                enc_algo,
+                self.opts["encryption_algorithm"],
+            )
+            if sign_messages:
+                return self._clear_signed_sync(
+                    {"ret": False, "nonce": load["nonce"]},
+                    self.opts["signing_algorithm"],
+                )
+            return {"enc": "clear", "load": {"ret": False}}
 
         if not salt.utils.verify.valid_id(self.opts, load["id"]):
             log.info("Authentication request from invalid id %s", load["id"])
@@ -5543,7 +5786,20 @@ class AuthFuncs(TransportMethods):
                 )
                 ret.update({"pub_sig": binascii.b2a_base64(pub_sign)})
 
-        if self.opts["auth_mode"] >= 2:
+        if enc_algo in salt.crypt.KEX_ALGORITHMS:
+            aes = self.aes_key
+            session_material = self.session_key(load["id"])
+            kex_fields = self._kex_master_reply_fields(
+                load, enc_algo, sig_algo, pub, aes, session_material
+            )
+            if kex_fields is None:
+                if sign_messages:
+                    return self._clear_signed_sync(
+                        {"ret": False, "nonce": load["nonce"]}, sig_algo
+                    )
+                return {"enc": "clear", "load": {"ret": False}}
+            ret.update(kex_fields)
+        elif self.opts["auth_mode"] >= 2:
             if "token" in load:
                 try:
                     mtoken = self.master_key.decrypt(load["token"], enc_algo)
@@ -5589,8 +5845,12 @@ class AuthFuncs(TransportMethods):
                 load["id"],
             )
 
-        digest = salt.utils.stringutils.to_bytes(hashlib.sha256(aes).hexdigest())
-        ret["sig"] = self.master_key.encrypt(digest)
+        if enc_algo not in salt.crypt.KEX_ALGORITHMS:
+            # KEX mode's transcript sig already covers these bytes; the
+            # X9.31 digest signature is redundant and incompatible with
+            # non-RSA identity keys.
+            digest = salt.utils.stringutils.to_bytes(hashlib.sha256(aes).hexdigest())
+            ret["sig"] = self.master_key.encrypt(digest)
         if self.opts.get("auth_events") is True:
             eload = {
                 "result": True,
