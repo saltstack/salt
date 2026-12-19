@@ -142,6 +142,8 @@ def assign(name, value):
         if first_separator and first_separator.group() == "."
         else name
     )
+    if name.startswith("-"):
+        raise CommandExecutionError(f"Invalid sysctl name: {name}")
     if any(part in ("", ".", "..") for part in proc_name.split("/")):
         raise CommandExecutionError(f"Invalid sysctl name: {name}")
     sysctl_file = f"/proc/sys/{proc_name}"

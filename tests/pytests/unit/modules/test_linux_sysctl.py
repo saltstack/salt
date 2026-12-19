@@ -191,6 +191,27 @@ def test_assign_interface_name_with_period(name, reported_name):
     )
 
 
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "../../etc/shadow",
+        "net/../../etc/shadow",
+        "/foo",
+        "",
+        ".",
+        "-n",
+    ],
+)
+def test_assign_rejects_invalid_names(bad_name):
+    """
+    The validator must reject path-traversal shapes, empty names,
+    and names that would be reinterpreted as sysctl(8) CLI flags.
+    Negative coverage for the hardening in PR #71071.
+    """
+    with pytest.raises(CommandExecutionError, match="Invalid sysctl name"):
+        linux_sysctl.assign(bad_name, 1)
+
+
 def test_sanitize_sysctl_value():
     assert (
         linux_sysctl._sanitize_sysctl_value("4096 131072  6291456")
