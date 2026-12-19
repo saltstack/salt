@@ -67,7 +67,6 @@ state modules
     network
     nftables
     ntp
-    ntp_check
     pip_state
     pkg
     pkgbuild

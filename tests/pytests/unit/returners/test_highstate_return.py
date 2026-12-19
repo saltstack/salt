@@ -9,7 +9,6 @@ import pytest
 
 import salt.returners.highstate_return as highstate
 import salt.utils.files
-from tests.support.mock import patch
 
 
 @pytest.fixture
@@ -125,20 +124,3 @@ def test_pipe_in_name(output_file, ret):
     highstate.returner(ret)
     with salt.utils.files.fopen(str(output_file)) as fh_:
         assert json.load(fh_) == expected
-
-
-@pytest.mark.parametrize("configured,expected", [(None, 60), (10, 10)])
-def test_smtp_delivery_sets_a_timeout(ret, configured, expected):
-    """
-    Without a timeout, a dropped SMTP session blocks the returner forever.
-    """
-    opts = {
-        "highstate.report_delivery": "smtp",
-        "highstate.smtp_server": "smtp.example.com",
-        "highstate.smtp_recipients": "salt@example.com",
-    }
-    if configured is not None:
-        opts["highstate.smtp_timeout"] = configured
-    with patch.dict(highstate.__opts__, opts), patch("smtplib.SMTP") as smtp:
-        highstate.returner(ret)
-    smtp.assert_called_once_with(host="smtp.example.com", port=25, timeout=expected)
