@@ -368,7 +368,11 @@ class PublishClient(salt.transport.base.PublishClient):
                     # The publish connection was closed; reconnect before
                     # waiting for messages again.
                     await self.connect()
-                    await asyncio.sleep(0.001)
+                    if self._ws is None:
+                        # connect() returned without raising but did not
+                        # establish the websocket; back off before trying
+                        # again instead of hot-looping.
+                        await asyncio.sleep(self.backoff)
                     continue
                 raw_msg = await self._ws.receive()
                 if raw_msg.type == aiohttp.WSMsgType.TEXT:
