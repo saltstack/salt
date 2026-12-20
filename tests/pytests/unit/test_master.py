@@ -2161,8 +2161,8 @@ async def test_auth_funcs_rejects_invalid_id(auth_funcs):
         "id": "../escape",
         "pub": "stub",
         "nonce": "n",
-        "enc_algo": salt.crypt.OAEP_SHA1,
-        "sig_algo": salt.crypt.PKCS1v15_SHA1,
+        "enc_algo": auth_funcs.opts["encryption_algorithm"],
+        "sig_algo": auth_funcs.opts["signing_algorithm"],
     }
     ret = await auth_funcs._auth(load, sign_messages=False, version=2)
     assert ret == {"enc": "clear", "load": {"ret": False}}
@@ -2189,8 +2189,8 @@ async def test_auth_funcs_rejects_when_max_minions_full(auth_funcs):
         "id": "newcomer",
         "pub": "stub",
         "nonce": "n",
-        "enc_algo": salt.crypt.OAEP_SHA1,
-        "sig_algo": salt.crypt.PKCS1v15_SHA1,
+        "enc_algo": auth_funcs.opts["encryption_algorithm"],
+        "sig_algo": auth_funcs.opts["signing_algorithm"],
     }
     ret = await auth_funcs._auth(load, sign_messages=False, version=2)
     assert ret == {"enc": "clear", "load": {"ret": "full"}}
@@ -2217,8 +2217,8 @@ async def test_auth_funcs_rejected_key_state(auth_funcs):
         "id": "rejected-minion",
         "pub": "incoming-pub",
         "nonce": "n",
-        "enc_algo": salt.crypt.OAEP_SHA1,
-        "sig_algo": salt.crypt.PKCS1v15_SHA1,
+        "enc_algo": auth_funcs.opts["encryption_algorithm"],
+        "sig_algo": auth_funcs.opts["signing_algorithm"],
     }
     ret = await auth_funcs._auth(load, sign_messages=False, version=2)
     assert ret == {"enc": "clear", "load": {"ret": False}}
@@ -2243,8 +2243,8 @@ async def test_auth_funcs_pending_when_new_minion(auth_funcs):
         "id": "fresh-minion",
         "pub": "fresh-pub",
         "nonce": "n",
-        "enc_algo": salt.crypt.OAEP_SHA1,
-        "sig_algo": salt.crypt.PKCS1v15_SHA1,
+        "enc_algo": auth_funcs.opts["encryption_algorithm"],
+        "sig_algo": auth_funcs.opts["signing_algorithm"],
     }
     ret = await auth_funcs._auth(load, sign_messages=False, version=2)
     assert ret == {"enc": "clear", "load": {"ret": True}}
@@ -4270,8 +4270,8 @@ async def test_auth_funcs_max_minions_full_fires_event_async(auth_funcs):
         "id": "newcomer",
         "pub": "stub",
         "nonce": "n",
-        "enc_algo": salt.crypt.OAEP_SHA1,
-        "sig_algo": salt.crypt.PKCS1v15_SHA1,
+        "enc_algo": auth_funcs.opts["encryption_algorithm"],
+        "sig_algo": auth_funcs.opts["signing_algorithm"],
     }
     ret = await auth_funcs._auth(load, sign_messages=False, version=2)
     assert ret == {"enc": "clear", "load": {"ret": "full"}}
@@ -4302,8 +4302,8 @@ async def test_auth_funcs_offloads_ckminions_connected_ids_to_executor(auth_func
         "id": "newcomer",
         "pub": "stub",
         "nonce": "n",
-        "enc_algo": salt.crypt.OAEP_SHA1,
-        "sig_algo": salt.crypt.PKCS1v15_SHA1,
+        "enc_algo": auth_funcs.opts["encryption_algorithm"],
+        "sig_algo": auth_funcs.opts["signing_algorithm"],
     }
     with patch.object(loop, "run_in_executor", side_effect=spy):
         await auth_funcs._auth(load, sign_messages=False, version=2)
@@ -4335,8 +4335,8 @@ async def test_auth_funcs_pending_fires_event_async(auth_funcs):
         "id": "fresh-minion",
         "pub": "fresh-pub",
         "nonce": "n",
-        "enc_algo": salt.crypt.OAEP_SHA1,
-        "sig_algo": salt.crypt.PKCS1v15_SHA1,
+        "enc_algo": auth_funcs.opts["encryption_algorithm"],
+        "sig_algo": auth_funcs.opts["signing_algorithm"],
     }
     ret = await auth_funcs._auth(load, sign_messages=False, version=2)
     assert ret == {"enc": "clear", "load": {"ret": True}}
