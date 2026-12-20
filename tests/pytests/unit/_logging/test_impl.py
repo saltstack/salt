@@ -4,6 +4,7 @@ Tests for salt._logging.impl.
 
 import io
 import logging
+import socket
 
 import pytest
 
@@ -14,7 +15,9 @@ from salt._logging.impl import (
     get_log_record_factory,
     set_log_record_factory,
     set_logging_options_dict,
+    setup_logfile_handler,
     setup_logging,
+    shutdown_logfile_handler,
 )
 from tests.support.mock import patch
 
@@ -137,3 +140,38 @@ def test_setup_logging_with_unseeded_options():
     """
     with patch.object(set_logging_options_dict, "__options_dict__", None, create=True):
         setup_logging()
+
+
+@pytest.fixture
+def restore_logfile_handler():
+    try:
+        yield
+    finally:
+        shutdown_logfile_handler()
+
+
+@pytest.mark.parametrize("argv0", ["/usr/bin/salt-minion", "salt-master"])
+def test_syslog_logfile_handler_sets_app_name(
+    argv0, restore_logfile_handler, restore_root_handlers
+):
+    """
+    Messages sent to syslog must start with the program name so syslog daemons
+    do not parse the timestamp as the app-name.
+    """
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(5)
+    try:
+        port = receiver.getsockname()[1]
+        with patch("sys.argv", [argv0]):
+            setup_logfile_handler(
+                f"udp://127.0.0.1:{port}/LOG_USER",
+                log_level="info",
+                log_format="[%(levelname)-8s] %(message)s",
+            )
+        logging.getLogger("salt.test").warning("hello syslog")
+        data = receiver.recv(4096).decode("utf-8")
+    finally:
+        receiver.close()
+    app_name = argv0.rsplit("/", 1)[-1]
+    assert data.rstrip("\x00").endswith(f">{app_name}: [WARNING ] hello syslog")

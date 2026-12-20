@@ -796,6 +796,11 @@ def setup_logfile_handler(
         try:
             # Et voilá! Finally our syslog handler instance
             handler = SysLogHandler(**syslog_opts)
+            # Without an ident, syslog daemons parse the start of the message
+            # (the timestamp) as the program name.
+            handler.ident = (
+                os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "salt"
+            ) + ": "
         except OSError as exc:
             raise LoggingRuntimeError(
                 f"Failed to setup the Syslog logging handler: {exc}"
