@@ -4706,34 +4706,38 @@ class AuthFuncs(TransportMethods):
         # and widens the handshake surface. The minion-side verify
         # already uses opts["signing_algorithm"], so an attacker cannot
         # actually achieve a downgrade, but refuse before doing work.
+        #
+        # Return ``bad sig algo`` / ``bad enc algo`` so the minion-side
+        # branch at salt/crypt.py:handle_signin_response surfaces the
+        # same specific error code it already handled for the downstream
+        # ``UnsupportedAlgorithm`` case (pre-PR semantic preserved).
+        # Garbage-value algorithms (not in VALID_*) hit this same check
+        # here rather than failing later with ``UnsupportedAlgorithm``
+        # from the key library.
         if sig_algo != self.opts["signing_algorithm"]:
             log.warning(
-                "Rejecting auth from %s: sig_algo %r does not match "
-                "master signing_algorithm %r",
-                load.get("id"),
+                "Minion tried to authenticate with unsupported signing "
+                "algorithm: %s (master is configured for %s)",
                 sig_algo,
                 self.opts["signing_algorithm"],
             )
-            if sign_messages:
-                return await self._clear_signed(
-                    {"ret": False, "nonce": load["nonce"]},
-                    self.opts["signing_algorithm"],
-                )
-            return {"enc": "clear", "load": {"ret": False}}
+            # Match the pre-existing ``UnsupportedAlgorithm`` return
+            # shape: unsigned clear dict with a ``bad sig algo`` ret.
+            # ``_clear_signed`` is skipped because the minion would need
+            # to verify the reply using the same algorithm we just
+            # rejected -- and the minion-side handler at
+            # salt/crypt.py:handle_signin_response reads
+            # ``payload["load"]["ret"]`` directly before any verify.
+            return {"enc": "clear", "load": {"ret": "bad sig algo"}}
         if enc_algo != self.opts["encryption_algorithm"]:
             log.warning(
-                "Rejecting auth from %s: enc_algo %r does not match "
-                "master encryption_algorithm %r",
+                "Minion %s tried to authenticate with unsupported "
+                "encryption algorithm: %s (master is configured for %s)",
                 load.get("id"),
                 enc_algo,
                 self.opts["encryption_algorithm"],
             )
-            if sign_messages:
-                return await self._clear_signed(
-                    {"ret": False, "nonce": load["nonce"]},
-                    self.opts["signing_algorithm"],
-                )
-            return {"enc": "clear", "load": {"ret": False}}
+            return {"enc": "clear", "load": {"ret": "bad enc algo"}}
 
         if not salt.utils.verify.valid_id(self.opts, load["id"]):
             log.info("Authentication request from invalid id %s", load["id"])
@@ -5377,32 +5381,21 @@ class AuthFuncs(TransportMethods):
         # claimed algorithms don't match the master's config.
         if sig_algo != self.opts["signing_algorithm"]:
             log.warning(
-                "Rejecting auth from %s: sig_algo %r does not match "
-                "master signing_algorithm %r",
-                load.get("id"),
+                "Minion tried to authenticate with unsupported signing "
+                "algorithm: %s (master is configured for %s)",
                 sig_algo,
                 self.opts["signing_algorithm"],
             )
-            if sign_messages:
-                return self._clear_signed_sync(
-                    {"ret": False, "nonce": load["nonce"]},
-                    self.opts["signing_algorithm"],
-                )
-            return {"enc": "clear", "load": {"ret": False}}
+            return {"enc": "clear", "load": {"ret": "bad sig algo"}}
         if enc_algo != self.opts["encryption_algorithm"]:
             log.warning(
-                "Rejecting auth from %s: enc_algo %r does not match "
-                "master encryption_algorithm %r",
+                "Minion %s tried to authenticate with unsupported "
+                "encryption algorithm: %s (master is configured for %s)",
                 load.get("id"),
                 enc_algo,
                 self.opts["encryption_algorithm"],
             )
-            if sign_messages:
-                return self._clear_signed_sync(
-                    {"ret": False, "nonce": load["nonce"]},
-                    self.opts["signing_algorithm"],
-                )
-            return {"enc": "clear", "load": {"ret": False}}
+            return {"enc": "clear", "load": {"ret": "bad enc algo"}}
 
         if not salt.utils.verify.valid_id(self.opts, load["id"]):
             log.info("Authentication request from invalid id %s", load["id"])

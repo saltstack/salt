@@ -48,7 +48,7 @@ def test_auth_impl_sync_rejects_mismatched_sig_algo(master_opts, tmp_path):
         "enc_algo": salt.crypt.OAEP_SHA256,
     }
     result = auth_funcs._auth_impl_sync(load)
-    assert result == {"enc": "clear", "load": {"ret": False}}
+    assert result == {"enc": "clear", "load": {"ret": "bad sig algo"}}
 
 
 def test_auth_impl_sync_rejects_mismatched_enc_algo(master_opts, tmp_path):
@@ -64,7 +64,7 @@ def test_auth_impl_sync_rejects_mismatched_enc_algo(master_opts, tmp_path):
         "enc_algo": salt.crypt.OAEP_SHA1,
     }
     result = auth_funcs._auth_impl_sync(load)
-    assert result == {"enc": "clear", "load": {"ret": False}}
+    assert result == {"enc": "clear", "load": {"ret": "bad enc algo"}}
 
 
 def test_auth_impl_sync_rejects_pre_crypto_before_valid_id(master_opts, tmp_path):
@@ -86,4 +86,4 @@ def test_auth_impl_sync_rejects_pre_crypto_before_valid_id(master_opts, tmp_path
         "enc_algo": salt.crypt.OAEP_SHA1,
     }
     result = auth_funcs._auth_impl_sync(load)
-    assert result == {"enc": "clear", "load": {"ret": False}}
+    assert result == {"enc": "clear", "load": {"ret": "bad sig algo"}}
