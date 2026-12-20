@@ -367,13 +367,6 @@ def salt_master(salt_factories, install_salt, pkg_tests_account):
         # PR #71035 M3: master sig_algo/enc_algo must match minions.
         "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
         "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
-        # Master-side ``signing_algorithm`` / ``encryption_algorithm``
-        # defaults are now explicit (PR #71035 F2). The master's strict
-        # sig_algo/enc_algo match check (M3) rejects a minion that sends
-        # SHA-224 when the master is on SHA-1, so under FIPS both sides
-        # must declare the SHA-224 pair.
-        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
-        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         "open_mode": True,
     }
     salt_user_in_config_file = False
