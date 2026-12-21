@@ -337,3 +337,32 @@ def test_virtualname_sibling_failure_does_not_poison_real_module(tmp_path):
     # The real postgres.py must still load and provide postgres.user_create.
     fun = loader["postgres.user_create"]
     assert fun() == "real-postgres"
+
+
+def test_unlisted_optimization_level_is_skipped(tmp_path):
+    """
+    A cached .pyc whose optimization level is not in ``optimization_order``
+    is skipped instead of making the loader raise ``ValueError``.
+    """
+    (tmp_path / "mod_a.py").write_text(
+        textwrap.dedent(
+            """
+            def __virtual__():
+                return True
+
+            def ping():
+                return "pong"
+            """
+        )
+    )
+    pycache = tmp_path / "__pycache__"
+    pycache.mkdir()
+    (
+        pycache / "mod_a.cpython-{}{}.opt-1.pyc".format(*sys.version_info[:2])
+    ).write_bytes(b"")
+
+    opts = {"optimization_order": [0]}
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], opts)
+
+    assert loader.file_mapping["mod_a"][0] == str(tmp_path / "mod_a.py")
+    assert loader["mod_a.ping"]() == "pong"
