@@ -2902,6 +2902,18 @@ class Minion(MinionBase):
                     tag=f"__master_req_channel_return/{request_id}", no_block=True
                 )
                 if ret:
+                    if ret.get("error"):
+                        # Mirror ``_send_req_sync``: an ``error`` field on
+                        # the return event means the handler could not
+                        # deliver the payload (timeout, channel_unavailable
+                        # during master reconnect, ...).  Raise so callers
+                        # see a real failure instead of silently unwrapping
+                        # ``ret["ret"]`` -- which would otherwise be
+                        # indistinguishable from the master actually
+                        # replying ``None``.
+                        raise SaltReqTimeoutError(
+                            f"Request timed out in main process: {ret['error']}"
+                        )
                     break
                 await asyncio.sleep(0.3)
             else:
@@ -2915,9 +2927,22 @@ class Minion(MinionBase):
         top level process in the main thread only. Worker threads and
         processess should call _send_req_sync or _send_req_async as nessecery.
         """
-        return await self.req_channel.send(
-            load, timeout=timeout, tries=self.opts["return_retry_tries"]
-        )
+        try:
+            return await self.req_channel.send(
+                load, timeout=timeout, tries=self.opts["return_retry_tries"]
+            )
+        except AttributeError as exc:
+            # ``_handle_tag_master_disconnected`` nulls ``self.req_channel``
+            # while ``eval_master`` rebuilds it; a send that lands in that
+            # window raises ``AttributeError`` on the ``.send`` lookup.
+            # Callers on this path -- ``_fire_master_main``,
+            # ``_return_pub_main`` (scheduled-job returns), resource-chunk
+            # registration -- already handle ``SaltReqTimeoutError``, so
+            # surface the condition that way rather than invent a new
+            # exception type.
+            raise SaltReqTimeoutError(
+                f"req_channel unavailable (master reconnect in progress): {exc}"
+            ) from exc
 
     def _fire_master_prepare(
         self, data, tag, events, pretag, include_startup_grains=False
@@ -5507,9 +5532,45 @@ class Minion(MinionBase):
         elif tag.startswith("__master_req_channel_payload"):
             request_id, job_master = tag.rsplit("/", 2)[1:]
             if job_master == self.opts["master"]:
+                # Snapshot the channel into a local so the subsequent
+                # ``.send`` cannot race the master-disconnect teardown in
+                # ``_handle_tag_master_disconnected`` (which nulls
+                # ``req_channel`` while ``eval_master`` rebuilds it).
+                # Reading ``self.req_channel`` twice -- once to check and
+                # once to use -- would reintroduce the TOCTOU; reading it
+                # once into a local closes that window.
+                channel = _minion.req_channel
+                if channel is None:
+                    # Return event landed inside the null-window between
+                    # the old channel being closed and the new one being
+                    # built.  Fire an explicit error on the return tag so
+                    # the originating request terminates deterministically
+                    # instead of hanging until its own timeout, which
+                    # callers would otherwise report as a hard failure on
+                    # a job whose underlying state had succeeded.
+                    log.warning(
+                        "req_channel unavailable (master reconnect in "
+                        "progress); returning channel_unavailable for "
+                        "request id=%s",
+                        request_id,
+                    )
+                    with salt.utils.event.get_event(
+                        "minion", opts=self.opts, listen=False, io_loop=self.io_loop
+                    ) as event:
+                        try:
+                            await event.fire_event_async(
+                                {"ret": None, "error": "channel_unavailable"},
+                                f"__master_req_channel_return/{request_id}",
+                            )
+                        except Exception as exc:  # pylint: disable=broad-except
+                            log.error(
+                                "Error firing master request channel-unavailable event: %s",
+                                exc,
+                            )
+                    return
                 ret = None
                 try:
-                    ret = await _minion.req_channel.send(
+                    ret = await channel.send(
                         data,
                         timeout=_minion._return_retry_timer(),
                         tries=_minion.opts["return_retry_tries"],
