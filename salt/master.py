@@ -373,8 +373,16 @@ class SMaster:
         algorithm = opts.get("cluster_encryption_algorithm", "OAEP-SHA1")
         is_kex = algorithm in salt.crypt.KEX_ALGORITHMS
         for peer in opts.get("cluster_peers") or []:
+            # Normalize the peer id the same way the receiver does
+            # (``_cluster_peer_context`` / ``Master._install_cluster_aes_from_payload``
+            # strip the ``_master`` suffix ``apply_master_config`` appends
+            # when ``id`` is not set explicitly). Use this normalized form
+            # as the file lookup key, dict key, AND HKDF context so a
+            # ``_master``-suffixed name in cluster_peers routes consistently
+            # on both sides.
+            peer_key = str(peer).removesuffix("_master")
             if is_kex:
-                peer_pub_path = cluster_pki / "peers" / f"{peer}.wrap.pub"
+                peer_pub_path = cluster_pki / "peers" / f"{peer_key}.wrap.pub"
                 if not peer_pub_path.exists():
                     log.warning(
                         "cluster rotate: peer wrap pub %s missing; peer %s "
@@ -386,15 +394,11 @@ class SMaster:
                     continue
                 try:
                     wrap_pub_bytes = peer_pub_path.read_bytes()
-                    # Normalize to the bare name the receiver's
-                    # ``_cluster_peer_context`` uses so an operator who
-                    # put a ``_master``-suffixed name in cluster_peers
-                    # doesn't cause silent AEAD-tag mismatch.
-                    peers[peer] = salt.crypt.kem_wrap(
+                    peers[peer_key] = salt.crypt.kem_wrap(
                         wrap_pub_bytes,
                         algorithm,
                         new_key,
-                        context=str(peer).removesuffix("_master").encode(),
+                        context=peer_key.encode(),
                     )
                 except Exception:  # pylint: disable=broad-except
                     log.exception(
@@ -402,7 +406,7 @@ class SMaster:
                         peer,
                     )
             else:
-                peer_pub = cluster_pki / "peers" / f"{peer}.pub"
+                peer_pub = cluster_pki / "peers" / f"{peer_key}.pub"
                 if not peer_pub.exists():
                     log.warning(
                         "cluster rotate: peer pub key %s missing; peer %s will "
@@ -413,7 +417,7 @@ class SMaster:
                     continue
                 try:
                     pub = salt.crypt.PublicKey.from_file(peer_pub)
-                    peers[peer] = pub.encrypt(new_key, algorithm=algorithm)
+                    peers[peer_key] = pub.encrypt(new_key, algorithm=algorithm)
                 except Exception:  # pylint: disable=broad-except
                     log.exception(
                         "cluster rotate: failed to encrypt new key for peer %s",

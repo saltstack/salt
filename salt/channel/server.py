@@ -4400,16 +4400,24 @@ class MasterPubServerChannel:
         algo = self.opts["cluster_encryption_algorithm"]
         is_kex = algo in salt.crypt.KEX_ALGORITHMS
         for peer in self.cluster_peers:
+            # Normalize once -- receiver uses the ``_master``-stripped
+            # form for its own id in ``_cluster_peer_context`` AND for
+            # the ``data["peers"].get(master_id)`` lookup. Use the same
+            # form here for the on-disk file lookup, the dict key the
+            # peer uses to find its own entry, and the HKDF context.
+            peer_key = str(peer).removesuffix("_master")
             if is_kex:
                 peer_wrap_path = (
                     pathlib.Path(self.opts["cluster_pki_dir"])
                     / "peers"
-                    / f"{peer}.wrap.pub"
+                    / f"{peer_key}.wrap.pub"
                 )
                 peer_pub_exists = peer_wrap_path.exists()
             else:
                 peer_pub = (
-                    pathlib.Path(self.opts["cluster_pki_dir"]) / "peers" / f"{peer}.pub"
+                    pathlib.Path(self.opts["cluster_pki_dir"])
+                    / "peers"
+                    / f"{peer_key}.pub"
                 )
                 peer_pub_exists = peer_pub.exists()
             if peer_pub_exists:
@@ -4418,18 +4426,11 @@ class MasterPubServerChannel:
                     hashlib.sha256(aes).hexdigest()
                 )
                 if is_kex:
-                    # Receiver's ``_cluster_peer_context`` strips any
-                    # ``_master`` suffix from its own id before using it
-                    # as the HKDF context; mirror that here so an
-                    # operator who put a suffixed name in
-                    # ``cluster_peers`` doesn't trigger a silent
-                    # AEAD-tag mismatch. Matches the normalization in
-                    # :meth:`_cluster_encrypt_for_peer`.
                     wrapped = salt.crypt.kem_wrap(
                         peer_wrap_path.read_bytes(),
                         algo,
                         aes,
-                        context=str(peer).removesuffix("_master").encode(),
+                        context=peer_key.encode(),
                     )
                 else:
                     pub = salt.crypt.PublicKey.from_file(peer_pub)
@@ -4450,7 +4451,7 @@ class MasterPubServerChannel:
                         aes,
                         algorithm=self.opts["publish_signing_algorithm"],
                     )
-                data["peers"][peer] = {
+                data["peers"][peer_key] = {
                     "aes": wrapped,
                     "sig": entry_sig,
                 }
@@ -4461,7 +4462,7 @@ class MasterPubServerChannel:
                 missing_path = peer_wrap_path if is_kex else peer_pub
                 log.info("Peer key missing %r", missing_path)
                 # request peer key
-                data["peers"][peer] = {}
+                data["peers"][peer_key] = {}
         with salt.utils.event.get_master_event(
             self.opts, self.opts["sock_dir"], listen=False
         ) as event:
