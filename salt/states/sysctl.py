@@ -64,9 +64,14 @@ def present(name, value, config=None):
                 "missing.".format(name, config)
             )
             return ret
+        # Dots and slashes are both used as separators, and which of the two the
+        # configuration file holds can differ from what the state was given.
+        in_config = name.replace("/", ".") in {
+            key.replace("/", ".") for key in configured
+        }
         current = __salt__["sysctl.get"](name)
         if current:
-            if name in configured:
+            if in_config:
                 if str(value).split() == current.split():
                     ret["result"] = True
                     ret["comment"] = "Sysctl value {} = {} is already set".format(
@@ -88,7 +93,7 @@ def present(name, value, config=None):
                         "changed to {} in config file.".format(name, value)
                     )
                     return ret
-        elif not current and name in configured:
+        elif not current and in_config:
             ret["result"] = None
             ret["comment"] = (
                 "Sysctl value {0} is present in configuration file but is not "
