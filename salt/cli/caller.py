@@ -3,6 +3,7 @@ The caller module is used as a front-end to manage direct calls to the salt
 minion modules.
 """
 
+import contextlib
 import logging
 import os
 import sys
@@ -136,6 +137,18 @@ class BaseCaller:
         """
         Call the module
         """
+        if sys.platform == "win32" and self.opts.get("prevent_sleep", False):
+            import salt.utils.win_power as _win_power  # pylint: disable=import-outside-toplevel
+
+            sleep_ctx = _win_power.prevent_sleep(
+                f"Salt call: {self.opts.get('fun', '')}"
+            )
+        else:
+            sleep_ctx = contextlib.nullcontext()
+        with sleep_ctx:
+            return self._call()
+
+    def _call(self):
         if self.opts.get("resources_dispatch"):
             return self._call_with_resources()
         ret = {}

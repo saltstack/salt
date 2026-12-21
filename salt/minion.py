@@ -3632,7 +3632,19 @@ class Minion(MinionBase):
                 uid = salt.utils.user.get_uid(user=opts.get("user", None))
                 minion_instance.proc_dir = get_proc_dir(opts["cachedir"], uid=uid)
 
-        with salt.utils.ctx.request_context({"data": data, "opts": opts}):
+        if sys.platform == "win32" and opts.get("prevent_sleep", False):
+            import salt.utils.win_power as _win_power  # pylint: disable=import-outside-toplevel
+
+            fun = data.get("fun", "")
+            if isinstance(fun, (tuple, list)):
+                fun = ", ".join(str(item) for item in fun)
+            sleep_ctx = _win_power.prevent_sleep(
+                f"Salt job {data.get('jid', '')}: {fun}"
+            )
+        else:
+            sleep_ctx = contextlib.nullcontext()
+
+        with salt.utils.ctx.request_context({"data": data, "opts": opts}), sleep_ctx:
             if isinstance(data["fun"], (tuple, list)):
                 return Minion._thread_multi_return(minion_instance, opts, data)
             else:

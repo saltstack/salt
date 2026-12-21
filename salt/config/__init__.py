@@ -490,6 +490,8 @@ VALID_OPTS = immutabletypes.freeze(
         "open_mode": bool,
         # Whether or not processes should be forked when needed. The alternative is to use threading.
         "multiprocessing": bool,
+        # Prevent Windows minions from entering idle sleep while executing jobs.
+        "prevent_sleep": bool,
         # Maximum number of concurrently active processes at any given point in time
         "process_count_max": int,
         # Opt-in memory-headroom guard for queue admission. Accepts a
@@ -1497,6 +1499,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "auto_accept": True,
         "autosign_timeout": 120,
         "multiprocessing": True,
+        "prevent_sleep": False,
         "process_count_max": -1,
         "minion_memory_headroom": None,
         "minion_memory_max": None,
