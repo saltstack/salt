@@ -7,7 +7,6 @@ and the like, but also useful for basic HTTP testing.
 
 import email.message
 import gzip
-import http.client
 import http.cookiejar
 import io
 import logging
@@ -42,25 +41,6 @@ import salt.version
 from salt.ext.tornado.httpclient import HTTPClient
 from salt.template import compile_template
 from salt.utils.decorators.jinja import jinja_filter
-
-try:
-    from ssl import CertificateError, match_hostname
-
-    HAS_MATCHHOSTNAME = True
-except ImportError:
-    # pylint: disable=no-name-in-module
-    try:
-        from backports.ssl_match_hostname import CertificateError, match_hostname
-
-        HAS_MATCHHOSTNAME = True
-    except ImportError:
-        try:
-            from salt.ext.ssl_match_hostname import CertificateError, match_hostname
-
-            HAS_MATCHHOSTNAME = True
-        except ImportError:
-            HAS_MATCHHOSTNAME = False
-    # pylint: enable=no-name-in-module
 
 try:
     import requests
@@ -497,70 +477,30 @@ def query(
         ]
 
         if url.startswith("https"):
-            hostname = request.get_host()
-            handlers[0] = urllib.request.HTTPSHandler(1)
-            if not HAS_MATCHHOSTNAME:
-                log.warning(
-                    "match_hostname() not available, SSL hostname checking "
-                    "not available. THIS CONNECTION MAY NOT BE SECURE!"
-                )
-            elif verify_ssl is False:
+            context = ssl.create_default_context(cafile=ca_bundle)
+            if verify_ssl is False:
                 log.warning(
                     "SSL certificate verification has been explicitly "
                     "disabled. THIS CONNECTION MAY NOT BE SECURE!"
                 )
-            else:
-                if ":" in hostname:
-                    hostname, port = hostname.split(":")
-                else:
-                    port = 443
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.connect((hostname, int(port)))
-                sockwrap = ssl.wrap_socket(
-                    sock, ca_certs=ca_bundle, cert_reqs=ssl.CERT_REQUIRED
-                )
-                try:
-                    match_hostname(sockwrap.getpeercert(), hostname)
-                except CertificateError as exc:
-                    ret["error"] = (
-                        "The certificate was invalid. Error returned was: {}".format(
-                            pprint.pformat(exc)
-                        )
-                    )
-                    return ret
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
 
-                # Client-side cert handling
-                if cert is not None:
-                    cert_chain = None
-                    if isinstance(cert, str):
-                        if os.path.exists(cert):
-                            cert_chain = cert
-                    elif isinstance(cert, list):
-                        if os.path.exists(cert[0]) and os.path.exists(cert[1]):
-                            cert_chain = cert
-                    else:
-                        log.error(
-                            "The client-side certificate path that was "
-                            "passed is not valid: %s",
-                            cert,
-                        )
-                        return
-                    if hasattr(ssl, "SSLContext"):
-                        # Python >= 2.7.9
-                        context = ssl.SSLContext.load_cert_chain(*cert_chain)
-                        handlers.append(
-                            urllib.request.HTTPSHandler(context=context)
-                        )  # pylint: disable=E1123
-                    else:
-                        # Python < 2.7.9
-                        cert_kwargs = {
-                            "host": request.get_host(),
-                            "port": port,
-                            "cert_file": cert_chain[0],
-                        }
-                        if len(cert_chain) > 1:
-                            cert_kwargs["key_file"] = cert_chain[1]
-                        handlers[0] = http.client.HTTPSConnection(**cert_kwargs)
+            # Client-side cert handling
+            if cert is not None:
+                if isinstance(cert, str):
+                    if os.path.exists(cert):
+                        context.load_cert_chain(cert)
+                elif isinstance(cert, list):
+                    if os.path.exists(cert[0]) and os.path.exists(cert[1]):
+                        context.load_cert_chain(cert[0], cert[1])
+                else:
+                    log.error(
+                        "The client-side certificate path that was passed is not valid: %s",
+                        cert,
+                    )
+
+            handlers[0] = urllib.request.HTTPSHandler(context=context)
 
         opener = urllib.request.build_opener(*handlers)
         for header in header_dict:
@@ -569,6 +509,13 @@ def query(
         try:
             result = opener.open(request)
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, ssl.SSLCertVerificationError):
+                ret["error"] = (
+                    "The certificate was invalid. Error returned was: {}".format(
+                        pprint.pformat(exc.reason)
+                    )
+                )
+                return ret
             return {"Error": str(exc)}
         if stream is True or handle is True:
             return {
