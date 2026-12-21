@@ -479,6 +479,10 @@ def _check_queue(queue, kwargs):
     if queue is None:
         queue = __salt__["config.option"]("state_queue", False)
 
+    # salt-call --local cannot rely on a minion daemon to drain the queue.
+    if queue is True and __opts__.get("__cli") == "salt-call" and __opts__.get("local"):
+        queue = 0  # Wait in process without a queue limit.
+
     if queue is True:
         jid = kwargs.get("__pub_jid")
         if jid is None:
