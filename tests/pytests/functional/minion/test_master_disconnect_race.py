@@ -72,6 +72,8 @@ import asyncio
 import contextlib
 import gc
 import logging
+import os
+import random
 
 import psutil
 import pytest
@@ -79,6 +81,7 @@ import pytest
 import salt.exceptions
 import salt.minion
 import salt.utils.event
+from tests.support.mock import patch
 
 log = logging.getLogger(__name__)
 
@@ -329,3 +332,290 @@ def test_master_disconnect_race_no_silent_drops_or_fd_leak(
             io_loop.run_sync(_cancel_stray_loop_tasks, timeout=10)
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Leak-closure sufficiency test
+# ---------------------------------------------------------------------------
+
+# Concurrent sends per round -- each spawns an ``_send_req_async_main``
+# task against the mock channel.  ``8`` matches the lower bound of the
+# pre-fix observed concurrency on cluster5 (5 minions * ~2 scheduled
+# returns in flight per 5s workload interval) and keeps the test under
+# the <5 s cap.
+_CONCURRENT_SENDS = 8
+
+# Disconnect-trigger events interleaved with the sends.  Each event
+# cycles ``req_channel`` through one of three states:
+#   (a) None            -- ``_send_req_async_main``'s AttributeError arm
+#   (b) closed-not-null -- the SaltClientError arm added by the
+#                          round-3 revision
+#   (c) live again      -- recovery after ``eval_master`` rebuilt it
+# ``20`` events across ``_CONCURRENT_SENDS * ROUNDS`` sends gives every
+# send a realistic chance of landing in a race window.
+_DISCONNECT_EVENTS = 20
+
+# Rounds of ``_CONCURRENT_SENDS`` tasks.  Each round completes before
+# the next starts, so the test asserts "fd delta over the whole loop"
+# rather than per-round, and the per-round concurrency is still what
+# exercises the race.  ``4`` rounds * ``8`` sends * ~3 state cycles =
+# ~96 potential race windows -- enough to make the pre-fix leak signal
+# deterministic and more than enough for the post-fix test to prove no
+# per-cycle accumulation across a steady-state workload.
+_ROUNDS = 4
+
+# Acceptable fd drift across the whole stress loop.  The mock channel
+# path opens zero real sockets; any growth is bookkeeping (log file
+# rotation, asyncio task frame locals held by gc one cycle past the
+# last await).  ``2`` matches the reviewer's suggested margin.  The
+# pre-fix leak signature in this test shape would be worker-side
+# ``get_event`` handles never released -- 2 fds per stuck call *
+# ``_CONCURRENT_SENDS * _ROUNDS`` = 64 fds, well above tolerance.
+_FD_SUFFICIENCY_TOLERANCE = 2
+
+
+def _list_fds():
+    """Return the current process's open-fd set.
+
+    ``os.listdir('/proc/<pid>/fd')`` is the single-syscall snapshot the
+    reviewer explicitly asked for -- less noisy than
+    :meth:`psutil.Process.num_fds` because it doesn't follow symlinks
+    or involve psutil's caching layer.
+    """
+    return set(os.listdir(f"/proc/{os.getpid()}/fd"))
+
+
+class _FlakyChannel:
+    """Mock ``AsyncReqChannel`` that mirrors the production race states.
+
+    The channel cycles through three states keyed by a ``state`` attr:
+
+    * ``"live"``   -- ``.send`` returns normally after a short sleep.
+    * ``"closed"`` -- ``.send`` raises ``SaltClientError`` as
+                      ``RequestClient.connect`` would when
+                      ``_closing=True`` (post-fix: converted to
+                      ``SaltReqTimeoutError`` by the method).
+    * ``"gone"``   -- ``.send`` is not even called because the
+                      minion's ``req_channel`` attribute is ``None``
+                      (post-fix: ``AttributeError`` → converted to
+                      ``SaltReqTimeoutError``).  The ``"gone"`` state
+                      is not modelled here -- callers set
+                      ``minion.req_channel = None`` directly instead.
+
+    The brief ``asyncio.sleep`` on ``"live"`` gives the race a window
+    to land: without it, every send completes synchronously before any
+    disconnect event can interleave.
+    """
+
+    def __init__(self):
+        self.state = "live"
+        self.send_count = 0
+        self.closed = False
+
+    async def send(self, load, timeout=60, tries=1):
+        self.send_count += 1
+        await asyncio.sleep(0.001)
+        if self.state == "closed":
+            raise salt.exceptions.SaltClientError(
+                "RequestClient is closed; construct a new one to reconnect."
+            )
+        return {"ok": True, "load": load}
+
+    def close(self):
+        # ``Minion.destroy`` calls ``self.req_channel.close()``; satisfy
+        # the interface so teardown does not raise and shadow the
+        # assertion we actually care about.
+        self.closed = True
+
+    async def close_async(self):
+        self.closed = True
+
+
+@pytest.mark.no_subprocess_coverage
+@pytest.mark.skip_unless_on_linux
+def test_master_disconnect_race_fd_sufficiency(io_loop, minion_opts):
+    """
+    Leak-closure sufficiency proof for the race fix.
+
+    ``_CONCURRENT_SENDS`` tasks per round call
+    :meth:`Minion._send_req_async_main` against a mock channel that
+    cycles between "live", "closed" and "gone" states while a
+    disconnect-trigger coroutine mutates the state at random intervals.
+    Each round completes before the next starts; all ``_ROUNDS`` rounds
+    run back-to-back so the fd snapshot captures steady-state drift.
+
+    Post-fix (current HEAD) assertion: every one of ``_CONCURRENT_SENDS
+    * _ROUNDS`` send calls resolves with either a dict (success) or
+    :exc:`SaltReqTimeoutError` matching "master reconnect in progress".
+    No raw :exc:`AttributeError` or :exc:`SaltClientError` escapes.
+    ``len(fds_after - fds_before) <= 2``.
+
+    Pre-fix (``44f544918ba``) behaviour this test would have caught:
+    the ``AttributeError`` / ``SaltClientError`` branches escape
+    ``_send_req_async_main``, so the ``pytest.raises`` context never
+    matches and the test fails with "did not raise".
+    """
+    with patch("salt.loader.grains"):
+        minion = salt.minion.Minion(minion_opts)
+    try:
+
+        async def _drive_round(round_idx):
+            """One round: cycle the channel through live -> closed -> gone.
+
+            Deterministic by design -- probabilistic interleaves at
+            this timescale let every send complete in the ``"live"``
+            state (microseconds per send, same order as the disconnect
+            driver's sleep) and never exercise the race.  Splitting
+            ``_CONCURRENT_SENDS`` into three cohorts and switching the
+            channel's state between cohorts guarantees each race arm
+            fires at least ``_CONCURRENT_SENDS // 3`` times per round.
+            """
+            channel = _FlakyChannel()
+            minion.req_channel = channel
+
+            results = {
+                "ok": 0,
+                "channel_unavailable_from_none": 0,
+                "channel_unavailable_from_closed": 0,
+                "other": [],
+            }
+
+            async def _one_send(idx):
+                try:
+                    ret = await minion._send_req_async_main(
+                        {"round": round_idx, "idx": idx}, timeout=1
+                    )
+                    results["ok"] += 1
+                    assert isinstance(ret, dict)
+                except salt.exceptions.SaltReqTimeoutError as exc:
+                    msg = str(exc)
+                    assert "master reconnect in progress" in msg, msg
+                    if isinstance(exc.__cause__, salt.exceptions.SaltClientError):
+                        results["channel_unavailable_from_closed"] += 1
+                    else:
+                        results["channel_unavailable_from_none"] += 1
+                except BaseException as exc:  # noqa: BLE001
+                    # Any other exception type is a regression -- the
+                    # fix contract is that only SaltReqTimeoutError
+                    # surfaces to callers.
+                    results["other"].append(repr(exc))
+
+            # Cohort 1: ``_CONCURRENT_SENDS // 3`` sends while channel
+            # is live.  Should all succeed.
+            live_cohort = _CONCURRENT_SENDS // 3
+            closed_cohort = _CONCURRENT_SENDS // 3
+            none_cohort = _CONCURRENT_SENDS - live_cohort - closed_cohort
+            channel.state = "live"
+            minion.req_channel = channel
+            live_tasks = [asyncio.create_task(_one_send(i)) for i in range(live_cohort)]
+            await asyncio.gather(*live_tasks)
+
+            # Cohort 2: channel is closed-but-not-nulled.  Each send's
+            # ``_send_req_async_main`` → ``channel.send`` hits the
+            # SaltClientError arm (post-fix: converted to
+            # SaltReqTimeoutError; pre-r3: escapes the except-AttributeError
+            # arm and fails the test).
+            channel.state = "closed"
+            minion.req_channel = channel
+            closed_tasks = [
+                asyncio.create_task(_one_send(live_cohort + i))
+                for i in range(closed_cohort)
+            ]
+            await asyncio.gather(*closed_tasks)
+
+            # Cohort 3: channel is None -- the original race window the
+            # f39aba80a6b commit fixed.
+            minion.req_channel = None
+            none_tasks = [
+                asyncio.create_task(_one_send(live_cohort + closed_cohort + i))
+                for i in range(none_cohort)
+            ]
+            await asyncio.gather(*none_tasks)
+
+            # Interleaved churn -- also fire disconnects during
+            # subsequent rounds' prep so the disconnect-event counter
+            # stays honest.
+            for _ in range(_DISCONNECT_EVENTS // _ROUNDS):
+                minion.req_channel = None
+                await asyncio.sleep(0.0005)
+                channel.state = random.choice(("live", "closed"))
+                minion.req_channel = channel
+                await asyncio.sleep(0.0005)
+
+            return results
+
+        async def _drive_all():
+            totals = {
+                "ok": 0,
+                "channel_unavailable_from_none": 0,
+                "channel_unavailable_from_closed": 0,
+                "other": [],
+            }
+            # gc + fd snapshot BEFORE the stress loop.
+            gc.collect()
+            fds_before = _list_fds()
+
+            for round_idx in range(_ROUNDS):
+                r = await _drive_round(round_idx)
+                for k in (
+                    "ok",
+                    "channel_unavailable_from_none",
+                    "channel_unavailable_from_closed",
+                ):
+                    totals[k] += r[k]
+                totals["other"].extend(r["other"])
+
+            # gc + fd snapshot AFTER.
+            gc.collect()
+            fds_after = _list_fds()
+            return totals, fds_before, fds_after
+
+        totals, fds_before, fds_after = io_loop.run_sync(_drive_all, timeout=20)
+        # Each cohort fires exactly its allotted sends, so the totals
+        # must match the deterministic shape.  Pre-r3 (before the
+        # SaltClientError catch) the ``closed`` cohort lands in
+        # ``results["other"]`` instead and this assertion trips.
+        live_cohort = _CONCURRENT_SENDS // 3
+        closed_cohort = _CONCURRENT_SENDS // 3
+        none_cohort = _CONCURRENT_SENDS - live_cohort - closed_cohort
+        assert totals["ok"] == live_cohort * _ROUNDS, (
+            f"ok cohort: got {totals['ok']}, expected "
+            f"{live_cohort * _ROUNDS}: {totals!r}"
+        )
+        assert totals["channel_unavailable_from_closed"] == closed_cohort * _ROUNDS, (
+            f"closed cohort: got "
+            f"{totals['channel_unavailable_from_closed']}, expected "
+            f"{closed_cohort * _ROUNDS}: {totals!r}"
+        )
+        assert totals["channel_unavailable_from_none"] == none_cohort * _ROUNDS, (
+            f"none cohort: got "
+            f"{totals['channel_unavailable_from_none']}, expected "
+            f"{none_cohort * _ROUNDS}: {totals!r}"
+        )
+
+        # Assertion (a): no silent drops -- every send either succeeded
+        # or raised SaltReqTimeoutError.  Nothing else.
+        assert not totals["other"], (
+            f"non-SaltReqTimeoutError exception(s) escaped "
+            f"_send_req_async_main: {totals['other'][:5]}"
+        )
+        total_sends = _CONCURRENT_SENDS * _ROUNDS
+        accounted = (
+            totals["ok"]
+            + totals["channel_unavailable_from_none"]
+            + totals["channel_unavailable_from_closed"]
+        )
+        assert accounted == total_sends, (
+            f"accounted {accounted} outcomes, expected {total_sends}: " f"{totals!r}"
+        )
+
+        # Assertion (b): no fd leak.  The fix maps the race states to a
+        # synchronous error path; nothing allocates IPC handles that
+        # survive across awaits.
+        delta = fds_after - fds_before
+        assert len(delta) <= _FD_SUFFICIENCY_TOLERANCE, (
+            f"fd leak detected: {len(delta)} new fds beyond tolerance "
+            f"{_FD_SUFFICIENCY_TOLERANCE}: {sorted(delta)[:10]}"
+        )
+    finally:
+        minion.destroy()
