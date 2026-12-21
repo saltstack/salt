@@ -81,7 +81,7 @@ import pytest
 import salt.exceptions
 import salt.minion
 import salt.utils.event
-from tests.support.mock import patch
+from tests.support.mock import AsyncMock, Mock, patch
 
 log = logging.getLogger(__name__)
 
@@ -277,6 +277,86 @@ def test_master_disconnect_race_no_silent_drops_or_fd_leak(
                 # with "master reconnect in progress" in the message.
                 for _ in range(_ITERATIONS):
                     minion.req_channel = None
+                    with pytest.raises(
+                        salt.exceptions.SaltReqTimeoutError,
+                        match="master reconnect in progress",
+                    ):
+                        await minion._send_req_async_main({"load": "value"}, timeout=1)
+
+                # --------- part 3: __master_req_channel_payload path, -----
+                # ``_closing=True but reference live`` sub-state. Post-fix
+                # (commit 5de2a566718) catches ``SaltClientError`` in the
+                # handler's ``.send`` except block and fires the same
+                # ``channel_unavailable`` error event the ``None`` path
+                # fires -- so the worker's ``_send_req_sync`` surfaces a
+                # real ``SaltReqTimeoutError`` instead of hanging on the
+                # never-fired return event.  Pre-5de2a566718 the
+                # ``SaltClientError`` propagated past the handler's narrow
+                # ``except SaltReqTimeoutError`` and up to
+                # ``MinionManager.handle_event``'s broad-except -- minion-2's
+                # CI log signature on ``dwoz/salt`` actions run 50260302930.
+                fired_part3_start = len(fired)
+                caplog.clear()
+                closed_channel = Mock()
+                closed_channel.send = AsyncMock(
+                    side_effect=salt.exceptions.SaltClientError(
+                        "RequestClient is closed; construct a new one to reconnect."
+                    )
+                )
+                # ``minion.destroy`` calls ``self.req_channel.close()``;
+                # keep teardown happy.
+                closed_channel.close = Mock()
+                with caplog.at_level(logging.ERROR, logger="salt.minion"):
+                    for i in range(_ITERATIONS):
+                        minion.req_channel = closed_channel
+                        request_id = f"req-closed-{i:04d}"
+                        package = _make_payload_package(
+                            request_id, minion_opts["master"]
+                        )
+                        await manager.handle_event(package)
+                    swallowed_part3 = [
+                        record.getMessage()
+                        for record in caplog.records
+                        if record.getMessage().startswith(_BROAD_EXCEPT_PREFIX)
+                    ]
+
+                fired_part3 = fired[fired_part3_start:]
+                assert len(fired_part3) == _ITERATIONS, (
+                    f"closed-channel path: handler fired {len(fired_part3)} "
+                    f"return events, expected {_ITERATIONS}: some dispatches "
+                    f"silently dropped on SaltClientError"
+                )
+                for i, (tag, payload) in enumerate(fired_part3):
+                    expected_tag = f"__master_req_channel_return/req-closed-{i:04d}"
+                    assert tag == expected_tag, (
+                        f"closed-channel iter {i}: expected tag "
+                        f"{expected_tag!r}, got {tag!r}"
+                    )
+                    assert payload.get("ret") is None, (
+                        f"closed-channel iter {i}: expected ret=None, "
+                        f"got {payload!r}"
+                    )
+                    assert payload.get("error") == "channel_unavailable", (
+                        f"closed-channel iter {i}: expected "
+                        f"error='channel_unavailable', got {payload!r}"
+                    )
+                assert not swallowed_part3, (
+                    "MinionManager.handle_event broad-except fired "
+                    f"{len(swallowed_part3)} times on the closed-channel "
+                    f"path -- the handler is still letting SaltClientError "
+                    f"escape: {swallowed_part3[:3]}"
+                )
+
+                # --------- part 4: _send_req_async_main w/ closed channel -
+                # Symmetric sibling of part 2 for the SaltClientError arm.
+                # Post-fix (commit 5de2a566718) catches ``SaltClientError``
+                # and converts to ``SaltReqTimeoutError`` for parity with
+                # the ``AttributeError`` arm; callers already handle the
+                # timeout exception type.  Pre-fix the ``SaltClientError``
+                # escaped _send_req_async_main and bubbled up to the same
+                # broad-except that caught part 3's handler-level leak.
+                for _ in range(_ITERATIONS):
+                    minion.req_channel = closed_channel
                     with pytest.raises(
                         salt.exceptions.SaltReqTimeoutError,
                         match="master reconnect in progress",
