@@ -46,6 +46,7 @@ import salt.utils.platform
 import salt.utils.process
 import salt.utils.stringutils
 import salt.utils.tracing
+import salt.utils.verify
 from salt.exceptions import SaltDeserializationError
 from salt.utils.cache import CacheCli
 from salt.utils.network import ip_bracket
@@ -378,7 +379,12 @@ class ReqServerChannel:
                 pathlib.Path(self.opts["cluster_pki_dir"]) / "cluster.pem"
             ).read_bytes()
             key = salt.crypt.Crypticle.derive_session_key(
-                cluster_pem_bytes, cluster_aes, minion
+                cluster_pem_bytes,
+                cluster_aes,
+                minion,
+                symmetric_algorithm=self.opts.get(
+                    "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+                ),
             )
             self.sessions[minion] = (cluster_aes, key)
             return key
@@ -400,11 +406,36 @@ class ReqServerChannel:
                 if disk_mtime is not None and disk_mtime <= self.sessions[minion][0]:
                     return self.sessions[minion][1]
 
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
+        # The Crypticle session-key *AES* size is 192 for the legacy CBC
+        # path (only value the pre-PR code ever used) and effectively
+        # ignored for AES-256-GCM (which uses ``_GCM_KEY_BYTES``). This is
+        # NOT ``opts["keysize"]`` -- that is the master's *RSA* key size,
+        # whose use here produces a session key too big for RSA-OAEP to
+        # wrap and breaks every publish return.
+        _session_key_bits = 192
+        # Regenerate when the file is missing, older than publish_session,
+        # OR when the persisted key doesn't match the current symmetric
+        # algorithm's expected byte length. Without the size check,
+        # changing symmetric_algorithm would leave up-to-publish_session
+        # worth of minions holding wrong-size keys that break Crypticle
+        # construction on the next publish.
+        needs_rewrite = False
         try:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
-                salt.crypt.Crypticle.write_key(path)
+                needs_rewrite = True
+            elif not salt.crypt.Crypticle.key_matches_algorithm(
+                salt.crypt.Crypticle.read_key(path), _session_key_bits, _sym_algo
+            ):
+                needs_rewrite = True
         except FileNotFoundError:
-            salt.crypt.Crypticle.write_key(path)
+            needs_rewrite = True
+        if needs_rewrite:
+            salt.crypt.Crypticle.write_key(
+                path, key_size=_session_key_bits, symmetric_algorithm=_sym_algo
+            )
 
         self.sessions[minion] = (
             path.stat().st_mtime,
@@ -676,7 +707,11 @@ class ReqServerChannel:
         """
         # encrypt with a specific AES key
         try:
-            key = salt.crypt.Crypticle.generate_key_string()
+            key = salt.crypt.Crypticle.generate_key_string(
+                symmetric_algorithm=self.opts.get(
+                    "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+                )
+            )
             pcrypt = _get_crypticle(self.opts, key)
             pub = self.cache.fetch("keys", target)
             if not isinstance(pub, dict) or "pub" not in pub:
@@ -696,7 +731,25 @@ class ReqServerChannel:
             )
             return self.crypticle.dumps({})
         pret = {}
-        pret["key"] = pub.encrypt(key, encryption_algorithm)
+        # In KEX mode the configured ``encryption_algorithm`` is not an
+        # OAEP padding (it's a key-agreement primitive) and the minion's
+        # long-term identity may not be an RSA key capable of OAEP
+        # anyway. Wrap the one-off pillar key under the per-minion
+        # session key (``self.session_key(target)``) rather than the
+        # shared publish AES key (``self.crypticle``). The shared key is
+        # held by every authed minion, so wrapping with it would let
+        # minion B decrypt minion A's pillar payload (F1). The session
+        # key is derived per-minion from ``cluster.pem`` + minion id and
+        # is only shared with the matching minion via its KEX auth
+        # reply. The minion-side unwrap in
+        # ``AsyncReqChannel.crypted_transfer_decode_dictentry`` uses the
+        # same per-minion ``session_crypticle``.
+        if encryption_algorithm in salt.crypt.KEX_ALGORITHMS:
+            pret["key"] = _get_crypticle(self.opts, self.session_key(target)).encrypt(
+                salt.utils.stringutils.to_bytes(key)
+            )
+        else:
+            pret["key"] = pub.encrypt(key, encryption_algorithm)
         if ret is False:
             ret = {}
         if sign_messages:
@@ -791,9 +844,21 @@ class ReqServerChannel:
                 )
                 return False
             try:
-                if pub.decrypt(tok) != b"salt":
-                    log.error("Minion token did not validate: %s", id_)
-                    return False
+                # RSA identities use the legacy X9.31 "decrypt-as-verify"
+                # path for the minion's token. Non-RSA (Ed25519, ML-DSA)
+                # identities emit a real signature in ``gen_token``; verify
+                # it under the configured signing_algorithm instead.
+                if pub.key_type == salt.crypt.KEY_TYPE_RSA:
+                    if pub.decrypt(tok) != b"salt":
+                        log.error("Minion token did not validate: %s", id_)
+                        return False
+                else:
+                    sig_algo = self.opts.get(
+                        "signing_algorithm", salt.crypt.PKCS1v15_SHA1
+                    )
+                    if not pub.verify(b"salt", tok, algorithm=sig_algo):
+                        log.error("Minion token did not validate: %s", id_)
+                        return False
             except ValueError as err:
                 log.error("Unable to decrypt token: %s", err)
                 return False
@@ -1020,7 +1085,12 @@ class PoolRoutingChannel:
                 pathlib.Path(self.opts["cluster_pki_dir"]) / "cluster.pem"
             ).read_bytes()
             key = salt.crypt.Crypticle.derive_session_key(
-                cluster_pem_bytes, cluster_aes, minion
+                cluster_pem_bytes,
+                cluster_aes,
+                minion,
+                symmetric_algorithm=self.opts.get(
+                    "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+                ),
             )
             self.sessions[minion] = (cluster_aes, key)
             return key
@@ -1042,11 +1112,36 @@ class PoolRoutingChannel:
                 if disk_mtime is not None and disk_mtime <= self.sessions[minion][0]:
                     return self.sessions[minion][1]
 
+        _sym_algo = self.opts.get(
+            "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+        )
+        # The Crypticle session-key *AES* size is 192 for the legacy CBC
+        # path (only value the pre-PR code ever used) and effectively
+        # ignored for AES-256-GCM (which uses ``_GCM_KEY_BYTES``). This is
+        # NOT ``opts["keysize"]`` -- that is the master's *RSA* key size,
+        # whose use here produces a session key too big for RSA-OAEP to
+        # wrap and breaks every publish return.
+        _session_key_bits = 192
+        # Regenerate when the file is missing, older than publish_session,
+        # OR when the persisted key doesn't match the current symmetric
+        # algorithm's expected byte length. Without the size check,
+        # changing symmetric_algorithm would leave up-to-publish_session
+        # worth of minions holding wrong-size keys that break Crypticle
+        # construction on the next publish.
+        needs_rewrite = False
         try:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
-                salt.crypt.Crypticle.write_key(path)
+                needs_rewrite = True
+            elif not salt.crypt.Crypticle.key_matches_algorithm(
+                salt.crypt.Crypticle.read_key(path), _session_key_bits, _sym_algo
+            ):
+                needs_rewrite = True
         except FileNotFoundError:
-            salt.crypt.Crypticle.write_key(path)
+            needs_rewrite = True
+        if needs_rewrite:
+            salt.crypt.Crypticle.write_key(
+                path, key_size=_session_key_bits, symmetric_algorithm=_sym_algo
+            )
 
         self.sessions[minion] = (
             path.stat().st_mtime,
@@ -1930,6 +2025,108 @@ class MasterPubServerChannel:
             transport = salt.transport.ipc_publish_server("master", opts)
 
         return cls(opts, transport)
+
+    def _cluster_decrypt(self, wrapped):
+        """
+        Inter-master unwrap on the receiver side. When
+        ``cluster_encryption_algorithm`` is a KEX algo (e.g.
+        ``MLKEM1024-HKDF-SHA384``), unwrap with the master's long-term
+        ML-KEM private key and bind this master's id into HKDF info / GCM
+        AAD so a wrap intended for peer A cannot be replayed to peer B.
+        Otherwise fall through to the legacy RSA-OAEP decrypt under the
+        master's identity private key already loaded on ``self.master_key``.
+        """
+        algo = self.opts["cluster_encryption_algorithm"]
+        if algo in salt.crypt.KEX_ALGORITHMS:
+            return salt.crypt.kem_unwrap(
+                self.master_key.get_cluster_wrap_priv(),
+                algo,
+                wrapped,
+                context=self._cluster_peer_context(),
+            )
+        return self.master_key.master_key.decrypt(wrapped, algorithm=algo)
+
+    def _cluster_peer_context(self):
+        """
+        Context bytes mixed into ``kem_wrap``/``kem_unwrap`` to bind each
+        wrap to the intended receiver. ``self.opts["id"]`` carries the
+        ``_master`` suffix ``apply_master_config`` appends when ``id`` is
+        not set explicitly; cluster peer discovery uses the bare id, so
+        strip it before binding.
+        """
+        return self.opts["id"].removesuffix("_master").encode()
+
+    def _cluster_encrypt_for_peer(self, peer_id, plaintext, fallback_pub):
+        """
+        Dispatching encrypt for inter-master traffic that targets a
+        specific cluster peer by id.
+
+        KEX mode: look up ``cluster_pki_dir/peers/<peer_id>.wrap.pub``
+        (populated by every peer's own ``_setup_wrap_key``) and
+        ML-KEM-encap under it. ``peer_id`` is mixed into HKDF info / GCM
+        AAD so the wrap is bound to the intended receiver and cannot be
+        replayed to a different cluster peer.
+
+        Legacy RSA mode: use the ``fallback_pub`` ``PublicKey`` the caller
+        already loaded from the wire (``payload["pub"]``) or from disk.
+
+        ``peer_id`` arrives from the wire (``payload["peer_id"]``) and is
+        normalized / validated before being used as a path component or
+        HKDF context:
+
+        * Senders record their own ``opts["id"]`` which keeps the
+          ``_master`` suffix ``apply_master_config`` appends; strip it
+          so the lookup matches ``_setup_wrap_key``'s published name
+          (bare ``master_id``).
+        * The value is enforced to be a known cluster peer AND to pass
+          ``salt.utils.verify.valid_id`` AND to resolve inside
+          ``cluster_pki_dir/peers/`` via ``salt.utils.verify.clean_path``
+          so a wire-provided ``../etc/passwd`` cannot escape the dir.
+        * A ``None`` / empty peer_id raises before any ``.encode()`` call.
+        """
+        algo = self.opts["cluster_encryption_algorithm"]
+        if algo in salt.crypt.KEX_ALGORITHMS:
+            if not peer_id:
+                raise salt.exceptions.AuthenticationError(
+                    "Cluster wrap requires a non-empty peer_id"
+                )
+            normalized = str(peer_id).removesuffix("_master")
+            if not salt.utils.verify.valid_id(self.opts, normalized):
+                raise salt.exceptions.AuthenticationError(
+                    f"Cluster peer_id {peer_id!r} failed valid_id; refusing wrap"
+                )
+            known_peers = {
+                str(p).removesuffix("_master")
+                for p in (self.opts.get("cluster_peers") or [])
+            }
+            if normalized not in known_peers:
+                raise salt.exceptions.AuthenticationError(
+                    f"Cluster peer_id {normalized!r} is not in cluster_peers "
+                    f"{sorted(known_peers)!r}; refusing wrap"
+                )
+            peers_dir = str(pathlib.Path(self.opts["cluster_pki_dir"]) / "peers")
+            wrap_pub_path = salt.utils.verify.clean_path(
+                peers_dir, f"{normalized}.wrap.pub"
+            )
+            if not wrap_pub_path:
+                raise salt.exceptions.AuthenticationError(
+                    f"Cluster peer_id {normalized!r} resolved outside "
+                    f"{peers_dir!r}; refusing wrap"
+                )
+            wrap_pub_path = pathlib.Path(wrap_pub_path)
+            if not wrap_pub_path.exists():
+                raise salt.exceptions.AuthenticationError(
+                    f"Cluster peer {normalized!r} has no wrap pub at "
+                    f"{wrap_pub_path}. Both peers must be running with the "
+                    f"same cluster_encryption_algorithm to exchange one."
+                )
+            return salt.crypt.kem_wrap(
+                wrap_pub_path.read_bytes(),
+                algo,
+                plaintext,
+                context=normalized.encode(),
+            )
+        return fallback_pub.encrypt(plaintext, algorithm=algo)
 
     def __init__(
         self,
@@ -4200,29 +4397,72 @@ class MasterPubServerChannel:
         # See https://github.com/saltstack/salt/issues/68462.
         master_id = self.opts["id"].removesuffix("_master")
         data = {"peer_id": master_id, "peers": {}}
+        algo = self.opts["cluster_encryption_algorithm"]
+        is_kex = algo in salt.crypt.KEX_ALGORITHMS
         for peer in self.cluster_peers:
-            peer_pub = (
-                pathlib.Path(self.opts["cluster_pki_dir"]) / "peers" / f"{peer}.pub"
-            )
-            if peer_pub.exists():
-                pub = salt.crypt.PublicKey.from_file(peer_pub)
+            # Normalize once -- receiver uses the ``_master``-stripped
+            # form for its own id in ``_cluster_peer_context`` AND for
+            # the ``data["peers"].get(master_id)`` lookup. Use the same
+            # form here for the on-disk file lookup, the dict key the
+            # peer uses to find its own entry, and the HKDF context.
+            peer_key = str(peer).removesuffix("_master")
+            if is_kex:
+                peer_wrap_path = (
+                    pathlib.Path(self.opts["cluster_pki_dir"])
+                    / "peers"
+                    / f"{peer_key}.wrap.pub"
+                )
+                peer_pub_exists = peer_wrap_path.exists()
+            else:
+                peer_pub = (
+                    pathlib.Path(self.opts["cluster_pki_dir"])
+                    / "peers"
+                    / f"{peer_key}.pub"
+                )
+                peer_pub_exists = peer_pub.exists()
+            if peer_pub_exists:
                 aes = salt.master.SMaster.secrets["aes"]["secret"].value
                 digest = salt.utils.stringutils.to_bytes(
                     hashlib.sha256(aes).hexdigest()
                 )
-                data["peers"][peer] = {
-                    "aes": pub.encrypt(
-                        aes, algorithm=self.opts["cluster_encryption_algorithm"]
-                    ),
-                    "sig": self.master_key.master_key.encrypt(digest),
+                if is_kex:
+                    wrapped = salt.crypt.kem_wrap(
+                        peer_wrap_path.read_bytes(),
+                        algo,
+                        aes,
+                        context=peer_key.encode(),
+                    )
+                else:
+                    pub = salt.crypt.PublicKey.from_file(peer_pub)
+                    wrapped = pub.encrypt(aes, algorithm=algo)
+                # Legacy RSA clusters: sender RSA-encrypts the digest so
+                # the receiver can RSA-decrypt with the sender's pub.
+                # Non-RSA (Ed25519 / ML-DSA) identities don't implement
+                # that primitive; use the real sign/verify construction
+                # so the receive side can verify the signature against
+                # the aes bytes using the publish_signing_algorithm. The
+                # payload shape stays the same (``sig`` field) but the
+                # semantics differ per identity family; receiver
+                # dispatches on ``peer_pub.key_type``.
+                if self.master_key.master_key.key_type == salt.crypt.KEY_TYPE_RSA:
+                    entry_sig = self.master_key.master_key.encrypt(digest)
+                else:
+                    entry_sig = self.master_key.master_key.sign(
+                        aes,
+                        algorithm=self.opts["publish_signing_algorithm"],
+                    )
+                data["peers"][peer_key] = {
+                    "aes": wrapped,
+                    "sig": entry_sig,
                 }
             else:
                 # A missing peer key is the expected transient state
                 # before cluster key exchange has completed; the next
                 # line schedules the fetch, so this is INFO, not WARNING.
-                log.info("Peer key missing %r", peer_pub)
+                missing_path = peer_wrap_path if is_kex else peer_pub
+                log.info("Peer key missing %r", missing_path)
                 # request peer key
-                data["peers"][peer] = {}
+                data["peers"][peer_key] = {}
         with salt.utils.event.get_master_event(
             self.opts, self.opts["sock_dir"], listen=False
         ) as event:
@@ -4954,12 +5194,7 @@ class MasterPubServerChannel:
                 sender_is_founder = founder_id is not None and sender_norm == founder_id
                 if "cluster_aes" in inner and sm is not None:
                     try:
-                        salted = salt.crypt.PrivateKey.from_file(
-                            self.master_key.master_rsa_path
-                        ).decrypt(
-                            inner["cluster_aes"],
-                            algorithm=self.opts["cluster_encryption_algorithm"],
-                        )
+                        salted = self._cluster_decrypt(inner["cluster_aes"])
                         new_cluster_aes = salted[len(token) :]
                     except Exception:  # pylint: disable=broad-except
                         log.exception(
@@ -5066,11 +5301,8 @@ class MasterPubServerChannel:
                     and sm is not None
                 ):
                     try:
-                        salted_session = salt.crypt.PrivateKey.from_file(
-                            self.master_key.master_rsa_path
-                        ).decrypt(
-                            inner["cluster_key_session"],
-                            algorithm=self.opts["cluster_encryption_algorithm"],
+                        salted_session = self._cluster_decrypt(
+                            inner["cluster_key_session"]
                         )
                         session_key_str = salted_session[len(token) :].decode()
                         cluster_key_crypt = salt.crypt.Crypticle(
@@ -5217,14 +5449,7 @@ class MasterPubServerChannel:
                     return
 
                 log.info("Cluster join from %s", payload["peer_id"])
-                salted_secret = (
-                    salt.crypt.PrivateKey.from_file(self.master_key.master_rsa_path)
-                    .decrypt(
-                        payload["secret"],
-                        algorithm=self.opts["cluster_encryption_algorithm"],
-                    )
-                    .decode()
-                )
+                salted_secret = self._cluster_decrypt(payload["secret"]).decode()
 
                 secret = salted_secret[len(token) :]
 
@@ -5233,14 +5458,7 @@ class MasterPubServerChannel:
                     return
 
                 log.info("Peer %s joined cluster", payload["peer_id"])
-                salted_aes = (
-                    salt.crypt.PrivateKey.from_file(self.master_key.master_rsa_path)
-                    .decrypt(
-                        payload["key"],
-                        algorithm=self.opts["cluster_encryption_algorithm"],
-                    )
-                    .decode()
-                )
+                salted_aes = self._cluster_decrypt(payload["key"]).decode()
 
                 aes_key = salted_aes[len(token) :]
 
@@ -5370,14 +5588,20 @@ class MasterPubServerChannel:
                 # payload is signed with this master's private key).
                 cluster_pem_pem = self.cluster_key() or ""
                 cluster_pub_pem = self.cluster_public_key() or ""
-                cluster_key_session = salt.crypt.Crypticle.generate_key_string()
+                cluster_key_session = salt.crypt.Crypticle.generate_key_string(
+                    symmetric_algorithm=self.opts.get(
+                        "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
+                    )
+                )
                 cluster_key_crypt = salt.crypt.Crypticle(self.opts, cluster_key_session)
                 cluster_pem_ciphertext = cluster_key_crypt.encrypt(
                     cluster_pem_pem.encode()
                 )
-                wrapped_session = joiner_pub.encrypt(
+                joiner_peer_id = payload.get("peer_id")
+                wrapped_session = self._cluster_encrypt_for_peer(
+                    joiner_peer_id,
                     token_bytes + cluster_key_session.encode(),
-                    algorithm=self.opts["cluster_encryption_algorithm"],
+                    fallback_pub=joiner_pub,
                 )
                 # Unconditional ``cluster_aes`` attach: the sender
                 # always ships its current cluster session key.  The
@@ -5397,16 +5621,18 @@ class MasterPubServerChannel:
                 inner_payload = {
                     "return_token": payload["token"],
                     "peer_id": self.opts["id"],
-                    "aes": joiner_pub.encrypt(
+                    "aes": self._cluster_encrypt_for_peer(
+                        joiner_peer_id,
                         token_bytes + aes_secret,
-                        algorithm=self.opts["cluster_encryption_algorithm"],
+                        fallback_pub=joiner_pub,
                     ),
                     "cluster_key_session": wrapped_session,
                     "cluster_pem": cluster_pem_ciphertext,
                     "cluster_pub": cluster_pub_pem,
-                    "cluster_aes": joiner_pub.encrypt(
+                    "cluster_aes": self._cluster_encrypt_for_peer(
+                        joiner_peer_id,
                         token_bytes + cluster_aes_secret,
-                        algorithm=self.opts["cluster_encryption_algorithm"],
+                        fallback_pub=joiner_pub,
                     ),
                     "peers": {},
                 }
@@ -5528,20 +5754,23 @@ class MasterPubServerChannel:
                 self._schedule_pending_flush(payload["peer_id"])
                 key = salt.crypt.PublicKeyString(payload["pub"])
                 self._discover_token = self.gen_token()
+                sender_peer_id = payload.get("peer_id")
                 tosign = salt.payload.package(
                     {
                         "return_token": payload["token"],
                         "token": self._discover_token,
                         "peer_id": self.opts["id"],
-                        "secret": key.encrypt(
+                        "secret": self._cluster_encrypt_for_peer(
+                            sender_peer_id,
                             payload["token"].encode()
                             + (self.opts.get("cluster_secret") or "").encode(),
-                            algorithm=self.opts["cluster_encryption_algorithm"],
+                            fallback_pub=key,
                         ),
-                        "key": key.encrypt(
+                        "key": self._cluster_encrypt_for_peer(
+                            sender_peer_id,
                             payload["token"].encode()
                             + salt.master.SMaster.secrets["aes"]["secret"].value,
-                            algorithm=self.opts["cluster_encryption_algorithm"],
+                            fallback_pub=key,
                         ),
                         "pub": self.public_key(),
                     }
@@ -5666,17 +5895,29 @@ class MasterPubServerChannel:
                     return
                 aes = entry["aes"]
                 sig = entry["sig"]
-                key_str = self.master_key.master_key.decrypt(
-                    aes, algorithm=self.opts["cluster_encryption_algorithm"]
-                )
+                key_str = self._cluster_decrypt(aes)
                 digest = salt.utils.stringutils.to_bytes(
                     hashlib.sha256(key_str).hexdigest()
                 )
                 key = self.master_key.fetch(f"peers/{peer}.pub")
-                m_digest = key.decrypt(sig)
-                if m_digest != digest:
-                    log.error("Invalid aes signature from peer: %s", peer)
-                    return
+                # Mirror the sender dispatch in ``send_aes_key_event``:
+                # RSA peers "encrypt" the digest with their private key
+                # so we RSA-decrypt with their public; non-RSA peers
+                # produce a real signature over the aes bytes which we
+                # verify under their publish_signing_algorithm.
+                if key.key_type == salt.crypt.KEY_TYPE_RSA:
+                    m_digest = key.decrypt(sig)
+                    if not hmac.compare_digest(m_digest, digest):
+                        log.error("Invalid aes signature from peer: %s", peer)
+                        return
+                else:
+                    if not key.verify(
+                        key_str,
+                        sig,
+                        algorithm=self.opts["publish_signing_algorithm"],
+                    ):
+                        log.error("Invalid aes signature from peer: %s", peer)
+                        return
                 log.info("Received new AES key from peer %s", peer)
                 if peer in self.peer_keys:
                     if self.peer_keys[peer] != key_str:

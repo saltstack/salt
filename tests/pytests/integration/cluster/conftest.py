@@ -216,6 +216,9 @@ def cluster_master_1(request, salt_factories, cluster_pki_path, cluster_cache_pa
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         "cluster_encryption_algorithm": (
             "OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"
         ),
@@ -258,6 +261,9 @@ def cluster_master_2(salt_factories, cluster_master_1):
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         "cluster_encryption_algorithm": (
             "OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"
         ),
@@ -307,6 +313,9 @@ def cluster_master_3(salt_factories, cluster_master_1):
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         "cluster_encryption_algorithm": (
             "OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"
         ),
@@ -368,6 +377,9 @@ def cluster_master_4(
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         "cluster_encryption_algorithm": (
             "OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"
         ),
@@ -468,6 +480,9 @@ def _isolated_master_overrides(
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         "cluster_encryption_algorithm": (
             "OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"
         ),

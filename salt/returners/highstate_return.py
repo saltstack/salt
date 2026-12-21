@@ -45,7 +45,6 @@ Here is an example of what the configuration might look like:
       smtp_server: smtp.example.com
       smtp_port: 25
       smtp_tls: False
-      smtp_timeout: 60
       smtp_username: username
       smtp_password: password
       smtp_recipients: saltusers@example.com, devops@example.com
@@ -72,8 +71,7 @@ The values for *report_delivery* are smtp or file. In case of file delivery
 the only other applicable option is *file_output*.
 
 In case of smtp delivery, smtp_* options demonstrated by the example above
-could be used to customize the email. *smtp_timeout* is the number of seconds
-to wait on the SMTP connection before giving up (defaults to 60).
+could be used to customize the email.
 
 As you might have noticed, the success and failure subjects contain {id} and {host}
 values. Any other grain name could be used. As opposed to using
@@ -127,7 +125,6 @@ def _get_options(ret):
         "smtp_server": "smtp_server",
         "smtp_port": "smtp_port",
         "smtp_tls": "smtp_tls",
-        "smtp_timeout": "smtp_timeout",
         "smtp_username": "smtp_username",
         "smtp_password": "smtp_password",
     }
@@ -456,7 +453,6 @@ def _produce_output(report, failed, setup):
         host = setup.get("smtp_server", "")
         port = int(setup.get("smtp_port", 25))
         tls = setup.get("smtp_tls")
-        timeout = float(setup.get("smtp_timeout", 60))
         username = setup.get("smtp_username")
         password = setup.get("smtp_password")
 
@@ -472,9 +468,7 @@ def _produce_output(report, failed, setup):
         msg["To"] = recipients
 
         log.debug("highstate smtp port: %d", port)
-        # Without a timeout, a session dropped mid-send (e.g. the host sleeps)
-        # blocks the read forever and the job never finishes.
-        smtp = smtplib.SMTP(host=host, port=port, timeout=timeout)
+        smtp = smtplib.SMTP(host=host, port=port)
 
         if tls is True:
             smtp.starttls()
