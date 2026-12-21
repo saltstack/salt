@@ -200,8 +200,8 @@ def sig2(method, endpoint, params, provider, aws_api_version):
 def assumed_creds(prov_dict, role_arn, location=None):
     valid_session_name_re = re.compile("[^a-z0-9A-Z+=,.@-]")
 
-    # current time in epoch seconds
-    now = time.mktime(salt.utils.timeutil.utcnow().timetuple())
+    # current time in epoch seconds; STS returns Expiration as epoch seconds too
+    now = time.time()
 
     for key, creds in copy.deepcopy(__AssumeCache__).items():
         if (creds["Expiration"] - now) <= 120:
