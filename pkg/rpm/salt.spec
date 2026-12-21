@@ -40,7 +40,7 @@
 %define fish_dir %{_datadir}/fish/vendor_functions.d
 
 Name:    salt
-Version: 3008.6
+Version: 3008.7
 Release: 0
 Summary: A parallel remote execution system
 Group:   System Environment/Daemons
@@ -1413,6 +1413,608 @@ if [ -d /run/systemd/system ] && [ -x /bin/systemctl ]; then
 fi
 
 %changelog
+* Mon Dec 21 2026 Salt Project <saltproject.pdl@broadcom.com> - 3008.7
+
+# Deprecated
+
+- Announced the upcoming default change of ``gpg_decrypt_must_succeed`` from
+    ``False`` to ``True``. On 3006.x the default remains ``False`` for LTS
+    compatibility, but silent GPG decryption failures can produce
+    ciphertext-as-plaintext in pillar data (issue #41846). Users are strongly
+    encouraged to opt in now by setting ``gpg_decrypt_must_succeed: True`` in the
+    minion or master config so that decryption failures raise
+    ``SaltRenderError`` instead of being silently ignored. The default flipped
+    to ``True`` in the Potassium (3009.0) release and will flip in a future
+    3006.x release; see the GPG renderer documentation for details. [#41846](https://github.com/saltstack/salt/issues/41846)
+- Deprecated the ``{mac: ip}`` return shape of ``network.arp``, ``network.ip_neighs`` and ``network.ip_neighs6``, which silently drops neighbour entries whenever several IP addresses share a MAC address (with IPv6 this loses entries for practically every host, since neighbours normally hold at least a link-local and a global address on the same MAC). A new ``expand`` argument opts in to a list of ``{ip, mac, dev, state}`` entry dicts, which will become the default return shape in salt 3011; until then, calls without ``expand`` emit a ``DeprecationWarning``. [#69655](https://github.com/saltstack/salt/issues/69655)
+
+# Changed
+
+- Move `per_remote_overrides`, `per_remote_only`, and `global_only` defaults into `GitFS`, `GitPillar`, and `WinRepo` classes in `salt.utils.gitfs`, eliminating the need for callers to pass these arguments explicitly. Passing these arguments is now deprecated and will be removed in Potassium. [#65310](https://github.com/saltstack/salt/issues/65310)
+- ``pillar_mask_output`` now defaults to ``False`` and only redacts pillar values from log output. The ``pillar`` execution module functions always return the real values, the ``unmask`` argument no longer has any effect and gives a deprecation warning, and received pillar is no longer wrapped. [#69599](https://github.com/saltstack/salt/issues/69599)
+- The nightly stress test now ignores the last 2 minutes of data in its leak check, and the Master RSS slope limit falls with the length of the run: 25 KB/sec up to 1 hour, then 15 at 1.5 hours, 10 at 2 hours, 8 at 3 hours and 4 at 5.5 hours. [#70677](https://github.com/saltstack/salt/issues/70677)
+- Updated the packaged pip to 26.3 and raised the minimum virtualenv to 21.15.6. [#70781](https://github.com/saltstack/salt/issues/70781)
+
+# Fixed
+
+- Made the firewalld execution module use firewall-offline-cmd inside a transactional-update transaction, where dbus is unavailable [#6612](https://github.com/saltstack/salt/issues/6612)
+- Fixed pkg.installed to honour allow_updates for packages installed via sources, so a newer installed version is no longer reinstalled or downgraded on every run. [#35385](https://github.com/saltstack/salt/issues/35385)
+- Fixed thorium reg.list handling of a non-string, non-list ``add`` value: a scalar (such as an integer) is now treated as a single key instead of raising AttributeError, and a type that cannot be used as event-data keys (dict, tuple, set) is rejected with a clear SaltInvocationError rather than crashing or silently adding nothing. [#43364](https://github.com/saltstack/salt/issues/43364)
+- Fixed ``cmd.script`` with ``bg=True`` deleting the temporary script before the background process could execute it, which caused ``No such file or directory`` on POSIX. Background runs now use a self-cleaning wrapper so the child removes the tempfile after exit. Refs #50273 #69959 [#50273](https://github.com/saltstack/salt/issues/50273)
+- Fixed saltclass leaving a literal ``^`` list-override marker in the merged pillar when a list is overridden by a single class and no existing list is present to override. [#50755](https://github.com/saltstack/salt/issues/50755)
+- Added ``encoding`` and ``encoding_errors`` parameters to the file.comment, file.append, and file.prepend states, mirroring file.managed. A file whose bytes are not valid in the system encoding can now be handled by setting ``encoding_errors: replace`` (or a matching ``encoding``) instead of the state aborting with a UnicodeDecodeError while building the change diff. [#50903](https://github.com/saltstack/salt/issues/50903)
+- Fixed a TypeError in file.recurse/file.directory with clean when a require requisite is a bare state ID string containing the substring "file"; such requisites are now ignored instead of crashing. [#53692](https://github.com/saltstack/salt/issues/53692)
+- Fixed iptables.get_saved_rules raising IOError when the OS-default iptables conf file is absent; _parse_conf now returns an empty dict instead [#54459](https://github.com/saltstack/salt/issues/54459)
+- Fixed grain precedence so a custom grain (from ``extension_modules``/``_grains``) overrides a built-in grain of the same name, matching the documented behaviour. Previously the built-in non-core grains were evaluated after custom grains and won, so a custom grain could not override, for example, the ``interfaces`` grain. [#54694](https://github.com/saltstack/salt/issues/54694)
+- Log a clear error instead of crashing the reactor when a reactor SLS uses an unknown reaction type, such as a regular state declaration like ``file.managed``. [#54866](https://github.com/saltstack/salt/issues/54866)
+- Stop run_winexe_command leaking the plaintext password and doubling the winexe prefix in its logged command [#54910](https://github.com/saltstack/salt/issues/54910)
+- Documented that ``state.sls_exists`` returns ``False`` for SLS files that fail to render or have broken includes, rather than raising an error. [#55072](https://github.com/saltstack/salt/issues/55072)
+- Fixed pip.install so a local editable install with a Windows drive-letter path (e.g. C:/path or C:\path) is treated as local and no longer spuriously requires an #egg= fragment. [#55097](https://github.com/saltstack/salt/issues/55097)
+- Serialized concurrent access to a shared NAPALM device connection. An always-alive proxy minion runs without multiprocessing, so jobs executing at the same time are threads that share a single device object and its one command channel; their driver calls could interleave and corrupt each other's output. Each device now carries a reentrant lock that ``salt.utils.napalm.call`` holds for the duration of a call, so calls on the same device are serialized. [#55332](https://github.com/saltstack/salt/issues/55332)
+- Sped up the pygit2 gitfs provider's file list refresh by no longer loading every blob from the repository. [#55419](https://github.com/saltstack/salt/issues/55419)
+- Fixed ``wheel.key.gen``/``gen_accept`` (used by the salt-api ``rest_cherrypy`` ``POST /keys`` endpoint) erroring on a string ``keysize``; the value is now coerced to an integer and the documented 2048-bit minimum is enforced. [#56425](https://github.com/saltstack/salt/issues/56425)
+- Fixed `salt.state` and `salt.function` orchestration states ignoring the `roster_file` argument when using salt-ssh. [#56649](https://github.com/saltstack/salt/issues/56649)
+- Fix `file.patch` state failing to detect an already-applied patch when the patch file contains absolute or prefixed paths and GNU patch 2.7.6+ is used. The reverse-apply dry-run now correctly passes `-p0` so the reject file is matched against the target without path stripping. [#57205](https://github.com/saltstack/salt/issues/57205)
+- Fixed salt-ssh crashing with an uncaught UnicodeError when a long ``-E``/``--pcre`` target produces an overlong IDNA label in ``is_reachable_host`` [#57207](https://github.com/saltstack/salt/issues/57207)
+- Fixed minion engines failing with ``KeyError: 'master_uri'`` when calling execution modules that need the master transport, such as ``pillar.data``. Engines now resolve ``master_uri`` themselves once the minion has created its key pair, so an engine never generates keys of its own on a first start. Engines of failover and distributed minions, whose ``master`` is a list, are still started without ``master_uri``. [#57952](https://github.com/saltstack/salt/issues/57952)
+- Fixed an ``AttributeError`` (``'OrderedDict' object has no attribute 'startswith'``) from the state compiler when a ``*_in`` requisite triggered the name-resolution fallback scan while an ``exclude`` (by id or sls) was in effect. The scan now skips non-state entries such as ``__exclude__``. [#57999](https://github.com/saltstack/salt/issues/57999)
+- Fixed ``salt '*' napalm.junos_cli`` (and other Junos calls) raising ``TypeError``/``RuntimeError`` when no timeout was requested. ``napalm.junos_cli`` forwards ``dev_timeout=None`` by default, and the Junos ``_timeout_decorator``/``_timeout_decorator_cleankwargs`` wrappers treated that as a real value, so ``max(None, 0)`` raised (and setting the connection timeout to ``None`` is rejected by junos-eznc). The wrappers now coalesce ``None`` to ``0`` and only override the connection timeout when a real (>0) ``dev_timeout``/``timeout`` is given. [#58108](https://github.com/saltstack/salt/issues/58108)
+- Proxy minions now update `__pillar__` for already-loaded proxy modules when `saltutil.refresh_pillar` runs, so proxy modules see refreshed pillar data without restarting the proxy. Deltaproxy sub-proxies are refreshed individually with their own pillar. [#58197](https://github.com/saltstack/salt/issues/58197)
+- Fixed ``salt['match.compound']`` (and other execution modules called from pillar templates) matching against the master's id instead of the target minion's id during master-side pillar compilation. [#58407](https://github.com/saltstack/salt/issues/58407)
+- Fail ``user.present`` fast with a clear error on Windows when a local group with the same name already exists, instead of surfacing a cryptic ``NetUserAdd`` winerror 2220
+
+    Fix ``win_useradd.update`` silently ignoring an explicit empty ``fullname``, which prevented ``user.present`` from ever clearing a Windows user's Full Name field
+
+    Skip the POSIX GECOS comma restriction on ``user.present`` on Windows, where Full Name is not comma-delimited GECOS data [#58442](https://github.com/saltstack/salt/issues/58442)
+- Added the opt-in `presence_id_tracking` master option so that minions connecting from an address that is not in their grains (NAT, internet-facing minions) are reported by `manage.present` and presence events. Idle minions need `ping_interval` set to stay present. [#58592](https://github.com/saltstack/salt/issues/58592)
+- Rebuild a proxy minion's execution-module loaders after the pillar rebind in `pillar_refresh`, so exec modules see the freshly compiled `__pillar__` instead of the previous refresh's value [#59393](https://github.com/saltstack/salt/issues/59393)
+- Stop the ``user.present`` ``shell`` (login shell) parameter from leaking into ``unless``/``onlyif`` check-command execution [#59420](https://github.com/saltstack/salt/issues/59420)
+- Set NO_UPDATE_NOTIFIER=1 for the npm version check so the npm module no longer stalls at load time behind a firewall/proxy [#59520](https://github.com/saltstack/salt/issues/59520)
+- Fixed `salt-run state.event` and `salt-call state.event` printing a traceback when stopped with Ctrl-c; they now exit cleanly. [#59618](https://github.com/saltstack/salt/issues/59618)
+- The master and other daemons now parse each configuration file once and reuse the result while the file is unchanged, instead of re-reading and re-parsing it from disk on every ``master_config``/``minion_config`` call. A trivial master config was read 84 times during startup (far more with gitfs/ext_pillar remotes); it is now read once. [#59807](https://github.com/saltstack/salt/issues/59807)
+- Log a warning from `pkg.install` on Windows when an installer reports success but no installed software matches the winrepo `full_name`. Previously `pkg.installed` failed in this situation with no indication that the definition's `full_name` did not match the registry DisplayName. [#60263](https://github.com/saltstack/salt/issues/60263)
+- Fixed ``silent`` in ``file.directory`` recurse so per-file change notifications are actually suppressed [#60597](https://github.com/saltstack/salt/issues/60597)
+- Fixed ``grains.filter_by`` (and ``pillar.filter_by``/``match.filter_by``) failing to match lookup keys that contain fnmatch glob metacharacters such as ``[`` and ``]`` (for example GPU/PCI model strings); keys are now matched exactly before being treated as a glob. [#60976](https://github.com/saltstack/salt/issues/60976)
+- Fixed _gen_keep_files so the require filter only matches dict requisites; a bare-string requisite ID containing "file" no longer raises "string indices must be integers". [#61042](https://github.com/saltstack/salt/issues/61042)
+- Fixed minion crashing on startup when the ``grains`` config option was present but not a mapping (e.g. ``grains:`` with no value, an empty string, or a scalar), which previously caused a ``TypeError: 'NoneType' object is not iterable`` and similar. Any non-dict value is now silently defaulted to an empty dict, and the required shape of the ``grains`` option is documented in the minion configuration reference. [#61321](https://github.com/saltstack/salt/issues/61321)
+- Fixed salt-ssh failing to deploy the thin/relenv tarball (and other scp transfers) when a path involved, such as the master's ``cachedir``/``root_dir``, contains a space. [#61338](https://github.com/saltstack/salt/issues/61338)
+- Fixed a ``KeyError`` (and possible ``RuntimeError``) from ``importlib.invalidate_caches`` when many minions run in one process -- for example a deltaproxy hosting many sub-proxy minions -- and load modules concurrently. They share the global ``sys.path_importer_cache``, so ``invalidate_caches`` (called by the loader's ``__clean_sys_path`` after each module load) could raise when another loader had already removed an entry it was walking, which failed the module function that triggered the cleanup. The loader now tolerates that shared-cache race, and removes stale ``sys.path_importer_cache`` entries with ``pop`` instead of ``del`` so a concurrent removal cannot raise. [#61734](https://github.com/saltstack/salt/issues/61734)
+- Fixed threaded minion jobs (``multiprocessing: False``), including multi-function and resource jobs, reporting the wrong retcode, for example a failed command reported as success, when other jobs ran at the same time. [#61830](https://github.com/saltstack/salt/issues/61830)
+- Avoid `salt-master` startup stalls on macOS caused by reverse-DNS on link-local, site-local, or RFC1918 interface addresses. `network.fqdns` now skips addresses that cannot be answered by public DNS and time-bounds the remaining lookups; `grains.core.ip_fqdn` bounds forward-lookup latency so a stuck mDNS resolver can't stall grain refresh. `salt.config.mminion_config` reuses a caller-provided grains dict instead of recomputing on every `MasterMinion` instantiation, collapsing dozens of redundant refreshes during startup to one. [#62168](https://github.com/saltstack/salt/issues/62168)
+- Fix ``mysql_user.present`` corrupting the ``mysql.user`` view on MariaDB
+    >= 10.4 when switching a user to unix-socket authentication. Use
+    ``ALTER USER ... IDENTIFIED VIA unix_socket`` instead of updating
+    ``mysql.user`` directly, which is now a view into ``mysql.global_priv``. [#62169](https://github.com/saltstack/salt/issues/62169)
+- Fixed `file.managed` (via `file.set_selinux_context` with `persist=True`) failing with `conflicts with equivalency rule` when the target path is covered by an SELinux file-context equivalency rule, such as `/etc/systemd/system` = `/usr/lib/systemd/system`. The persistent fcontext policy is now skipped with a warning and the label is still applied with `chcon`. [#62875](https://github.com/saltstack/salt/issues/62875)
+- Fixed a race in concurrent state/orchestration renders where the active-HighState stack was shared on the class, so parallel reactor renders corrupted one another and failed with ``IndexError`` (empty pydsl render stack) or ``KeyError: '__env__'`` (spurious conflicting-ID). The stack and the cached pydsl top-file matches are now isolated per execution context. [#63056](https://github.com/saltstack/salt/issues/63056)
+- Updated YAML idiosyncrasies documentation, improved YAML tests, and improved
+    readability of YAML code [#63158](https://github.com/saltstack/salt/issues/63158)
+- Document that ``salt-key -r`` (reject) triggers AES key rotation alongside ``salt-key -d`` (delete). [#63469](https://github.com/saltstack/salt/issues/63469)
+- Fixed the wheel ``key.accept``, ``key.reject`` and ``key.delete`` functions (and their ``_dict`` variants) reporting ``success`` when the match named no key the operation could act on -- a non-existent minion, or a key present only in a state the command does not touch (for example rejecting an accepted key without ``include_accepted``). They now set a non-zero retcode (``success=False``); a key already in its target state remains an idempotent success. The runner/wheel retcode is also reset at the start of each call so a failure set on a reused client (the master's per-worker wheel client or a cached reactor client) no longer leaks into later calls. [#63477](https://github.com/saltstack/salt/issues/63477)
+- Stopped warning that the `reactor` master option has an invalid type when it is set to the path of a YAML file, which is already supported by the reactor [#63579](https://github.com/saltstack/salt/issues/63579)
+- Re-enable `tests/pytests/scenarios/setup/test_install.py` under onedir CI and
+    fix the latent failures it surfaced: `setup.py`'s
+    ``SaltDistribution._property_data_files`` now applies the missing-man-page
+    handler to every build mode (previously the SSH and Windows-non-SSH branches
+    returned early and would fail downstream when ``doc/man/salt-call.1`` was
+    absent in dev installs); ``test_salt_install_args`` now compares the constants
+    generated in ``salt/_syspaths.py`` by executing the module rather than
+    substring-matching its source, which spuriously failed on Windows where
+    ``repr()`` escapes backslashes; and the obsolete ``pycurl==7.43.0.5`` Windows
+    wheel workaround is dropped (modern pycurl ships wheels). [#63629](https://github.com/saltstack/salt/issues/63629)
+- Re-enabled ``test_split_multibyte_characters_unicode`` and ``test_split_multibyte_characters_shiftjis`` in ``tests/unit/utils/test_vt.py`` by removing stale ``skip_initial_onedir_failure`` markers; these tests now pass under the onedir test runner. [#63630](https://github.com/saltstack/salt/issues/63630)
+- ``ext_pillar: git`` now accepts a commit SHA (full or short) in place of a
+    branch/tag name, matching the behavior already supported by
+    ``gitfs_remotes``. Fixes #64199. [#64199](https://github.com/saltstack/salt/issues/64199)
+- Wait for the SSH server banner before using the containers in
+    ``tests/pytests/integration/ssh/test_ssh_setup.py::test_setup`` so that
+    ``salt-ssh --key-deploy`` is not run against an sshd that has bound its
+    listen socket but is not yet serving the ``SSH-2.0`` identification
+    line (previously surfaced as a ``kex_exchange_identification: Connection
+    closed`` flake). [#64380](https://github.com/saltstack/salt/issues/64380)
+- Fixed pillar rendering failing for `salt-call --local` (`file_client: local`) when a pillar file uses a custom grain from `salt://_grains`. Custom grains are now synced from `file_roots` before grains are loaded and pillar is compiled. The start-up sync only adds and updates grains (it never removes any) and leaves no fileserver state in the minion's `cachedir`. [#65027](https://github.com/saltstack/salt/issues/65027)
+- Fixed `ps.psaux` and `ps.lsof` to raise a clear `CommandNotFoundError` instead of crashing with a raw traceback when the `ps`/`lsof` binaries aren't available (e.g. on Windows) [#65252](https://github.com/saltstack/salt/issues/65252)
+- Fixed `salt '*' config.items` and similar minion jobs crashing with `AttributeError: 'NoneType' object has no attribute '__iter__'` when the returned payload contains a `NamedLoaderContext` whose underlying value is `None`. The mapping-typed loader dunders (`__opts__`, `__context__`, `__pillar__`, `__grains__`) now default to `{}` off-context so the `MutableMapping` contract is honored and `salt.payload.dumps` can encode them cleanly. [#65504](https://github.com/saltstack/salt/issues/65504)
+- Fixed ``disk._parse_numbers`` incorrectly multiplying SI suffix values by a factor of 10 (``10E3`` should be ``1E3``). [#65543](https://github.com/saltstack/salt/issues/65543)
+- Stabilize minion blackout scenario tests by using explicit list targeting and a longer CLI timeout for `saltutil.refresh_pillar` and `pillar.get`, so stray keys from earlier tests or slow CI load no longer cause the pillar refresh to time out before returns are collected. [#65726](https://github.com/saltstack/salt/issues/65726)
+- Fix ``mount.mounted`` forcing a remount when the ``noauto`` option is set, since it is an fstab-only option that never appears in the active mount options. [#65865](https://github.com/saltstack/salt/issues/65865)
+- Fixed ``junos.rpc`` (used by ``napalm.junos_rpc``) so the reserved ``__kwarg__`` marker carried in through ``__pub_arg`` is stripped before the request is sent to the device. Previously a ``get-config`` call with a ``filter`` would fail after upgrading from 3004, because the marker leaked into the RPC options. [#65867](https://github.com/saltstack/salt/issues/65867)
+- Fixed `win_wua.list`/`win_update.download` failing with a COM error (E_INVALIDARG) when an update, such as a driver, cannot report its download state; such updates are now skipped with a warning. [#65875](https://github.com/saltstack/salt/issues/65875)
+- Fixed ``salt.parallel_runners`` so worker threads keep the loader context, and so non-dictionary runner returns such as ``test.sleep`` no longer crash output handling. [#66022](https://github.com/saltstack/salt/issues/66022)
+- Fixed ini_manage states to notify user about duplicate keys [#66159](https://github.com/saltstack/salt/issues/66159)
+- Documented on every `pip` execution module function that omitting `bin_env` on a onedir minion uses `salt-pip` (the onedir's isolated extras directory) rather than the system Python, and how to pass `bin_env` to target the system Python instead. [#66418](https://github.com/saltstack/salt/issues/66418)
+- Fixed ``TypeError: argument of type 'NoneType' is not iterable`` in beacon state functions (``present``, ``absent``, ``enabled``, ``disabled``) when ``beacons.list`` returns ``None`` due to event-system failure. The return value is now defaulted to an empty dict before iteration. [#66440](https://github.com/saltstack/salt/issues/66440)
+- Drop stale Fedora 40 and Arch Linux entries from the salt-ssh "system python too recent" skip conditions; Fedora 40 is EOL (replaced by fedora-43 in CI) and Arch Linux is not part of the CI matrix. [#66545](https://github.com/saltstack/salt/issues/66545)
+- Re-enabled `tests/pytests/functional/utils/test_process.py::test_process_manager_60749` on Rocky Linux 8 aarch64. [#66551](https://github.com/saltstack/salt/issues/66551)
+- Fix TCP transport PublishServer crash on IPv6-enabled masters: the publisher now normalizes the configured ``interface`` address (which master startup brackets for ZeroMQ URIs) and selects the address family matching the actual address, so the publish port binds correctly instead of dying with ``gaierror`` and leaving the master unable to publish jobs to minions. [#66567](https://github.com/saltstack/salt/issues/66567)
+- `pip.list_all_versions` now skips individual versions that cannot be parsed as PEP 440 by `packaging.version`, logging them at INFO level, instead of failing the entire call. Fixes an InvalidVersion crash on packages that publish non-canonical versions to a PyPI mirror. [#66686](https://github.com/saltstack/salt/issues/66686)
+- Fix status.master() ignoring the master-reported publish_port, causing spurious __master_disconnected events when the master uses a non-default publish_port. [#66846](https://github.com/saltstack/salt/issues/66846)
+- Fixed `selinux.fcontext_add_policy` and `selinux.fcontext_get_policy` failing with "File context ... is not defined" for filespecs containing a hyphen on systems with grep 3.8 or newer, by parsing the output of `semanage fcontext --list` instead of filtering it with grep [#66854](https://github.com/saltstack/salt/issues/66854)
+- `mount.set_fstab`, and so the `mount.fstab_present` state, now escapes spaces and tabs in the name, device and options of an fstab entry as `\040` and `\011` so the line can be parsed [#66907](https://github.com/saltstack/salt/issues/66907)
+- Fixed requests over the TCP transport never timing out while the master is down or unreachable, which kept a minion from failing over to its next master. The timeout now also runs while the client is connecting. Requests made while the master is unreachable now fail once their timeout and tries are used up, as they do on zeromq, instead of waiting for the master to come back, so job returns sent during a master outage are no longer delivered once the master is back. Concurrent requests on a new connection, such as a master's requests to its worker pools, now share one connection attempt instead of opening one each, which could fail them with `Already reading`. [#66966](https://github.com/saltstack/salt/issues/66966)
+- Fixed ``state.apply``/``state.highstate`` ignoring an explicitly requested
+    ``saltenv`` when autoloading dynamic modules (``_modules``, ``_states``,
+    ``_grains``, ...). ``BaseHighState.load_dynamic`` synced every saltenv present
+    in the top file matches, which can include saltenvs that came from
+    ``master_tops`` data or from cross-saltenv ``- <saltenv>: <sls>`` entries in the
+    top file. Because all synced saltenvs are copied into the same flat
+    ``extension_modules`` directory, the last saltenv synced won, so a
+    ``salt '*' state.apply saltenv=qa`` could overwrite the ``qa`` copy of a custom
+    module with the ``base`` copy -- and leave it overwritten for subsequent runs.
+    A saltenv-pinned state run now syncs dynamic modules from that saltenv only.
+
+    Relatedly, ``BaseHighState.top_matches`` now skips ``master_tops`` data for
+    saltenvs other than the requested one, matching how top file sections for other
+    saltenvs were already skipped.
+
+    ``salt.utils.extmods.sync`` now logs a warning when the same custom module name
+    is present in more than one of the saltenvs being synced, naming the saltenv
+    whose copy wins. [#67069](https://github.com/saltstack/salt/issues/67069)
+- Fixed an `UnboundLocalError` for `namespaced_event` in the master scheduler when a scheduled job fails before the event is created, which skipped job cleanup. [#67710](https://github.com/saltstack/salt/issues/67710)
+- Fixed spurious "Logging error" / "reentrant call inside <_io.BufferedWriter name='<stderr>'>" tracebacks when a salt-master is stopped with Ctrl-C, by no longer logging from signal handlers while a log record is already being written. [#67735](https://github.com/saltstack/salt/issues/67735)
+- Fix `multi_returner` overwriting dispatch-time loads in `local_cache` with `_return` payloads, while preserving writes to other configured returners and forwarding matched minions.
+    Implement missing `save_minions`, `get_jids_filter`, `update_endtime`, `get_endtime`, `save_reg`, and `load_reg` interfaces, including syndic information forwarding and end-time reads.
+    Aggregate filtered job lists by JID, with later configured returners taking precedence, and return the most recent jobs in ascending order within the global count limit. [#67880](https://github.com/saltstack/salt/issues/67880)
+- Added service files for specific rpm packages to /etc/init.d [#67888](https://github.com/saltstack/salt/issues/67888)
+- Fixed ``cp.list_master``, ``cp.list_master_dirs`` and related fileserver listing functions ignoring a trailing slash on ``prefix``. A prefix such as ``demo/a/b/c/`` now returns only entries under that directory instead of also returning siblings like ``demo/a/b/c_file``. [#67894](https://github.com/saltstack/salt/issues/67894)
+- Stopped `network.fqdns` from logging an error when a reverse DNS lookup fails with a temporary resolver failure (`TRY_AGAIN`, "Host name lookup failure"); it is now logged at debug level like other unresolvable addresses. [#67925](https://github.com/saltstack/salt/issues/67925)
+- Fixed xml.set_value and xml.set_attribute dropping the XML declaration from the file when rewriting it. [#67939](https://github.com/saltstack/salt/issues/67939)
+- Fixed ``schedule.show_next_fire_time`` raising an exception instead of returning a failure result when the minion does not respond, for example when ``salt-call`` is used while no ``salt-minion`` process is running. [#67979](https://github.com/saltstack/salt/issues/67979)
+- Fixed the file.line state making changes to the file when it is the target of a prereq requisite. The state now passes its test mode to the file.line execution module through a new dry_run argument, so the prereq test run no longer modifies the file. [#67987](https://github.com/saltstack/salt/issues/67987)
+- Fixed macpackage.installed performing installations and copying applications in test mode. Disk images are inspected read-only and unmounted before returning, with pending changes reported without installing their contents. [#68063](https://github.com/saltstack/salt/issues/68063)
+- Commands run by beacons, such as the ``service`` beacon calling ``service.status``, now log the ``Executing command`` message at debug level instead of info, so beacons that run on a short interval no longer flood the minion log. [#68064](https://github.com/saltstack/salt/issues/68064)
+- Fixed zypperpkg raising when the rpm lock file cannot be opened for writing, e.g. on read-only transactional systems such as openSUSE MicroOS [#68067](https://github.com/saltstack/salt/issues/68067)
+- Fix `pkg.list_upgrades` on dnf/dnf5 to omit versionlocked / held packages by invoking `dnf check-update` instead of `dnf list --upgrades`, and strip the trailing `Obsoleting Packages` section so obsoleted (installed) packages are no longer reported as available upgrades. [#68138](https://github.com/saltstack/salt/issues/68138)
+- Allow the master's pki_dir/minions directory to be a symlink again; minion key paths are still validated lexically against path traversal. [#68178](https://github.com/saltstack/salt/issues/68178)
+- Fixed typo in ``file.directory`` docs: "will crete the file" -> "will create the file". [#68316](https://github.com/saltstack/salt/issues/68316)
+- Fix `pip.installed` state managed pre-release upgrades [#68525](https://github.com/saltstack/salt/issues/68525)
+- Fixed the module loader putting Salt's own source directories on ``sys.path`` while a module body executes. That let a single-file Salt module (for example ``salt/utils/ssh.py``) shadow a same-named top-level third-party package that a loaded module's import chain pulls in, and the shadow was cached in ``sys.modules`` for the life of the process. In practice this broke ``import napalm``: ncclient's bare ``import ssh`` (used to detect the optional ssh-python/libssh package) bound to ``salt/utils/ssh.py`` instead, so ``HAS_NAPALM`` was ``False`` and the napalm proxy/execution modules never loaded. Salt-internal directories are no longer added to ``sys.path``; only external/custom module directories are, so a custom module's sibling imports still resolve. As a side effect, a module whose optional same-named dependency is not installed no longer loads by importing itself. [#69139](https://github.com/saltstack/salt/issues/69139)
+- Fixed the shipped `salt-minion.service` systemd unit so a crashed minion is restarted by systemd instead of being left in the failed state until manual intervention. [#69182](https://github.com/saltstack/salt/issues/69182)
+- Change zypperpkg's parsing of rpm output to no longer crash if rpm returns warnings. [#69502](https://github.com/saltstack/salt/issues/69502)
+- Fixed pillar targeting (``-I``, ``-J``) for minions using ``pillarenv``, including with ``pillar_cache`` enabled. Compilation results now use a separate ``pillar_compile`` cache bank; a minion's regular pillar fetch refreshes the targeting snapshot under the plain minion id in the default cache backend. Existing compilation entries are rebuilt on first use after upgrading. [#69599](https://github.com/saltstack/salt/issues/69599)
+- ``network.arp``, ``network.ip_neighs`` and ``network.ip_neighs6`` no longer emit bogus entries for unresolved neighbours: ``arp -an`` rows whose MAC column is the ``<incomplete>``/``(incomplete)`` placeholder, and ``ip neigh`` rows that carry a flag such as ``router`` but no ``lladdr`` (which previously leaked the state word, e.g. ``FAILED``, as the MAC key). [#69655](https://github.com/saltstack/salt/issues/69655)
+- Fixed a minion process leak where forked per-job worker processes would hang forever in the ``resolve_dns`` retry loop when the master hostname was unresolvable, accumulating over time and exhausting memory. Workers now fail fast on an unresolvable master (the ``retry_dns``/``retry_dns_count`` infinite-retry behavior of the main minion process is unchanged and still bounded opt-in via ``retry_dns_count``). [#69659](https://github.com/saltstack/salt/issues/69659)
+- Fixed mod_aggregate for pkg state when an item in pkgs argument list contains a name: version dict [#69736](https://github.com/saltstack/salt/issues/69736)
+- Fix ``timezone.system`` state on Debian/systemd hosts where ``/etc/localtime`` is missing but ``timedatectl`` reports a valid zone. ``timezone.zone_compare`` now defers to ``timezone.get_zone`` first, so a missing ``/etc/localtime`` no longer raises ``CommandExecutionError`` when the running timezone can be determined. Backport of the fix already shipped in 3007.x/3008.x for #65719. [#69803](https://github.com/saltstack/salt/issues/69803)
+- Fix loader race that could randomly mark OS-specific virtual modules (e.g. ``postgres``) as unavailable when a sibling implementation (e.g. ``deb_postgres``) was evaluated first and poisoned the shared ``__virtualname__`` in the missing-modules cache. [#69806](https://github.com/saltstack/salt/issues/69806)
+- Added `tzdata` as a Windows-only requirement so the `timezone` module (`win_timezone`) works again; `ZoneInfo` needs it because Windows has no system IANA timezone database. [#69815](https://github.com/saltstack/salt/issues/69815)
+- Bound the master event-bus publish with a timeout on the TCP publish channel so a wedged pull side raises TimeoutError to the caller instead of silently deadlocking its MWorker; the bound is implemented with asyncio on the event loop's monotonic clock and is configurable via the new master option ``event_publish_timeout`` (default 60) (#69824). [#69824](https://github.com/saltstack/salt/issues/69824)
+- Fixed ``saltutil.runner`` raising ``KeyError: "getpwnam(): name not found: 'Reactor'"`` when a reactor-triggered orchestration rendered an SLS that called ``salt.saltutil.runner`` from Jinja. The reactor stamps ``__user__ = "Reactor"`` on runner/wheel low data (to distinguish reactor-fired events from user-fired ones); ``state.orchestrate`` then copies that sentinel into ``__opts__["user"]``, and the post-#67716 privilege-drop path tried to ``chugid`` to a non-existent ``Reactor`` account. Same underlying fix as #69600: ``_master_user_runas`` now validates the candidate against the passwd database and skips the privilege drop when it does not resolve to a real user. [#69833](https://github.com/saltstack/salt/issues/69833)
+- Fixed `DeprecationWarning: 'count' is passed as positional argument` emitted by all three `re.subn` calls in `salt.modules.file.replace` on Python 3.12+. [#69843](https://github.com/saltstack/salt/issues/69843)
+- Fixed the minion skipping its own job when the target id equals a managed resource id. A bare-glob target matching the minion's own id is no longer treated as a pure resource target, so the minion runs the job locally in addition to dispatching it to the matching resource. [#69867](https://github.com/saltstack/salt/issues/69867)
+- Fixed `salt.utils.functools` `namespaced_function`/`alias_function` dropping keyword-only argument defaults in copied function [#69901](https://github.com/saltstack/salt/issues/69901)
+- Fixed handling of keyword-only parameters and positional-only parameters when calling module functions, most notably from the CLI, in state application and via the mine or `module.run`. [#69906](https://github.com/saltstack/salt/issues/69906)
+- Fixed pip.installed upgrade checks ignoring the configured proxy when querying available package versions, and added proxy support to pip.list_all_versions. The proxy is now passed to pip through the ``PIP_PROXY`` environment variable instead of ``--proxy``, so proxy credentials no longer appear in the process list. [#69910](https://github.com/saltstack/salt/issues/69910)
+- Fixed the legacy `RequestServer.zmq_device` (`MWorkerQueue`) crash-looping with `ValueError: Worker pool configuration must have exactly one pool with catchall` when `worker_pools_enabled` is `False`. The device no longer builds an unused `RequestRouter`, so it no longer needs a valid `worker_pools` layout. [#69911](https://github.com/saltstack/salt/issues/69911)
+- Fixed legacy MWorkers connecting to `workers-default.ipc` while `RequestServer.zmq_device` binds `workers.ipc`, which made every request time out when `worker_pools_enabled` is `False`. [#69912](https://github.com/saltstack/salt/issues/69912)
+- Fixed the master event bus keeping a broken pusher connection after a failed send, which caused every subsequent job return on that worker to fail and silently drop the job return instead of reconnecting. [#69914](https://github.com/saltstack/salt/issues/69914)
+- Fixed large HTTP(S) downloads (over 100MiB) via `cp.cache_file`/
+    `fileclient.get_url` being silently truncated, which could leave
+    `winrepo_ng` installers (and other large `salt://`-adjacent HTTP
+    downloads) incomplete without raising an error. Tornado's HTTPClient
+    enforces a default `max_buffer_size` of 100MiB independently of
+    `max_body_size`; when a server doesn't send a `Content-Length` header,
+    Salt read the response until the connection closed, hitting that limit
+    and truncating the download. `max_buffer_size` is now passed alongside
+    `max_body_size` so both track the `http_max_body` option.
+
+    `fileclient.get_url` now also compares the number of bytes received
+    against any advertised `Content-Length` and raises a clear error
+    instead of caching a partial file if they don't match, and the
+    `requests` backend now streams responses via `iter_content` and
+    catches `requests.exceptions.RequestException`, so a connection
+    dropped mid-download is reported the same way as other HTTP errors
+    instead of crashing with an unhandled exception. [#69916](https://github.com/saltstack/salt/issues/69916)
+- Fixed `module.run` handling of positional arguments to parameters that have default values [#69919](https://github.com/saltstack/salt/issues/69919)
+- Fixed ``AttributeError: 'AppResponse' object has no attribute 'iter_response'`` when a browser (or any ``Accept: text/html`` client) hit the ``/events`` SSE endpoint. ``salt.netapi.rest_cherrypy.app.html_override_tool`` now skips endpoints that opt into ``response.stream`` instead of raising ``cherrypy.InternalRedirect`` on them, avoiding a cherrypy 18.10.0 WSGI cleanup crash. [#69958](https://github.com/saltstack/salt/issues/69958)
+- Fixed ``cmd.script`` deleting the temporary script before a background (``bg=True``) process could run it. This caused PowerShell ``-File`` "does not exist" errors on Windows and "No such file or directory" on POSIX. Background runs now use a self-cleaning wrapper so the child removes the tempfile after exit. Refs #69959 #50273 [#69959](https://github.com/saltstack/salt/issues/69959)
+- Corrected 25 docstring `:param:` fields that named an argument the callable does not take. [#69966](https://github.com/saltstack/salt/issues/69966)
+- Fixed ``pem_finger`` so a PEM key string fingerprints the same as the same key on disk. ``master_finger`` now matches ``salt-key -F``. [#69970](https://github.com/saltstack/salt/issues/69970)
+- Updated NaclImporter to use find_spec(), avoiding the deprecated find_module() fallback and its import warnings. [#70010](https://github.com/saltstack/salt/issues/70010)
+- Fixed synchronous batch mode releasing slots after the timeout window while
+    the return iterator was still tracking a running job. Synchronous batches now
+    wait for a return or an iterator-reported timeout before dispatching another
+    minion. [#70018](https://github.com/saltstack/salt/issues/70018)
+- Fixed saltclass repeating list entries from later classes in the merged pillar, and ignoring a `^` list override set in a class, by no longer letting the `__pillar__` merge alter the class definitions. [#70022](https://github.com/saltstack/salt/issues/70022)
+- Set ``PIP_DISABLE_PIP_VERSION_CHECK=1`` in ``salt-pip`` so every invocation no longer triggers pip's periodic "A new release of pip is available" HTTPS check against a packager-pinned onedir pip. Operators can opt back in by exporting ``PIP_DISABLE_PIP_VERSION_CHECK=0``. [#70024](https://github.com/saltstack/salt/issues/70024)
+- Fixed handling of several `x509_v2` GeneralNames: nameConstraints URI/IP definitions, encoding of URI path segments with non-ASCII characters, URI IPv6 hostnames, URI without authority/scheme, DNSNames with non-standard wildcards, and others. [#70041](https://github.com/saltstack/salt/issues/70041)
+- Fixed handling of `x509_v2` `basicConstraints` `pathlen` when issuer certificate has an explicit `pathlen`: We now validate the requested `pathlen` against the issuer certificate and default it to one lower if unspecified [#70042](https://github.com/saltstack/salt/issues/70042)
+- Made `salt.utils.x509.load_pubkey`'s `get_encoding` parameter work as expected [#70046](https://github.com/saltstack/salt/issues/70046)
+- Fixed a race between ``RequestClient.close()`` and its ``_send_recv`` coroutine in the ZeroMQ transport: closing the socket and terminating the context while ``_send_recv`` was still mid ``poll()``/``recv()`` on it aborted the process inside libzmq on Windows (``zmq.cpp errno_assert``, ``EINVAL``/``EAGAIN``), breaking every Windows integration test and packaged install/upgrade test that spawns a ``salt-call``/``salt`` CLI. ``close()`` now signals ``_send_recv`` with a shutdown sentinel and, when called from a different thread than the one running the transport's event loop, waits for it to actually exit before tearing down the socket and context -- the same graceful-drain pattern already used to fix the related file-descriptor leak in ``RequestClient`` (#69991). Also normalizes the event loop passed to ``zmq.asyncio`` when spawning ``_send_recv``'s task, since handing it a ``tornado.ioloop.IOLoop`` wrapper instead of the underlying ``asyncio`` loop is a documented cause of the same Windows libzmq abort. [#70063](https://github.com/saltstack/salt/issues/70063)
+- Gave deltaproxy sub-proxies the token they need to talk to the master. A sub-proxy is constructed directly rather than going through ``connect_master``, where an ordinary minion picks up ``self.tok``, so every read of it raised ``AttributeError`` -- in practice from ``_register_resources_with_master``, which ``pillar_refresh`` calls, so a sub-proxy's resources were never registered with the master and stale registry entries were never cleared. [#70071](https://github.com/saltstack/salt/issues/70071)
+- Fixed deltaproxy sub-proxy initialization failures being invisible at the default warning log level by logging individual failures and the failure summary at error level. [#70072](https://github.com/saltstack/salt/issues/70072)
+- Fixed intermittent `AttributeError: 'Pygit2' object has no attribute 'repo'` in git_pillar/gitfs when a leftover fetch_request file was processed before the repo was initialized. [#70081](https://github.com/saltstack/salt/issues/70081)
+- Fixed the gitcli GitFS provider applying gitfs_root twice when resolving files, which could return missing files or contents from the wrong directory. [#70112](https://github.com/saltstack/salt/issues/70112)
+- Gave each deltaproxy sub-proxy its own loader namespace. Sub-proxies previously shared one module namespace, so the loader handed them the same execution-module objects and whichever sub-proxy packed a module last owned its ``__opts__`` for the life of the process. On a proxy running with ``multiprocessing: False``, targeting two or more sub-proxies in a single job left every later SLS render resolving grains, pillar, ``cachedir`` and ``id`` from the wrong sub-proxy until the deltaproxy was restarted. [#70144](https://github.com/saltstack/salt/issues/70144)
+- Plug the ``event_listener.tag_map`` / ``timeout_map`` leak in ``saltnado.job_not_running`` when the outer job finishes with an in-flight ``saltutil.find_job`` ping. [#70152](https://github.com/saltstack/salt/issues/70152)
+- Stop open pull-socket in engine `webhook` for fixing a memory leak in `EventPublisher`. [#70164](https://github.com/saltstack/salt/issues/70164)
+- Fixed ``salt-run`` logging "unclosed Runner ..." and "unclosed MasterMinion ..." WARNING messages on every invocation. The Runner (and the MasterMinion it lazily creates) is now destroyed deterministically instead of relying on ``__del__``'s GC-time safety net, and ``MasterMinion.__del__`` no longer misreports a properly ``destroy()``'d instance as unclosed. [#70174](https://github.com/saltstack/salt/issues/70174)
+- Fixed the minion leaking its `MinionManager` event resources when it lost its master connection: `cli.daemons.Minion.start` now destroys the `MinionManager` whenever `_real_start` raises `SaltClientError`, both before a daemonized multi-master failover retry and before returning, instead of leaving `event_publisher` and `event` to be reclaimed by `__del__` at garbage-collection time. [#70175](https://github.com/saltstack/salt/issues/70175)
+- Fixed Ctrl+C printing a spurious "Exception occurred in runner" traceback (and exiting with the wrong code) when interrupting a blocking runner command such as ``salt-run state.event``. [#70176](https://github.com/saltstack/salt/issues/70176)
+- Fixed the minion crashing with ``RuntimeError: Event loop is closed`` when running in classic daemon mode (``-d``) and retrying after a failed master reconnect. ``cli.daemons.Minion.start()``'s retry loop now constructs a fresh ``MinionManager`` instead of re-entering ``tune_in()`` on the stale, closed-loop instance, and several client/event teardown paths that could themselves raise on an already-closed loop are now guarded. [#70178](https://github.com/saltstack/salt/issues/70178)
+- Stopped embedding the master's own config (`__master_opts__`) in the relenv minion config shipped to `salt-ssh` targets. It was master-side-wrapper-only data that nothing on the remote target ever read, and since the underlying master opts object is mutated across nested `Single`/wrapper calls during a single state run, embedding it caused the (otherwise fixed-size) minion config to grow unbounded until it exceeded the kernel's `ARG_MAX`, failing with `Argument list too long`. [#70186](https://github.com/saltstack/salt/issues/70186)
+- Fixed salt-ssh silently discarding a failed thin/ext_mods tarball transfer and recursing into an unbounded deploy-retry loop instead of returning an error. The failed transfer's error is now surfaced immediately, and a second consecutive deploy failure returns an error rather than retrying again. What previously looked like salt-ssh hanging for over 90 seconds was actually dozens of failed deploy/shim cycles. [#70204](https://github.com/saltstack/salt/issues/70204)
+- Made deltaproxy's ``parallel_startup`` path behave like the serial one. A sub-proxy whose initialisation raised (for example a ``proxytype`` that does not load) propagated out of ``asyncio.gather`` and aborted the control proxy, killing the salt-proxy daemon and every healthy sub-proxy with it. Sub-proxy schedules, beacons and subprocess cleanup were also registered on a throwaway asyncio loop created in a worker thread and never run, so under ``parallel_startup`` they never fired and each sub-proxy leaked an event loop. [#70213](https://github.com/saltstack/salt/issues/70213)
+- Stopped the deltaproxy job dispatch from double-forking each job out of the salt-proxy process tree, so ``process_count_max`` and the shutdown path can see and control the process doing the work. The same ``daemonize_if`` block was removed from ``salt/minion.py`` and ``salt/metaproxy/proxy.py`` in 2019 but was still present in ``salt/metaproxy/deltaproxy.py``. Also stopped both metaproxies appending to the process title on every job when ``multiprocessing`` is disabled, which filled ``ps`` output with repeated ``_thread_return`` entries; ``salt/minion.py`` already guarded this. [#70215](https://github.com/saltstack/salt/issues/70215)
+- Fixed ``salt-proxy`` exiting before the graceful shutdown it had just scheduled could run. ``MinionManager.stop()`` only schedules ``stop_async`` on the io_loop and hands it the parent signal handler to invoke when it is done, but the proxy daemon also called the parent handler itself, so the process exited first and Python reported ``coroutine 'MinionManager.stop_async' was never awaited``. Final job returns were never flushed. Also stopped a ``threading.Thread`` entry in ``SubprocessList``, which is what jobs are when ``multiprocessing`` is disabled, from aborting the teardown with ``AttributeError`` before ``destroy()`` ran. [#70217](https://github.com/saltstack/salt/issues/70217)
+- Stopped a deltaproxy sub-proxy's ``return`` configuration leaking onto its siblings. ``handle_payload`` hands the same publish-load dict to every sub-proxy a job matched, and ``thread_return`` merged ``opts["return"]`` back into ``data["ret"]``, so with ``multiprocessing: False`` a sub-proxy with no returner configured sent its job return to another sub-proxy's returner. [#70219](https://github.com/saltstack/salt/issues/70219)
+- Made a deltaproxy tear down its sub-proxies when it stops. Sub-proxies live in ``deltaproxy_objs`` and each owns its own ``req_channel``, schedule, beacons and periodic callbacks, but nothing in the shutdown path ever touched them, so every stop or restart abandoned them. [#70221](https://github.com/saltstack/salt/issues/70221)
+- Made deltaproxy honour ``proxy_merge_pillar_in_opts`` instead of always merging the control proxy's pillar into its opts. Because sub-proxy opts start as a copy of the control proxy's, that merge was inherited by every sub-proxy. The pillar ``proxy`` block, which holds the control proxy's ``proxytype`` and ``ids``, still takes precedence over a ``proxy`` block in its config, and ``proxy_mines_pillar`` still applies. Set ``proxy_merge_pillar_in_opts: True`` to keep merging the rest of the pillar into opts. Also made a sub-proxy pick up its proxymodule's ``module_executors`` declaration, which was read for the control proxy but never set for sub-proxies, so ``thread_return`` silently fell back to the opts default. [#70223](https://github.com/saltstack/salt/issues/70223)
+- Preserve exceptions from the body of wait_lock and await_lock instead of reporting them as lock acquisition failures. [#70229](https://github.com/saltstack/salt/issues/70229)
+- Fixed `pkg.list_upgrades` on yum/dnf systems not honoring extra kwargs such as `exclude='kernel*'` or `security=True`. The function now passes `get_extra_options=True` to `_get_options`, matching the behavior of `pkg.upgrade`. Previously `state.test=True` reports from `pkg.uptodate` could diverge from the real run because the preview path used `list_upgrades` while the apply path used `upgrade`. [#70235](https://github.com/saltstack/salt/issues/70235)
+- Fixed git_pillar and winrepo with the gitcli provider finding no files, because GitCLI never wrote the checked out files to disk. [#70247](https://github.com/saltstack/salt/issues/70247)
+- Fix master metrics from forked processes overwriting each other. Every process now reports a distinct, restart-stable ``service.instance.id`` of the form ``<hostname>/<process name>`` (for example ``salt-master-01/MWorker-2``), so OTLP series from different MWorkers no longer collide. Aggregate across processes with ``sum by (...)``. [#70248](https://github.com/saltstack/salt/issues/70248)
+- Lowered the "Request client cert" log in the TCP transport request server from `error` to `debug`. It fired on every request when TLS client certificates were used and is not an error. [#70249](https://github.com/saltstack/salt/issues/70249)
+- Fixed ``state.orchestrate`` overwriting the master's ``user`` option with the user that started the orchestration. This made ``salt.runner`` and ``salt.wheel`` steps on a root master drop privileges to a salt-api eauth user, and made master-side code that reads ``user`` during an orchestration (``reactor.list``; the default owner in ``file.symlink``, ``file.hardlink`` and ``file.copy``) use the wrong user. Inside an orchestration ``opts['user']`` is now always the master's configured user. A root process that runs ``state.orchestrate`` through the Python API with a non-root ``user`` in the master config now runs its ``salt.runner`` and ``salt.wheel`` steps as that user, as ``salt-run`` does. [#70251](https://github.com/saltstack/salt/issues/70251)
+- Fixed SyncClientMixin.low() raising a misleading UnboundLocalError for proc_fn when a runner/wheel call failed before its job tracker file was written, which hid the real error and skipped the job cache and return event. [#70252](https://github.com/saltstack/salt/issues/70252)
+- Defer heavy imports out of the minion daemon baseline.  On a Linux ``salt-minion`` this removes ``salt.master`` (imported unused by ``salt.transport.tcp``), ``salt.utils.master`` (imported unused by ``salt.pillar`` and imported only for the master-role branch of ``salt.utils.schedule``), ``salt.state`` (imported only for two onfail helpers in ``salt.utils.state``), three unused imports in ``salt.modules.mine``, the ``requests`` / ``certifi`` HTTP transitive chain in ``salt.utils.http`` (only needed for ``backend="requests"``), and the Windows-only helper modules ``salt.utils.win_dacl`` / ``salt.utils.win_reg`` / ``salt.utils.win_chcp`` / ``salt.utils.win_functions`` / ``salt.utils.win_network`` from ``salt.utils.atomicfile`` / ``salt.modules.cmdmod`` / ``salt.utils.args`` / ``salt.syspaths`` / ``salt.utils.parsers`` / ``salt.utils.user`` / ``salt.utils.network``.  Every deferred import is moved to the guarded scope of its actual call site (role check, platform check, or opt-in backend).  Paired A/B on a running 3008.x minion (Python 3.14 onedir) drops VmRSS from 75.3 MB to 63.8 MB (~11.2 MB, -15%) and cgroup ``memory.current`` from 111 MB to 92 MB (~18 MB, -17%) at daemon start. [#70272](https://github.com/saltstack/salt/issues/70272)
+- Fixed `postgres_privileges.present` never being idempotent with `object_name: ALL` for tables and sequences. `postgres.has_privileges` looked for a relation literally named `ALL`, so the grants made by `postgres.privileges_grant` were never found and every run granted again. It now checks every table or sequence of the schema. [#70291](https://github.com/saltstack/salt/issues/70291)
+- Fix spurious ``unclosed SyncWrapper`` / ``unclosed publisher client`` warnings emitted from the minion after a clean shutdown. ``PublishServer.close`` silently swallowed exceptions from ``pub_sock.close()`` (typically ``RuntimeError: Event loop is closed`` on daemon-restart retry) and cleared the reference regardless, orphaning the wrapper — its finalizer then emitted the warnings, misleading operators into hunting a leak that had already been released. ``close`` now logs the swallowed exception with ``exc_info=True`` and falls back to closing the wrapped ``_TCPPubServerPublisher`` directly. [#70301](https://github.com/saltstack/salt/issues/70301)
+- Fixed a minion deadlock in ``zmq_ctx_term()`` after a master outage. ``SyncWrapper.close()`` now drains its pending tasks even when it is called from code running on another event loop, so the sockets those tasks hold get closed. [#70353](https://github.com/saltstack/salt/issues/70353)
+- Restored `salt.utils.network.nm_managed` and the `rh_ip` deferral to `nm_ip` that were lost in a forward merge. Without them `nm_ip` failed to load with "module 'salt.utils.network' has no attribute 'nm_managed'" on every `salt-call`. [#70354](https://github.com/saltstack/salt/issues/70354)
+- Fixed an ``unclosed SyncWrapper for cls=<bound method AsyncReqChannel.factory ...>`` warning logged by ``salt-call``. The ``RemotePillar`` built during minion start-up (``SMinion.gen_modules``, ``SProxyMinion.gen_modules``) and by ``pillar.items``, ``pillar.ext``, ``cp`` and ``cmdmod`` pillar gathering was never destroyed, so its request channel was only closed at interpreter shutdown. [#70355](https://github.com/saltstack/salt/issues/70355)
+- With `metrics.exporter: prometheus`, the master now reports the values of all its worker processes on one `/metrics` endpoint, added up per series. Previously only the main process was visible and the other processes' counters were lost. [#70365](https://github.com/saltstack/salt/issues/70365)
+- Fixed the minion deleting the wrong `__master_alive` job name on master disconnect, so the per-master job was never removed [#70393](https://github.com/saltstack/salt/issues/70393)
+- Fixed publisher_acl regex/pipe users loading a stale access key from the previous keyfile path in ``access_keys()``. [#70394](https://github.com/saltstack/salt/issues/70394)
+- Fixed salt-key --gen-keys raising an AttributeError instead of returning the generated public key's fingerprint. [#70397](https://github.com/saltstack/salt/issues/70397)
+- Restore `salt.pillar.saltclass`, which was accidentally removed. The companion `salt.tops.saltclass` was still shipping and depends on this module, so Saltclass pillar lookups were broken on 3008. [#70398](https://github.com/saltstack/salt/issues/70398)
+- Fix "Master did not return a session key for pillar request" on master clusters with ``cluster_isolated_filesystem: True`` behind an L4 load balancer. Session keys are now derived via HKDF-SHA256 with ``cluster.pem`` as IKM and ``cluster_aes`` as HKDF salt, so every peer master computes the same per-minion key without replicating ``cachedir/sessions/<minion>``, while no minion can derive another minion's session key (``cluster.pem`` is master-only, distributed via join-reply and never sent to minions). Rotation stays in lockstep with ``cluster_aes``. Standalone masters and shared-filesystem clusters keep the existing random-file behavior. [#70399](https://github.com/saltstack/salt/issues/70399)
+- Fix ``salt-key -a/-r`` acceptance not replicating to cluster peers on an isolated-filesystem master cluster.  ``Key.change_state`` fired the ``salt/key`` event with the long-form act (``"accepted"``/``"rejected"``/``"pending"``), but ``EventMonitor._apply_peer_key_change`` matches on the short form (``"accept"``/``"reject"``/``"pend"``), so peers silently dropped the event.  Auto-accept and ``salt-key -d`` were unaffected because those paths already fired the short form directly. [#70401](https://github.com/saltstack/salt/issues/70401)
+- Fixed mine sends to an unreachable master blocking the minion's event loop, which kept a multi-master minion from answering the other masters until the send gave up. Mine sends from one minion, a deltaproxy's sub-proxies included, still go out to the master one at a time, in the order the minion received them. Once three are pending for one minion ID, further mine updates for it are dropped with a warning. A mine.delete or mine.flush is always queued. [#70421](https://github.com/saltstack/salt/issues/70421)
+- Fixed salt-key printing an asyncio ``BaseEventLoop.__del__`` traceback after a successful key operation by destroying key event resources on CLI exit. [#70424](https://github.com/saltstack/salt/issues/70424)
+- Fixed an `IndexError` that hid the real error when `gpg-preset-passphrase` fails in `rpmbuild_pkgbuild`, and when a host is not found in `vsphere.add_host_to_dvs`. [#70459](https://github.com/saltstack/salt/issues/70459)
+- Fix ``LocalClient.pub`` / ``pub_async`` on clustered masters: when Raft is still forming the receiver returns ``{"enc": "clear", "load": {"ret": False, "cluster_retry": True}}`` with no ``jid`` key, which previously crashed the client with ``KeyError: 'jid'`` (wrapped by ``cmd_async`` as the opaque ``SaltClientError: 'jid'``). The client now detects the ``cluster_retry`` sentinel on the return and raises a plain ``SaltClientError`` with an actionable message telling the operator the cluster is still forming and to retry. [#70540](https://github.com/saltstack/salt/issues/70540)
+- Restored 36 3006.x fixes that were silently dropped by the 3007.x → 3008.x merge-forward (#70132). The dropped set spans NAPALM/Junos proxy modules, the loader `sys.path` shadow, the HighState active-stack isolation, grains/filter_by/pillar fixes, file-state encoding kwargs, salt-pip version-check default, memory headroom, pkg.installed sources handling, saltclass `^` list-override, the event-bus pusher recovery, pem_finger PEM/file parity, cp/fileclient truncation detection, WinRM dist-name lookup, cmd.script `bg=True` tempfile race, and more. See the per-commit list in #70542 for the full inventory. [#70542](https://github.com/saltstack/salt/issues/70542)
+- Cluster AES key rotation now propagates to peers when ``cluster_isolated_filesystem: True``. The rotating master embeds the freshly-generated cluster_aes encrypted per-peer in the ``rotate_cluster_aes_key`` event so receivers can install it on their local ``cluster_pki_dir/.aes`` instead of re-reading an unchanged file. Also removes the stale ``.dfn`` dropfile after a ``publish_session`` rotation to stop the double-rotation per cycle on the same master. [#70543](https://github.com/saltstack/salt/issues/70543)
+- Fixed cluster-ready gate latching closed after a clustered master process restart. The ``RaftService`` now seeds ``membership_sm`` from the latest on-disk CONFIG entry at construction so ``_signal_cluster_ready`` fires without needing a peer AppendEntries — restoring sticky readiness across restarts even when no quorum partner is reachable. [#70550](https://github.com/saltstack/salt/issues/70550)
+- Fixed `grains.setval` leaving an empty grains file, and losing every static grain, when the process was killed while writing it; the file is now replaced atomically. [#70554](https://github.com/saltstack/salt/issues/70554)
+- Fixed `extra` being silently dropped from every log call, and `stack_info=True` raising, because `SaltLoggingClass.makeRecord` passed `sinfo` into the stdlib `makeRecord`'s `extra` slot. Both arguments now land in their own slots, so `log.info(..., extra={...})` reaches the `LogRecord` and a log handler can render record attributes as structured fields. [#70557](https://github.com/saltstack/salt/issues/70557)
+- Fixed two defects that kept a master cluster off IPv6-only hosts. The cluster pool puller was handed `opts["interface"]` after `salt.cli.daemons` had rewritten it into bracketed form for URIs, and `socket.bind()` rejects `[::]`, so the peer port never opened; the brackets are now stripped at the bind. Separately, the TCP publisher guessed a peer's address family from whether its name contained a colon, so a `cluster_peers` entry given as a hostname that only resolves to AAAA got an `AF_INET` socket and failed with "No address associated with hostname" surfaced as a `StreamClosedError`; resolution now decides the family. [#70559](https://github.com/saltstack/salt/issues/70559)
+- Fixed cluster-ready gate and sibling state machines failing to rehydrate after a clustered master process restart. ``SaltStorage`` now persists ``commit_index`` alongside ``term`` / ``voted_for`` / ``leader_id`` in ``state.p`` and ``Log.__init__`` restores it so the startup ``apply_entries`` call replays every committed-but-not-yet-applied entry into ``membership_sm``, ``ring_registry_sm``, ``routing_sm``, and the application state machine without needing a peer ``AppendEntries``. [#70560](https://github.com/saltstack/salt/issues/70560)
+- Fixed the master's cluster peer path leaking a transport object per Raft RPC and per peer handshake. A failed connect in `salt.cluster.consensus.peer` dropped the client unreferenced and its socket was held until garbage collection once per RPC. The state-sync sender and the `join-reply` and `discover-reply` handlers in `salt.channel.server` leaked the same way through `PublishServer`, logging "unclosed publish server". All four are now closed where they are used. [#70561](https://github.com/saltstack/salt/issues/70561)
+- Fixed a minion that stops reporting after contacting a clustered master that is not ready. Such master replies with a cleartext `cluster_retry` message; a minion rejects it and fails with `KeyError`, that causes minion's event dispatcher to terminate. [#70563](https://github.com/saltstack/salt/issues/70563)
+- Fixed a clustered master logging `CRITICAL Unhandled error while polling master events` with `KeyError: 'aes'` while the master still awaits for peer's public key. [#70565](https://github.com/saltstack/salt/issues/70565)
+- Fixed a clustered master identifying itself by `opts["interface"]` for the purpose of election that could left the founding-voter election unable to elect anyone in the certain networking settings. Note: a cluster configured with `interface` different from `id` gets new node-ids, and Raft storage paths and `cluster_pki_dir/peers/<node>.pub` will have to be migrated. [#70567](https://github.com/saltstack/salt/issues/70567)
+- Fixed a master cluster silently serving a partial view of the fleet after a missed AES key exchange. Now events that cannot be decrypted trigger re-announce that leads to the retry of key exchange and delivers missing updates. This patch also fixes the broken event replay mechanism. [#70569](https://github.com/saltstack/salt/issues/70569)
+- Fix `MembershipStateMachine.apply` silently regressing voter/learner state when a stale CONFIG entry is re-applied below the SM's highest-applied index (log truncation or recovery replay); the existing `Node._applied_config_index` gate only suppressed the `on_change` callback, not the SM's own state. [#70570](https://github.com/saltstack/salt/issues/70570)
+- Prevent in-memory schedule loss when minion loses master connection
+    with `zmq_monitor: True` [#70579](https://github.com/saltstack/salt/issues/70579)
+- Fix a deadlock where three or more simultaneous ``state.*`` runs using ``queue=<int>`` on one minion waited on each other forever, by treating a running job that is itself waiting in the queue as blocking only younger JIDs. Also stops ``Minion.__init__`` from deleting a live ``queue.lock`` when per-job subprocesses re-run initialisation on multiprocessing spawn-start platforms, restores SIGKILL recovery across every master in a multimaster configuration, isolates ``queue.lock`` per proxy so two ``salt-proxy`` daemons sharing a cachedir do not collide, records the holder's PID in the lock file so cleanup can skip a live holder (with a process-start-time check to defeat PID reuse), stops ``wait_lock``'s release from raising ``FileNotFoundError`` when the file was removed out from under the holder, and runs the same cleanup at ``salt-call`` startup so a SIGKILLed invocation does not leave a lock behind. [#70580](https://github.com/saltstack/salt/issues/70580)
+- Fixed the syndic's `_forward_events` crashing with `AttributeError` after a failed or timed-out return to the master of masters, which stopped it forwarding events until restart. The failed-return handling stored a non-Future result, and marking a master dead stored an unscheduled `reconnect()` coroutine instead of a task. [#70588](https://github.com/saltstack/salt/issues/70588)
+- Fixed ``RequestRouter`` failing to extract the command from AES-encrypted requests, which logged a msgpack deserialization error and routed them to the default worker pool. [#70592](https://github.com/saltstack/salt/issues/70592)
+- Fixed several unit tests that failed on macOS when run as a non-root user. [#70599](https://github.com/saltstack/salt/issues/70599)
+- Fixed `service.dead` and `service.disabled` failing for services that are not present on the system, including in test mode and when systemd output cannot be parsed [#70600](https://github.com/saltstack/salt/issues/70600)
+- Fixed ``file.find`` so ``maxdepth`` stops directory traversal instead of only filtering the matches returned after the full tree is walked. [#70616](https://github.com/saltstack/salt/issues/70616)
+- Fixed ``state.show_sls`` and other state runs reporting "No matching salt environment" for fileserver environments (for example gitfs branches matched by ``gitfs_saltenv_whitelist``) that are not listed in ``env_order``. [#70618](https://github.com/saltstack/salt/issues/70618)
+- Restore the core NaCl runner and external pillar module, their documentation and tests, which were removed during the community-extension cleanup. This restores `salt-run nacl.*` with configuration in `master.d` and the `nacl` external pillar integration.
+
+    Correct newly generated NaCl private-key file permissions on POSIX systems to `0600` instead of `03000`. [#70620](https://github.com/saltstack/salt/issues/70620)
+- Fix ``mine.update`` with ``clear=True`` raising ``UnboundLocalError`` on the master [#70622](https://github.com/saltstack/salt/issues/70622)
+- Fixed the TCP request client failing every later request after a request was cancelled just as its connection dropped. A request cancelled just as its reply arrives no longer fails the other requests on the connection, and a request to a master's worker pools over `ipc://` keeps retrying until its timeout while the workers don't accept connections, instead of failing after the first connect attempt. [#70623](https://github.com/saltstack/salt/issues/70623)
+- The minion no longer leaves zmq sockets open when it stops or restarts in-process: ``MinionManager.tune_in()`` now cancels the tasks still on its event loop and lets them finish before the loop is closed. A task such as a sign-in that waited for a master that was down was left suspended with its socket open, and a later garbage collection blocked in ``zmq_ctx_term()``, freezing the minion. [#70624](https://github.com/saltstack/salt/issues/70624)
+- Fixed minion initialization and pillar refresh with file_client: local by adding asynchronous pillar teardown. [#70637](https://github.com/saltstack/salt/issues/70637)
+- Bumped relenv to 0.22.32, which updates the bundled Python 3.14 to 3.14.10, expat to 2.10.0, and sqlite to 3.54.1.0. Also bumped the CI/pre-commit Python toolchain to 3.14.10. [#70638](https://github.com/saltstack/salt/issues/70638)
+- Give each ``AsyncAuth.authenticate()`` caller its own Future over a shared sign-in task, replacing the single ``_authenticate_future`` attribute that was mutable instance state shared by every caller. The previous design conflated "handle to await the sign-in result" with "flag that a sign-in is in progress"; a stale ``_authenticate`` coroutine reaching its tail could hit a future already resolved by a sibling and raise ``asyncio.exceptions.InvalidStateError``, killing the task and wedging the minion in a non-authenticated state until process restart. The new design also propagates unexpected exceptions (``OSError`` and others that previously escaped ``_authenticate`` as unhandled task exceptions) to every waiter instead of hanging them indefinitely, and cancels the sign-in task when the last waiter leaves so it does not hold its request channel open. [#70642](https://github.com/saltstack/salt/issues/70642)
+- Fix Raft dispatcher silently dropping peer replies when `opts["cluster_peers"]` drifts out of order with `self.pushers`. `build_peer_pushers` now keys the dispatcher's pusher table by each pusher's own `pull_host` (matching the robust `_start_raft_as_learner` path) so a duplicate `cluster_peers.append` on a join/discover from a statically-configured peer, or a `host:port` entry in config, no longer leaves a legitimate peer unkeyed and spamming `RaftDispatcher: no pusher for <peer>, dropping <tag> reply`. The matching append sites in `MasterPubServerChannel` also dedup before extending `self.cluster_peers`. [#70643](https://github.com/saltstack/salt/issues/70643)
+- Extend the stale-CONFIG short-circuit from `MembershipStateMachine.apply` to the three sibling Raft state machines (`RingConfigStateMachine`, `RingRegistryStateMachine`, `RoutingStateMachine`) which shared the same unconditional `self._version = index` pattern. A stale entry re-delivered via log truncation or recovery replay no longer silently overwrites ring policy, ring registry, or routing-table state. The existing `_version` field already round-trips through each SM's snapshot envelope, so the gate survives snapshot install. [#70645](https://github.com/saltstack/salt/issues/70645)
+- Ensure that test_suse cleans up repositories added during test execution. [#70655](https://github.com/saltstack/salt/issues/70655)
+- Fixed gitfs, git_pillar and winrepo failing to initialize pygit2 remotes with pygit2 1.21.0, which raises ``TypeError`` when adding a file to the repository config. [#70673](https://github.com/saltstack/salt/issues/70673)
+- The nightly stress test no longer counts the first 10 minutes of a run, when Master RSS is still ramping up, in its leak check. The shortest run is now 20 minutes. Fixes #70677. [#70677](https://github.com/saltstack/salt/issues/70677)
+- Avoid blocking the minion ioloop in SubprocessList.cleanup() by skipping join() on live subprocesses; prior behavior blocked up to ~10ms per live child in the 200ms periodic cleanup callback. [#70685](https://github.com/saltstack/salt/issues/70685)
+- Fix O(N) disk-space blow-up in minion resource-fanout queued payloads by stripping the parent resource_targets list and compressing a per-resource tgt list to a glob before enqueuing. [#70686](https://github.com/saltstack/salt/issues/70686)
+- Fix cascading roster rebuilds in MmapCache under concurrent register load via a monotonic roster_version header counter + an inode-aware roster wfd. Add MmapCache.put_many with batched flush — 70x bulk-insert speedup on single-process workloads. [#70704](https://github.com/saltstack/salt/issues/70704)
+- Widen VALID_OPTS types for ``cluster_pki_dir``, ``cluster_secret``, and ``cluster_pub_fingerprint`` to ``(type(None), str)`` to match their ``None`` defaults in ``DEFAULT_MASTER_OPTS``. [#70705](https://github.com/saltstack/salt/issues/70705)
+- DeltaProxy now finishes startup when a child is waiting for key acceptance and retries failed children in the background. [#70709](https://github.com/saltstack/salt/issues/70709)
+- Deliver targeted publications to DeltaProxy children over TCP and filtered ZeroMQ, including child topic subscriptions and multipart publication decoding. [#70711](https://github.com/saltstack/salt/issues/70711)
+- Fix AsyncPubChannel.connect() using the wrong default (4506 instead of 4505) in the publish_port fallback check, causing the pub channel to ignore the master-reported publish_port when the minion uses the default. [#70724](https://github.com/saltstack/salt/issues/70724)
+- Quiet the minion bootstrap race against a clustered master. When a clustered
+    master defers requests with the ``cluster_retry`` sentinel while its Raft node
+    catches up, the pillar fetch now logs at ``DEBUG`` (not ``ERROR``) and the
+    multi-master connect loop logs a single ``INFO`` retry notice (not an ``ERROR``
+    with traceback). The connect loop also resets ``_running`` after ``destroy()``
+    so the retry actually binds the master instead of tripping the misleading
+    "scheduled to stop" branch. [#70727](https://github.com/saltstack/salt/issues/70727)
+- Lower log level of three startup-path messages that fire during normal
+    cluster bringup so operators are not alerted on helpful behavior:
+    ``'master_type' set to 'failover' but 'retry_dns' is not 0`` drops from
+    CRITICAL to INFO, ``Master ip address changed from X to Y`` drops from
+    WARNING to INFO, and ``Peer key missing <path>`` drops from WARNING to
+    INFO. [#70728](https://github.com/saltstack/salt/issues/70728)
+- Suppress async cleanup races on salt-master/minion SIGTERM: no more
+    ``Task was destroyed but it is pending!`` for ``PubServer._drain_loop``
+    or ``ZeroMQSocketMonitor.consume``, and the Raft leader no longer
+    floods ERROR tracebacks for every peer that is going away during
+    ``docker compose down`` (now DEBUG-level, cached dead-peer client is
+    invalidated so the next heartbeat reconnects). [#70730](https://github.com/saltstack/salt/issues/70730)
+- Quiet cluster-bringup ``[ERROR]`` noise on non-pillar RPC paths. Follow-up
+    to #70727: the ``cluster_retry`` deadline-exceeded message from
+    ``_crypted_transfer`` is now detected by the same
+    ``_is_cluster_not_ready_message`` helper, and ``SyndicManager._connect_syndic``
+    demotes the "Error while bringing up syndic" ERROR to a single INFO retry
+    notice when the underlying ``AuthenticationError`` carries the
+    cluster-not-ready sentinel. Non-cluster errors keep the existing ERROR path. [#70735](https://github.com/saltstack/salt/issues/70735)
+- Demote six residual shutdown-time log sites from ERROR to DEBUG
+    (follow-up to PR #70733): ``RaftDispatcher._reply`` peer-unreachable;
+    ``tcp.RequestServer.close`` EBADF; ``zeromq.RequestServer.close``
+    IOLoop-already-closed; ``ZeroMQSocketMonitor.consume`` ENOTSOCK/ETERM/EINTR;
+    redundant "Master is unavailable (Connection Cancelled)" ERROR on the
+    receive-poll CancelledError path; and ``tcp.MessageClient._stream_return``
+    parse-exception while ``_closing``/``_closed`` is already set. Unexpected
+    exceptions on each of those paths continue to log at ERROR. [#70736](https://github.com/saltstack/salt/issues/70736)
+- Preserve tasks awaited by retained SyncWrapper workers between calls, preventing request queues from stopping during minion startup while continuing to reap unowned tasks. [#70740](https://github.com/saltstack/salt/issues/70740)
+- Fix cosmetic ``AuthenticationError`` traceback during cluster bootstrap: ``cluster/peer/join`` handler no longer broadcasts ``cluster/peer/join-notify`` to the newly-joining peer, which could not decrypt it until after the ``cluster/peer/join-reply`` installed the authoritative ``cluster_aes``. [#70747](https://github.com/saltstack/salt/issues/70747)
+- Keep strong references to minion/syndic fire-and-forget background tasks so
+    CPython's garbage collector does not destroy still-pending Tasks mid-``await``
+    and emit ``Task was destroyed but it is pending!``. Follow-up to the
+    SIGTERM-time cleanup in PR #70733. [#70748](https://github.com/saltstack/salt/issues/70748)
+- Fix cluster masters stuck behind ``cluster_retry`` after a restart from
+    persisted Raft state. ``Node.become_leader`` now appends a no-op barrier
+    entry in the new leader's term when the log carries uncommitted prior-term
+    entries, so the restored founding CONFIG can commit (Raft §5.4.2) and
+    ``cluster_ready`` fires on every voter. [#70754](https://github.com/saltstack/salt/issues/70754)
+- Isolate deltaproxy sub-proxy module globals so each controlled minion retains its own device connection state.
+    Keep proxy-module grains current after refresh and reload without resetting device connections or context. [#70760](https://github.com/saltstack/salt/issues/70760)
+- Fixed ini_manage to not write the INI file when no changes are made. [#70762](https://github.com/saltstack/salt/issues/70762)
+- Include the underlying ImportError in the message when pywin32 fails to load in `salt.utils.win_reg`, instead of only reporting that pywin32 is not installed [#70764](https://github.com/saltstack/salt/issues/70764)
+- Fixed gitfs, git_pillar and winrepo no longer pruning branches and tags deleted on the remote with pygit2 1.20.0 and newer, which left them as stale saltenvs for authenticated remotes. [#70767](https://github.com/saltstack/salt/issues/70767)
+- Fixed the TCP publish server closing TLS subscribers that do not present a client certificate when ``cert_reqs`` is not ``CERT_REQUIRED`` [#70771](https://github.com/saltstack/salt/issues/70771)
+- Stage ``localfs`` cache writes in a sibling ``.localfs_tmp/`` directory so concurrent ``cache.list`` calls never observe in-flight ``tempfile.mkstemp`` files in the bank directory.
+
+    Buffer cluster cache-replication events for peers that have not yet completed the discover/join handshake and replay them in FIFO order on handshake completion, so live writes landing during a peer's join window are delivered without relying solely on the join-time state-sync snapshot.
+
+    Invalidate every pending cluster cache-replication queue whenever the local ``cluster_aes`` is replaced -- on operator-triggered rotation and on initial install via ``cluster/peer/join-reply`` on a (re)joining master -- so stale pre-encrypted events are never replayed with a key the receiver cannot decrypt. [#70773](https://github.com/saltstack/salt/issues/70773)
+- Report package version changes from pip.installed upgrades even when pip initially reports the old version as already satisfied. [#70774](https://github.com/saltstack/salt/issues/70774)
+- Fix `network.connect` with `proto=udp` always reporting a failed connection. The payload used `strftime("%s")`, which Windows does not support, and was hashed and sent as `str` instead of bytes. [#70776](https://github.com/saltstack/salt/issues/70776)
+- Align the cluster-ready restart test with the Raft log persistence semantics introduced by #70755. [#70779](https://github.com/saltstack/salt/issues/70779)
+- Avoid full accepted-key discovery when caching standalone minion returns by passing the known returning minion ID to the job cache. [#70789](https://github.com/saltstack/salt/issues/70789)
+- Fixed `ssh_auth` test mode ignoring state `options` when checking keys from a source file. [#70792](https://github.com/saltstack/salt/issues/70792)
+- Fixed an `UnboundLocalError` in `file.replace` that hid the real error when creating the backup symlink failed. [#70797](https://github.com/saltstack/salt/issues/70797)
+- Fixed an `UnboundLocalError` in `salt.utils.aws.query` after all retries of a retryable AWS error were used. [#70798](https://github.com/saltstack/salt/issues/70798)
+- Fixed `restartcheck` reading a wrong kernel package name and version on Debian and Red Hat based systems. [#70799](https://github.com/saltstack/salt/issues/70799)
+- `salt-run manage.down <minion_id>` no longer deletes the keys of every down minion. `removekeys` now has to be a boolean (or "true"/"false"); any other value raises an error that points to `tgt`. [#70819](https://github.com/saltstack/salt/issues/70819)
+- Fixed `smbios.records` dropping the last field of every record. Also renamed loop variables that had the same name as the iterable they loop over in `saltutil`, `smbios`, the highstate outputter, `find` and `thin`. [#70823](https://github.com/saltstack/salt/issues/70823)
+- Wrote `*cmd` before the keyword arguments in the call to `_psql_cmd` in the postgres module. [#70824](https://github.com/saltstack/salt/issues/70824)
+- Passed `count` and `flags` to `re.sub` by keyword in the upstart module. Python 3.13 deprecates passing them by position. [#70825](https://github.com/saltstack/salt/issues/70825)
+- Renamed loop variables that had the name of an imported module in the test suite and the test download tool. [#70826](https://github.com/saltstack/salt/issues/70826)
+- Removed an `f` prefix from a string without placeholders in the SSH tunnel workflow script. [#70827](https://github.com/saltstack/salt/issues/70827)
+- Removed `else` clauses on loops without a `break` in `salt-cp` and a workflow script. [#70828](https://github.com/saltstack/salt/issues/70828)
+- Removed an unused `None` message from seven assert statements in the test suite. [#70829](https://github.com/saltstack/salt/issues/70829)
+- Fixed `salt.utils.win_pdh.get_all_counters` adding a counter without an instance for every counter of an object that has instances. [#70830](https://github.com/saltstack/salt/issues/70830)
+- Fix three-master bootstrap race on ``cluster.pem`` and ``cluster_aes``
+    by gating ``cluster/peer/join-reply`` installs through a receiver-side
+    bootstrap-vs-committed state machine with a configurable founder-wait
+    window.  The previous identity-based founder-only sender gate for
+    ``cluster_aes`` broke late-joiner propagation (a surviving non-founder
+    could no longer deliver the key to a new master after the founder
+    died); the new primitive preserves late-joiner reachability while
+    keeping bootstrap deterministic.  Sentinel files
+    ``cluster_pki_dir/.cluster_aes.committed`` and
+    ``cluster_pki_dir/.cluster_pem.committed`` persist the committed-state
+    marker with a SHA-256 fingerprint of the on-disk key; a sentinel-vs-disk
+    mismatch on startup (e.g. after an offline rotation) reverts the key
+    to BOOTSTRAP so the next arriving install can re-sync.  Operators can
+    force a BOOTSTRAP reopen by removing the relevant ``.committed``
+    sentinel.  New opt ``cluster_bootstrap_founder_wait_s`` (default 2.0s)
+    exposes the founder-wait window. [#70831](https://github.com/saltstack/salt/issues/70831)
+- Fixed a comparison of the type of the data with the string "bytes" in `PublicKey.encrypt`. The result does not change. [#70834](https://github.com/saltstack/salt/issues/70834)
+- Fixed `salt.utils.network.is_reachable_host` reporting every name as reachable when Python runs with `-O`. Also use `isinstance` or `is` for type checks in the code and the test suite. [#70835](https://github.com/saltstack/salt/issues/70835)
+- Removed duplicate imports and definitions in the test suite. [#70836](https://github.com/saltstack/salt/issues/70836)
+- Removed two `noqa` comments that did not suppress anything in the raft service tests. [#70840](https://github.com/saltstack/salt/issues/70840)
+- Compared a result with `is True` and `is False` in the solaris shadow tests. [#70842](https://github.com/saltstack/salt/issues/70842)
+- Removed unused exception variables from `except` clauses in `salt/utils`. [#70843](https://github.com/saltstack/salt/issues/70843)
+- Removed unused exception variables from `except` clauses in `salt/modules`. [#70844](https://github.com/saltstack/salt/issues/70844)
+- Removed unused exception variables from `except` clauses in `salt` outside `salt/utils` and `salt/modules`. [#70848](https://github.com/saltstack/salt/issues/70848)
+- Bumped relenv to 0.23.1, which updates krb5 to 1.22.3 (CVE fixes) and adds native Windows arm64 build support (0.23.0). [#70854](https://github.com/saltstack/salt/issues/70854)
+- Fixed ``AsyncAuth.authenticate()`` leaving the shared sign-in task half
+    cancelled when the caller that gave up was the last waiter. Cancelling the
+    task is cooperative, and a caller that stops its event loop as soon as it is
+    released could leave the task ``cancelling`` with its REQ socket still open;
+    the next ``gc.collect()`` then blocked forever in ``zmq_ctx_term()``,
+    freezing the minion. The last-waiter cancel path now closes the sign-in
+    task's request channel synchronously so the socket and zmq context are
+    released before the caller resumes. [#70857](https://github.com/saltstack/salt/issues/70857)
+- ``test.cross_test``, ``test.try_``, ``mine.send``, ``mine.update`` and
+    ``snapper.run`` now dispatch their caller-supplied function name via
+    the whitelist-gated loader (``__wire_salt__``) instead of the
+    unfiltered inner ``__salt__``.  ``whitelist_modules`` now applies to
+    the target function as well as to the dispatcher itself.  The
+    ``test.cross_test_safe`` wrapper added in #70795 is removed; its
+    behaviour is now the default on ``test.cross_test``. [#70860](https://github.com/saltstack/salt/issues/70860)
+- Removed test cases that were an exact copy of another case in the same `pytest.mark.parametrize`. [#70866](https://github.com/saltstack/salt/issues/70866)
+- Fixed `state.show_lowstate` raising `AssertionError` instead of returning the message when another state run is active. [#70867](https://github.com/saltstack/salt/issues/70867)
+- Wrote the `match=` patterns of `pytest.raises` in the tests as raw strings, or escaped them when they are plain text. [#70870](https://github.com/saltstack/salt/issues/70870)
+- Used `pytest.raises` instead of `try`/`except` with `assert` in the tests, so they fail when nothing is raised. [#70872](https://github.com/saltstack/salt/issues/70872)
+- Wrote `isinstance(x, A) or isinstance(x, B)` as `isinstance(x, (A, B))`. [#70874](https://github.com/saltstack/salt/issues/70874)
+- Used a plain `raise` instead of `raise exc` in `except` blocks, so the traceback has no extra entry. [#70875](https://github.com/saltstack/salt/issues/70875)
+- Fixed assertions and conditions that were always true in the tests and in `tests/committer_parser.py`. [#70878](https://github.com/saltstack/salt/issues/70878)
+- Made the check of the `state.show_top` result in two `salt-ssh` tests a real check, it was always true. [#70879](https://github.com/saltstack/salt/issues/70879)
+- Used the module logger instead of the root logger in `salt.utils.profile` and `salt.beacons.watchdog`, so the log records carry the module name. [#70880](https://github.com/saltstack/salt/issues/70880)
+- Fixed `salt.utils.virt.download_remote`, which raised `AttributeError` on every call because of a typo (`rease` instead of `read`). [#70883](https://github.com/saltstack/salt/issues/70883)
+- Gave the `os.environ.get()` calls that had a default which is not a string a string default. `SALT_PERFORMANCE_TEST_APPLIES` no longer makes the performance test fail with a `TypeError`. [#70889](https://github.com/saltstack/salt/issues/70889)
+- Downgraded the "Skipping req for other master" minion log line from ERROR to DEBUG. This path is reached by design in multi-master / failover / syndic topologies where a minion receives a request event for a master other than the one that originally dispatched the job, so logging it at ERROR drowned real errors in operator logs. [#70891](https://github.com/saltstack/salt/issues/70891)
+- Replaced the `Expand-Archive` calls in `pkg/windows/install_nsis.ps1` with a small `Expand-ZipFile` helper that invokes `System.IO.Compression.ZipFile.ExtractToDirectory` directly. Current GitHub Windows runner images ship a .NET bundle where `Expand-Archive` fails with "Cannot find an overload for 'ExtractToDirectory' and the argument count: '3'", breaking every Windows build job. [#70898](https://github.com/saltstack/salt/issues/70898)
+- Removed the unused parameter `tab_string` of the property `ListDictDiffer.changes_str2`. A property cannot take an argument, so it was always the default. The output is the same. [#70901](https://github.com/saltstack/salt/issues/70901)
+- Removed an unneeded `global` statement in `salt.utils.optsdict.safe_opts_copy`. The compiled code is the same. [#70902](https://github.com/saltstack/salt/issues/70902)
+- Used `logging.WARNING` instead of the undocumented alias `logging.WARN` in a grains unit test. Same value. [#70903](https://github.com/saltstack/salt/issues/70903)
+- Compared `sys.version_info` to a tuple instead of its single parts in `ssh_py_shim.py` and three tests. The result is the same for every existing Python version. [#70904](https://github.com/saltstack/salt/issues/70904)
+- Marked five reviewed Ruff findings with `noqa`: the FTP file source, a constant `blkid` command, Mako templates, the `preexec_fn` uses in `salt.utils.vt` and one SSH integration test, and a download without a timeout in the manual `ssh-debug` workflow. No code change. [#70907](https://github.com/saltstack/salt/issues/70907)
+- Remove a misplaced salt-cloud OpenNebula note from the top-level README that was bleeding into the project docs landing page via ``.. include:: ../../README.rst``. [#70924](https://github.com/saltstack/salt/issues/70924)
+- Fixed the test fixture `tmp_path_world_rw`: it called `pathlib.Path(basetemp=...)`, an argument `Path` does not have. Python 3.11 ignored it and used the current directory, Python 3.14 raises `TypeError`. [#70926](https://github.com/saltstack/salt/issues/70926)
+- Fixed `salt.utils.thin` to be able to create a thin client when bundled dependencies do not have `__init__.py` file. [#70931](https://github.com/saltstack/salt/issues/70931)
+- Bound the master-side ws publish paths with an optional timeout. `salt.transport.ws.PublishServer.publish` now accepts `timeout=` and raises `TimeoutError` instead of waiting forever if `StreamWriter.drain` wedges; `PublishServer.publish_payload` applies the same bound per-client and, on timeout, drops the stalled subscriber from `self.clients` (same remediation as `ConnectionResetError`) and continues the fan-out so one slow minion cannot stop publishes to every other minion. Mirrors the asyncio.wait + late-observe pattern from #70461 (TCP publisher) into the ws wire-transport seams. Defense-in-depth for `transport: ws` masters -- no known production incident, closes a correctness gap matching #70461. [#70938](https://github.com/saltstack/salt/issues/70938)
+- Fixed the cert_info beacon refusing to load on pyOpenSSL 25 and newer, which removed the legacy X509 extension API the beacon no longer needs. [#70957](https://github.com/saltstack/salt/issues/70957)
+- Fix Salt Resources targeting by ID, wildcard, and regular expression across transports. Honor managing minion qualifiers and exclusions in compound targets, and use registered Resource types when matching resource ID grains. Log duplicate Resource ID claims and allow only the registered owner to execute targeted jobs. [#70975](https://github.com/saltstack/salt/issues/70975)
+- Preserve the last registered Salt Resource inventory and cached grains when discovery fails, and continue registering healthy Resource types. [#70977](https://github.com/saltstack/salt/issues/70977)
+- Fixed the minion storing a master public key that fails ``master_finger`` before checking it, which left the minion unable to sign in to the correct master until ``minion_master.pub`` was deleted. ``master_finger`` and ``syndic_finger`` now match regardless of case, colons and surrounding whitespace. [#70981](https://github.com/saltstack/salt/issues/70981)
+- Fixed the TCP and WebSocket transports checking the master's TLS certificate against the resolved IP address instead of the configured ``master`` host name, and sending no SNI. The minion now connects to the resolved address but sends the configured master name as SNI and verifies the server certificate against that name. [#70982](https://github.com/saltstack/salt/issues/70982)
+- The WebSocket transport now sends the configured master hostname in the HTTP Host header while still connecting to the resolved master IP. [#70988](https://github.com/saltstack/salt/issues/70988)
+- Fixed `postgres.owner_to` so it writes its SQL script as text, skips system schemas, and on PostgreSQL 11 and newer reassigns functions, aggregates, and procedures with `prokind`. [#70990](https://github.com/saltstack/salt/issues/70990)
+- In a ``file.managed`` test run, skip building a diff when ``show_changes`` is false. The file is still reported as changed, with ``<show_changes=False>``, same as a real run. [#70996](https://github.com/saltstack/salt/issues/70996)
+- Fixed `event_return` in a master cluster storing every event once per master. Events forwarded from cluster peers carry `__peer_id` in their data, and the event returner now skips them. [#71010](https://github.com/saltstack/salt/issues/71010)
+- Fixed high salt-master CPU usage on large deployments: the localfs_key cache's `list` and `list_all` no longer resolve the real path of every key file. Key directories such as `pki_dir/minions` may now also be symlinks for these listings. [#71012](https://github.com/saltstack/salt/issues/71012)
+- Fixed worker pool routing of minion requests. The request routers only tried the master AES key, but protocol version 3 minions encrypt with their own session key, so every minion request went to the catchall pool. `RequestRouter` (ZeroMQ) and `PoolRoutingChannel` (TCP, WebSocket) now decrypt these requests with the minion's session key, read-only, and fall back to the catchall pool when no key is available. [#71020](https://github.com/saltstack/salt/issues/71020)
+- Fix the ws publish client reconnecting after the master closes the connection instead of spinning on a dead websocket. [#71024](https://github.com/saltstack/salt/issues/71024)
+- Fix ws RequestClient close from sync callers: drain the cleanup on the owning loop instead of raising "no running event loop" and leaking the websocket and aiohttp session. [#71025](https://github.com/saltstack/salt/issues/71025)
+- Fixed pkgrepo.managed and pkg.mod_repo on Debian/Ubuntu rewriting `arch+=` and `arch-=` options in other sources.list entries as `arch=`. [#71047](https://github.com/saltstack/salt/issues/71047)
+- Fixed a cluster master becoming unresponsive and refusing connections while several of its `cluster_peers` were unreachable. Every failed forward to a peer scheduled its own AES key re-announcement, so pending announcements multiplied every two seconds. Only one re-announcement is now pending at a time, and a failed forward resets only the pusher of the peer that failed. [#71049](https://github.com/saltstack/salt/issues/71049)
+- Allow Linux sysctl assignments to use slash-separated keys for interfaces with periods in their names. [#71060](https://github.com/saltstack/salt/issues/71060)
+- Fixed ``salt-call`` (and any ``SaltEvent`` consumer running on an external
+    io_loop) logging an unhandled ``Task exception was never retrieved`` error
+    when a fired event cannot be published to the local pull IPC socket, e.g. in
+    pull-only mode with no salt-minion daemon running. The task's done callback
+    now retrieves the outcome and logs the dropped event tag. Also fixed
+    ``_TCPPubServerPublisher.close()`` dropping a completed connect future
+    without reading its exception, which could report the same "exception was
+    never retrieved" error when the future was garbage-collected. [#71064](https://github.com/saltstack/salt/issues/71064)
+- Fixed `Cannot locate OpenSSL libcrypto` on Linux hosts without a system libcrypto or without `ldconfig`, such as minimal Debian images or Synology DSM. [#71076](https://github.com/saltstack/salt/issues/71076)
+- Fixed `salt-minion` (and `salt-master`/`salt-syndic`/`salt-api`) RPM installs failing in non-systemd contexts -- notably Photon OS POI (Photon Installer) stage-1 chroots that lack a live systemd runtime and `/usr/lib/systemd/systemd-sysv-install`. The spec's `%preun` / `%post` / `%postun` / `%posttrans` scriptlets called `systemctl` unconditionally, triggering systemd's SysV-compat lookup which aborted the RPM transaction. Every `systemctl` call in the four subpackage scriptlets is now wrapped in the canonical `[ -d /run/systemd/system ] && [ -x /bin/systemctl ]` guard (per Fedora/openSUSE packaging guidelines); the init.d scripts remain in the payload so non-systemd hosts still have an init to use. [#71137](https://github.com/saltstack/salt/issues/71137)
+- Fixed a race in the minion's ``__master_req_channel_payload`` handler where a master-disconnect landing during the return-dispatch window nulled ``req_channel`` mid-flight; the resulting ``AttributeError`` was logged and silently swallowed, leaving the originating request to hang until its own timeout. The handler now catches the error at the use site and fires an explicit ``channel_unavailable`` response on ``__master_req_channel_return/{request_id}`` so the caller terminates deterministically. [#71138](https://github.com/saltstack/salt/issues/71138)
+- Changed the exception handling when the lazy loader loads an optimized .pyc file with an optimization level not listed in Salt's configuration. Previously this raised an exception, now the file is skipped with a log message. [#71140](https://github.com/saltstack/salt/issues/71140)
+- Catch OSError when reading a plist file so that mac_utils does not crash the entire program. [#71144](https://github.com/saltstack/salt/issues/71144)
+- Bumped relenv to 0.24.5, which adds Python 3.15 support (3.15.0 - 3.15.3) alongside the existing 3.14.11 build and updates krb5 to 1.22.4. [#71148](https://github.com/saltstack/salt/issues/71148)
+- Skipped `test_pkg_removed_with_version_multiple` on Windows after the chocolatey community-repo dropped side-by-side install support for the 7zip 19.00.00.0 / 22.01.00.0 pair, which made the `install_7zip` fixture's second `/qn` install fail as a downgrade. Added a mocked unit-scope sister test to preserve coverage of the `pkg.removed` state's version-specific removal contract when multiple versions of a package are installed.
+
+    Fixed `tests/support/pkg.py::SaltPkgInstall.install_previous` not calling `update_process_path()` on macOS, which caused `shutil.which('salt-master')` to return `None` from the non-login shell GH Actions runs under, erroring the Test Package / macOS downgrade jobs with `FileNotFoundError: Salt CLI script 'salt-master' was not found in $PATH`. The `install()` and Windows `install_previous()` branches already call it. [#99999](https://github.com/saltstack/salt/issues/99999)
+
+# Added
+
+- Add ``win_password_never_expires``, ``win_disallow_change_password``, ``win_account_disabled``, ``win_unlock_account``, and ``win_expiration_date`` to the ``user.present`` state to expose Windows-only account options already supported by ``win_useradd.update`` [#38563](https://github.com/saltstack/salt/issues/38563)
+- Added ``pythonrelease`` and ``pythonrelease_info`` grains, which follow the
+    ``<foo>release`` / ``<foo>release_info`` convention already used by grains such
+    as ``osrelease`` / ``osrelease_info``. ``pythonrelease`` is the dotted version
+    string (for example ``3.11.0``) and ``pythonrelease_info`` is the equivalent
+    list. The existing list-valued ``pythonversion`` grain is unchanged. [#59594](https://github.com/saltstack/salt/issues/59594)
+- Add a Security and Threat Model document (``doc/security/threat-model.rst``) covering trust boundaries, the minion/master cryptographic channel, publisher ACL / eauth guarantees, pillar renderer secrets, external sources, filesystem trust, and the onedir dependency-patching boundary. [#62144](https://github.com/saltstack/salt/issues/62144)
+- Added a `mark_manual` option to `pkg.installed` (APT and DNF/DNF5), backed by new `pkg.get_mark` and `pkg.set_mark` execution functions, so already installed dependency packages can be marked as manually installed and survive `autoremove`. [#62441](https://github.com/saltstack/salt/issues/62441)
+- Documented a complete HAProxy reference configuration for running
+    multiple Salt masters behind a TCP load balancer, including the
+    trade-offs of round-robin balancing vs. sticky sessions and the
+    implications of ``transport: zeromq`` vs. ``transport: tcp`` on the
+    load-balancer choice. Companion unit test
+    ``tests/pytests/unit/test_haproxy_documented_config.py`` structurally
+    validates the documented HAProxy block (required frontends/backends,
+    ``mode tcp``, ``balance roundrobin``, publish-side timeout >=
+    ``publish_session``, and ensures the cluster-internal
+    ``cluster_pool_port`` is not exposed through the minion-facing
+    load balancer). [#64092](https://github.com/saltstack/salt/issues/64092)
+- Documented two reference master-cluster topologies in
+    ``doc/topics/tutorials/master-cluster-reference.rst``: a 2-node HA pair
+    (minimum cluster that survives the loss of one master) and a 3-node
+    production cluster (Raft majority survives a single peer outage). Both
+    walkthroughs use the 3008.0 ``cluster_isolated_filesystem`` mode and
+    include verified ``salt-master`` config files, port table, and
+    peer-to-peer ``cluster_pool_port`` separation. Companion functional
+    test ``tests/pytests/functional/test_cluster_topology_documented.py``
+    loads every documented config through ``salt.config.master_config`` to
+    keep the page from drifting from the loader. [#64941](https://github.com/saltstack/salt/issues/64941)
+- Added ``pkg.trust``, ``pkg.untrust``, ``pkg.is_trusted``, and ``pkg.list_trusted`` to ``salt.modules.mac_brew_pkg`` to manage Homebrew's trust list for non-official taps, formulae, casks and external commands. Added ``pkg.trusted`` and ``pkg.untrusted`` state functions to ``salt.states.pkg`` to enforce trust state declaratively on macOS. [#69496](https://github.com/saltstack/salt/issues/69496)
+- Added ``network.arp``, ``network.ip_neighs`` and ``network.ip_neighs6`` on Windows minions, backed by ``Get-NetNeighbor``. The functions take the same ``expand`` argument and follow the same deprecation cycle as their Unix counterparts, so ``network.arp`` behaves identically on every platform throughout the transition. [#69655](https://github.com/saltstack/salt/issues/69655)
+- Added opt-in ``minion_memory_headroom`` and ``minion_memory_max`` minion config options with cgroup v1 / v2 detection so the queue-admission memory check can be tuned on large hosts and cgroup-limited minions. Defaults preserve the existing 95%-of-system-RAM behavior. [#69884](https://github.com/saltstack/salt/issues/69884)
+- Added native Windows arm64 minion builds (onedir, NSIS and MSI). The mssql execution and state modules are unavailable on arm64 until pymssql publishes a win_arm64 wheel. [#70003](https://github.com/saltstack/salt/issues/70003)
+- Added an optional ``name`` argument to ``pkg.homebrew_prefix`` on macOS, so it can return the install location of a specific formula (via ``brew --prefix <name>``) in addition to the global Homebrew prefix. [#70068](https://github.com/saltstack/salt/issues/70068)
+- Added incremental Ruff checks for new correctness violations in pull requests targeting 3008 and later, without requiring cleanup of existing violations. [#70367](https://github.com/saltstack/salt/issues/70367)
+- Expand resources documentation with a scaling-characteristics section comparing resources to proxy and deltaproxy minions, and add forward-looking notes in the proxy minion and deltaproxy narrative docs flagging resources as the intended replacement. [#70686](https://github.com/saltstack/salt/issues/70686)
+- Added end-to-end tests covering the `whitelist_modules` two-loader dichotomy: SLS-authored `module.run: <mod>.<fun>` dispatch is wire-filtered, while shipped states' internal `__salt__` dispatch is not. [#70778](https://github.com/saltstack/salt/issues/70778)
+- ``whitelist_modules`` and ``whitelist_state_modules`` now accept
+    function-scoped entries of the form ``module.func`` in addition to the
+    existing bare ``module`` entries.  A dotted entry narrows the allowed
+    set to just the listed functions of that module; a bare entry still
+    allows every public function.  When both shapes appear for the same
+    module the dotted entries win -- ``[cmd, cmd.run]`` allows only
+    ``cmd.run``, so tightening an existing whitelist does not require
+    removing the broader bare entry. [#70793](https://github.com/saltstack/salt/issues/70793)
+- Added more Ruff checks for blocking calls in `async` functions, insecure XML parsers and cryptography, disabled certificate checks, and conditions that are always true or false. [#70822](https://github.com/saltstack/salt/issues/70822)
+- Added more Ruff checks for paramiko and `os.spawn*` calls, `Markup()` with built strings, `%` formatting in logging calls, ambiguous names, and three pytest patterns. [#70838](https://github.com/saltstack/salt/issues/70838)
+- Added Ruff checks for unescaped regular expressions in `match=`, `pytest.warns()` without `match`, assertions inside `except` blocks, duplicate `parametrize` cases and `assert False`. [#70865](https://github.com/saltstack/salt/issues/70865)
+- Ruff now selects all of its stable rules, and the ones that are not enabled yet are listed in `ignore` in `pyproject.toml`, in groups. The set of enabled rules does not change. [#70909](https://github.com/saltstack/salt/issues/70909)
+- Enabled 74 more Ruff rules (async, comprehensions, pathlib, pytest style, pycodestyle and others) that nothing in the code breaks today. Only new violations block a PR. [#70925](https://github.com/saltstack/salt/issues/70925)
+- Enabled 63 more Ruff rules (refurb, comprehensions, simplify, pathlib and others). They have 180 violations in the code today, and only new violations block a PR. [#70926](https://github.com/saltstack/salt/issues/70926)
+- Enabled 212 more Ruff rules (simplify, pytest style, return, bugbear, comprehensions, security, replacements with the same result such as datetime.UTC and OSError, rules for old ways of writing that nothing in the code uses, and others), and set the version that Ruff checks for to Python 3.14, with an older version for the files of the salt-ssh thin. The security rules for shell=True, pickle and written passwords, and the rule for a directory without __init__.py, are off for the tests only. 4030 violations of the rules are in the code today, and only new violations block a PR. [#70927](https://github.com/saltstack/salt/issues/70927)
+- Enabled 5 more Ruff rules (`B904`, `PLW2901`, `B007`, `RUF012`, `RET503`) that have 1974 violations in the code today, and grouped the rest of Wave 4 by reason. Only new violations block a PR. [#70928](https://github.com/saltstack/salt/issues/70928)
+- Common resource modules and state-engine integration for salt resources.
+    Operators can now run `state.apply`, `state.sls`, `state.highstate`,
+    `state.single`, `state.sls_id`, `grains.setval` / `grains.get` / etc.,
+    `test.*`, `sys.*`, and `saltutil.refresh_grains` directly against a salt
+    resource target. Common state modules under `salt/resources/states/`
+    (starting with `grains`) ship alongside common execution modules under
+    `salt/resources/modules/`. `salt.loader.resource_states()` layers
+    per-type overrides over common over stock salt states (first-seen-wins);
+    `resource_states_strict: True` reverts to deny-by-default. Resource
+    grains now propagate to `opts["grains"]` for every function dispatched
+    to a resource target, so Jinja, module virtualnames, and the state
+    render pipeline see resource-scoped grains. Resource-type enablement
+    honors both the `resource_types` minion opt and the keys of
+    `opts["pillar"][resource_pillar_key]` (pillar values are not read as
+    inventory; `discover()` remains the source of resource IDs). [#71029](https://github.com/saltstack/salt/issues/71029)
+- Add `salt/resources/modules/pillar.py` common execution module. `pillar.get` / `pillar.item` / `pillar.items` / `pillar.keys` / `pillar.raw` are now reachable from the resource execution loader so `salt['pillar.get'](…)` in an SLS applied against a resource target (`salt -T "T@<type>:<id>" state.apply …`) resolves against the managing minion's rendered pillar instead of raising `"no attribute 'pillar.get'"` at Jinja render time. [#71146](https://github.com/saltstack/salt/issues/71146)
+
+# Security
+
+- Upgraded urllib3 to 2.8.0 for Python 3.10 and newer, and aligned the urllib3 vendored in the packaged pip, including the copy virtualenv embeds to seed new virtualenvs, with the version Salt ships. Upgraded the packaged pip to 26.2.2. [#70349](https://github.com/saltstack/salt/issues/70349)
+- Bump pinned floors for aiohttp (3.14.4), cryptography (50.0.0), msgpack (1.2.3), opentelemetry-api/sdk/exporter-otlp (1.45.1), virtualenv (21.14.9), filelock (4.2.1 on py>=3.11), packaging (26.3), and requests (2.33.1 on py3.10) to clear open Dependabot security alerts. [#70629](https://github.com/saltstack/salt/issues/70629)
+- Add crypto-agility and post-quantum key exchange + signatures to the
+    master/minion auth protocol. Enables CNSA 2.0 compliance (NSA deadline
+    2027-01-01 for new national-security-system acquisitions).
+
+    New ``encryption_algorithm`` values (all opt-in):
+
+    - ``X25519-HKDF-SHA256`` -- authenticated ephemeral key agreement with
+      forward secrecy. Replaces RSA-OAEP session-key wrap with an
+      ECDH-derived AES-256-GCM session key. The master's ephemeral public
+      is signed under the long-term identity key for MITM resistance.
+    - ``X25519-MLKEM768-HKDF-SHA256`` -- post-quantum hybrid. Concatenates
+      the X25519 shared secret with an ML-KEM-768 encapsulated secret
+      before HKDF; a break in either primitive alone is survivable.
+    - ``MLKEM768-HKDF-SHA256`` -- pure post-quantum KEM. FIPS 203 approved
+      and included in the salt-bundled 3.5.8 FIPS provider; no X25519
+      component, so works in FIPS where standalone X25519 is blocked.
+    - ``MLKEM1024-HKDF-SHA384`` -- CNSA 2.0 KEX: Category-5 ML-KEM + SHA-384
+      derivation throughout. The NSA-mandated session-establishment
+      primitive for new NSS acquisitions after 2027.
+
+    New ``signing_algorithm`` values:
+
+    - ``PSS-SHA256/384/512`` -- RSA-PSS alongside the legacy PKCS1v15 path.
+    - ``Ed25519-NONE`` -- EdDSA (FIPS 186-5, available in 3.5.8 FIPS).
+    - ``MLDSA44-NONE`` / ``MLDSA65-NONE`` / ``MLDSA87-NONE`` -- FIPS 204
+      post-quantum signatures at NIST Categories 2 / 3 / 5. ``MLDSA87-NONE``
+      is the CNSA 2.0 signature mandate.
+
+    New ``key_type`` values:
+
+    - ``ed25519``, ``mldsa44``, ``mldsa65``, ``mldsa87`` long-term identity
+      keys alongside the existing ``rsa``. Non-RSA identities serialize as
+      PKCS8 PEM and require a KEX ``encryption_algorithm`` (the legacy
+      RSA-OAEP + X9.31 auth-reply digest sig paths are RSA-only).
+
+    Config-load validation rejects key-type / algorithm mismatches and
+    probes OpenSSL at startup for X25519, ML-KEM, and ML-DSA availability
+    at each selected security level, so misconfigurations surface
+    immediately instead of at first auth.
+
+    New ``symmetric_algorithm`` opt for the post-auth bulk cipher used by
+    ``Crypticle``. Default ``aes-192-cbc-hmac-sha256`` preserves pre-PR
+    byte-for-byte behavior (same key layout, same CBC + HMAC-SHA256
+    construction). Opt-in ``aes-256-gcm-sha384`` is the CNSA 2.0 bulk
+    primitive: AES-256-GCM AEAD, no separate HMAC, SHA-384 wherever a hash
+    enters the derivation. Must match on master and minion (key material
+    is sized differently per algorithm; mismatch surfaces as a clear
+    ``AuthenticationError`` at Crypticle construction).
+
+    CNSA 2.0 compliant configuration (requires salt-bundled OpenSSL
+    3.5.8 FIPS provider or later)::
+
+        fips_mode: True
+        key_type: mldsa87
+        signing_algorithm: MLDSA87-NONE
+        encryption_algorithm: MLKEM1024-HKDF-SHA384
+        symmetric_algorithm: aes-256-gcm-sha384
+
+    All additions are opt-in; the stable OAEP-SHA1 / PKCS1v15-SHA1 / RSA
+    defaults are unchanged on 3008.x. Mixed fleets degrade gracefully:
+    new algorithms succeed only when both peers understand them. [#71035](https://github.com/saltstack/salt/issues/71035)
+
+
 * Mon Oct 26 2026 Salt Project <saltproject.pdl@broadcom.com> - 3008.6
 
 # Fixed
