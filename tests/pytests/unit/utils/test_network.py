@@ -1024,6 +1024,27 @@ def test_mac_str_to_bytes_exceptions(mac_addr):
         network.mac_str_to_bytes(mac_addr)
 
 
+@pytest.mark.parametrize(
+    "mac,expected",
+    (
+        # universally administered: U/L bit 0 -> 1
+        ("00:16:3e:01:02:03", "0216:3eff:fe01:0203"),
+        # locally administered (KVM, Docker): U/L bit 1 -> 0
+        ("52:54:00:12:34:56", "5054:00ff:fe12:3456"),
+        ("02-42-AC-11-00-02", "0042:acff:fe11:0002"),
+    ),
+)
+def test_mac2eui64(mac, expected):
+    assert network.mac2eui64(mac) == expected
+
+
+def test_mac2eui64_with_prefix():
+    assert (
+        network.mac2eui64("52:54:00:12:34:56", prefix="fe80::/64")
+        == "fe80::5054:ff:fe12:3456/64"
+    )
+
+
 def test_mac_str_to_bytes():
     assert network.mac_str_to_bytes("100806040200") == b"\x10\x08\x06\x04\x02\x00"
     assert network.mac_str_to_bytes("f8e7d6c5b4a3") == b"\xf8\xe7\xd6\xc5\xb4\xa3"
