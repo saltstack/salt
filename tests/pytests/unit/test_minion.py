@@ -410,6 +410,107 @@ async def test_send_req_async_main_raises_when_req_channel_none(minion_opts):
             minion.destroy()
 
 
+async def test_send_req_async_main_raises_when_channel_closed(minion_opts):
+    """
+    Sibling of ``..._when_req_channel_none`` for the ``_closing=True but
+    reference live`` sub-state of the master-reconnect race.  Here
+    ``req_channel`` has not yet been nulled, but the underlying
+    ``RequestClient`` has been ``close_async``'d, so ``.send`` dispatches
+    past the attribute lookup and lands in ``RequestClient.connect`` at
+    ``salt/transport/zeromq.py:2197`` which raises
+    ``SaltClientError("RequestClient is closed; construct a new one to
+    reconnect.")``.  Pre-fix behaviour: that exception propagated past
+    ``_send_req_async_main``'s single ``except AttributeError`` arm and
+    up to ``MinionManager.handle_event``'s broad-except, surfacing as
+    the ``[ERROR] Error dispatching event. RequestClient is closed...``
+    line observed on minion-2 in CI run 50260302930.  Post-fix: converted
+    to ``SaltReqTimeoutError`` for the same reason as the
+    ``AttributeError`` arm -- callers already handle it.
+    """
+    minion_opts["random_startup_delay"] = 0
+    minion_opts["return_retry_tries"] = 1
+    minion_opts["grains"] = {}
+    with patch("salt.loader.grains"):
+        minion = salt.minion.Minion(minion_opts)
+        try:
+            closed_channel = MagicMock()
+            closed_channel.send = AsyncMock(
+                side_effect=SaltClientError(
+                    "RequestClient is closed; construct a new one to reconnect."
+                )
+            )
+            minion.req_channel = closed_channel
+            with pytest.raises(
+                SaltReqTimeoutError, match="master reconnect in progress"
+            ):
+                await minion._send_req_async_main({"load": "value"}, timeout=1)
+        finally:
+            minion.destroy()
+
+
+async def test_master_req_channel_payload_fires_error_when_channel_closed(
+    minion_opts,
+):
+    """
+    Sibling of
+    ``test_master_req_channel_payload_fires_error_when_channel_none``
+    for the ``_closing=True but reference live`` sub-state: the handler
+    snapshots a channel whose ``.send`` raises ``SaltClientError`` from
+    inside ``RequestClient.connect``.  Pre-fix the handler's narrow
+    ``except SaltReqTimeoutError`` did not catch that, so the
+    exception propagated up to ``MinionManager.handle_event``'s
+    broad-except (minion-2's CI log signature in run 50260302930) and
+    the ``__master_req_channel_return/<request_id>`` event never fired.
+    Post-fix the handler also catches ``SaltClientError`` and fires the
+    same ``channel_unavailable`` error event the ``None``-window path
+    fires, so the worker's ``_send_req_sync`` surfaces a real
+    ``SaltReqTimeoutError`` instead of hanging on the never-fired
+    return event.
+    """
+    minion_opts["master"] = "master1"
+    minion = salt.minion.Minion(
+        minion_opts, io_loop=MagicMock(spec=asyncio.AbstractEventLoop)
+    )
+    minion.ready = True
+    closed_channel = MagicMock()
+    closed_channel.send = AsyncMock(
+        side_effect=SaltClientError(
+            "RequestClient is closed; construct a new one to reconnect."
+        )
+    )
+    minion.req_channel = closed_channel
+
+    fired = []
+
+    class _CapturingEvent:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        async def fire_event_async(self, data, tag):
+            fired.append((tag, data))
+
+    request_id = "req-closed-channel-abc"
+    tag = f"__master_req_channel_payload/{request_id}/master1"
+    package = salt.utils.event.SaltEvent.pack(
+        tag, {"cmd": "_return", "ret": "irrelevant"}
+    )
+
+    try:
+        with patch("salt.utils.event.get_event", return_value=_CapturingEvent()):
+            await minion.handle_event(package)
+    finally:
+        minion.destroy()
+
+    assert fired, "Expected __master_req_channel_return event to be fired"
+    event_tag, event_data = fired[0]
+    assert event_tag == f"__master_req_channel_return/{request_id}"
+    assert event_data["ret"] is None
+    assert event_data["error"] == "channel_unavailable"
+
+
 async def test_mine_send_tries(minion_opts):
     channel_enter = MagicMock()
     channel_enter.send = AsyncMock(side_effect=lambda load, timeout, tries: tries)

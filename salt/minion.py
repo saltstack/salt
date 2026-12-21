@@ -2927,6 +2927,25 @@ class Minion(MinionBase):
             raise SaltReqTimeoutError(
                 f"req_channel unavailable (master reconnect in progress): {exc}"
             ) from exc
+        except salt.exceptions.SaltClientError as exc:
+            # Sibling of the ``AttributeError`` branch above: a channel
+            # that was ``close_async``'d but not yet nulled still has a
+            # live reference, so ``.send`` dispatches past the attribute
+            # lookup and lands in ``RequestClient.connect`` at
+            # ``salt/transport/zeromq.py:2197`` which raises
+            # ``SaltClientError("RequestClient is closed; construct a new
+            # one to reconnect.")``.  Convert to ``SaltReqTimeoutError``
+            # for the same reason as the ``AttributeError`` arm --
+            # callers (``_fire_master_main`` / ``_return_pub_main`` /
+            # resource-chunk registration) already handle it and the
+            # distinction between "channel gone" and "channel closed but
+            # not yet replaced" is uninteresting to the caller; the
+            # reconnect loop will replace the channel either way.  See
+            # minion-2 in ``dwoz/salt`` actions run 50260302930 for the
+            # pre-fix broad-except signature this closes.
+            raise SaltReqTimeoutError(
+                f"req_channel unavailable (master reconnect in progress): {exc}"
+            ) from exc
 
     def _fire_master_prepare(
         self, data, tag, events, pretag, include_startup_grains=False
@@ -5437,6 +5456,44 @@ class Minion(MinionBase):
                         except Exception as exc:  # pylint: disable=broad-except
                             log.error(
                                 "Error firing master request timeout event: %s", exc
+                            )
+                    return
+                except salt.exceptions.SaltClientError as exc:
+                    # ``RequestClient.connect`` at
+                    # ``salt/transport/zeromq.py:2197`` raises
+                    # ``SaltClientError("RequestClient is closed; construct
+                    # a new one to reconnect.")`` when the channel was
+                    # ``close_async``'d but ``req_channel`` has not yet
+                    # been nulled by ``_handle_tag_master_disconnected``.
+                    # The snapshot-and-None check above closes the
+                    # ``None`` window; this arm closes the sibling
+                    # ``_closing=True but reference live`` window so the
+                    # exception does not propagate to
+                    # ``MinionManager.handle_event``'s broad-except and
+                    # leave the worker's ``_send_req_sync`` hanging on
+                    # the never-fired return event.  Fire the same
+                    # ``channel_unavailable`` response the ``None``-window
+                    # path fires -- the worker does not care which
+                    # specific sub-state of master-reconnect-in-progress
+                    # it hit, only that the channel cannot deliver.
+                    log.warning(
+                        "req_channel unavailable (%s); returning "
+                        "channel_unavailable for request id=%s",
+                        exc,
+                        request_id,
+                    )
+                    with salt.utils.event.get_event(
+                        "minion", opts=self.opts, listen=False, io_loop=self.io_loop
+                    ) as event:
+                        try:
+                            await event.fire_event_async(
+                                {"ret": None, "error": "channel_unavailable"},
+                                f"__master_req_channel_return/{request_id}",
+                            )
+                        except Exception as inner:  # pylint: disable=broad-except
+                            log.error(
+                                "Error firing master request channel-unavailable event: %s",
+                                inner,
                             )
                     return
                 with salt.utils.event.get_event(
