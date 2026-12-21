@@ -1,15 +1,22 @@
 import socketserver
+import ssl
 import threading
 import urllib
 from http.server import BaseHTTPRequestHandler
 
 import pytest
 import requests
+from pytest_httpserver import HTTPServer
 from pytestshellutils.utils import ports
 from werkzeug.wrappers import Response  # pylint: disable=3rd-party-module-not-gated
 
 import salt.utils.http as http
 from tests.support.mock import MagicMock, patch
+
+try:
+    import trustme
+except ImportError:
+    trustme = None
 
 
 def test_requests_session_verify_ssl_false(ssl_webserver, integration_files_dir):
@@ -505,3 +512,142 @@ def test_requests_post_content_type(httpserver):
         assert sess.headers["Content-Type"] == "application/x-www-form-urlencoded"
         assert "Content-Length" in sess.headers
         assert sess.headers["Content-Length"] == "12"
+
+
+@pytest.fixture(scope="module")
+def https_ca():
+    if trustme is None:
+        pytest.skip("The 'trustme' library is not installed")
+    return trustme.CA()
+
+
+@pytest.fixture(scope="module")
+def https_ca_bundle(https_ca, tmp_path_factory):
+    path = tmp_path_factory.mktemp("https-ca") / "ca.pem"
+    https_ca.cert_pem.write_to_path(str(path))
+    return str(path)
+
+
+@pytest.fixture
+def https_server(https_ca):
+    """
+    Return a function that starts an https server on 127.0.0.1, with a
+    certificate that is valid for ``cert_host``.
+    """
+    servers = []
+
+    def _start(cert_host="127.0.0.1", require_client_cert=False):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        https_ca.issue_cert(cert_host).configure_cert(context)
+        if require_client_cert:
+            https_ca.configure_trust(context)
+            context.verify_mode = ssl.CERT_REQUIRED
+        server = HTTPServer(host="127.0.0.1", port=0, ssl_context=context)
+        server.expect_request("/secure").respond_with_data("secure body")
+        server.start()
+        servers.append(server)
+        return server.url_for("/secure")
+
+    yield _start
+    for server in servers:
+        server.stop()
+
+
+def test_query_urllib2_https(https_server, https_ca_bundle, minion_opts):
+    """
+    The urllib2 backend can query an https URL and verifies it with ca_bundle
+    """
+    ret = http.query(
+        https_server(),
+        backend="urllib2",
+        opts=minion_opts,
+        ca_bundle=https_ca_bundle,
+        status=True,
+    )
+    assert "error" not in ret
+    assert ret["body"] == "secure body"
+    assert ret["status"] == 200
+
+
+def test_query_urllib2_https_hostname_mismatch(
+    https_server, https_ca_bundle, minion_opts
+):
+    """
+    A trusted certificate that was issued for another host is rejected
+    """
+    ret = http.query(
+        https_server(cert_host="other.example.com"),
+        backend="urllib2",
+        opts=minion_opts,
+        ca_bundle=https_ca_bundle,
+    )
+    assert "The certificate was invalid" in ret["error"]
+    assert "body" not in ret
+
+
+def test_query_urllib2_https_untrusted_ca(https_server, tmp_path, minion_opts):
+    """
+    A certificate that was not signed by a CA in ca_bundle is rejected
+    """
+    other_ca_bundle = tmp_path / "other-ca.pem"
+    trustme.CA().cert_pem.write_to_path(str(other_ca_bundle))
+    ret = http.query(
+        https_server(),
+        backend="urllib2",
+        opts=minion_opts,
+        ca_bundle=str(other_ca_bundle),
+    )
+    assert "The certificate was invalid" in ret["error"]
+    assert "body" not in ret
+
+
+def test_query_urllib2_https_verify_ssl_false(https_server, tmp_path, minion_opts):
+    """
+    verify_ssl=False skips both the CA check and the host name check
+    """
+    other_ca_bundle = tmp_path / "other-ca.pem"
+    trustme.CA().cert_pem.write_to_path(str(other_ca_bundle))
+    ret = http.query(
+        https_server(cert_host="other.example.com"),
+        backend="urllib2",
+        opts=minion_opts,
+        ca_bundle=str(other_ca_bundle),
+        verify_ssl=False,
+    )
+    assert "error" not in ret
+    assert ret["body"] == "secure body"
+
+
+@pytest.mark.parametrize("verify_ssl", [True, False])
+@pytest.mark.parametrize("cert_type", [str, list])
+def test_query_urllib2_https_client_cert(
+    https_server,
+    https_ca,
+    https_ca_bundle,
+    tmp_path,
+    minion_opts,
+    cert_type,
+    verify_ssl,
+):
+    """
+    The client certificate is sent, both as a single file with the certificate
+    and the key, and as a list with a file for each
+    """
+    client = https_ca.issue_cert("client.example.com")
+    if cert_type is str:
+        cert = str(tmp_path / "client.pem")
+        client.private_key_and_cert_chain_pem.write_to_path(cert)
+    else:
+        cert = [str(tmp_path / "client.crt"), str(tmp_path / "client.key")]
+        client.cert_chain_pems[0].write_to_path(cert[0])
+        client.private_key_pem.write_to_path(cert[1])
+    ret = http.query(
+        https_server(require_client_cert=True),
+        backend="urllib2",
+        opts=minion_opts,
+        ca_bundle=https_ca_bundle,
+        verify_ssl=verify_ssl,
+        cert=cert,
+    )
+    assert "error" not in ret
+    assert ret["body"] == "secure body"
