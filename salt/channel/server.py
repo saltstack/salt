@@ -4418,11 +4418,18 @@ class MasterPubServerChannel:
                     hashlib.sha256(aes).hexdigest()
                 )
                 if is_kex:
+                    # Receiver's ``_cluster_peer_context`` strips any
+                    # ``_master`` suffix from its own id before using it
+                    # as the HKDF context; mirror that here so an
+                    # operator who put a suffixed name in
+                    # ``cluster_peers`` doesn't trigger a silent
+                    # AEAD-tag mismatch. Matches the normalization in
+                    # :meth:`_cluster_encrypt_for_peer`.
                     wrapped = salt.crypt.kem_wrap(
                         peer_wrap_path.read_bytes(),
                         algo,
                         aes,
-                        context=peer.encode(),
+                        context=str(peer).removesuffix("_master").encode(),
                     )
                 else:
                     pub = salt.crypt.PublicKey.from_file(peer_pub)

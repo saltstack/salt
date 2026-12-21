@@ -386,11 +386,15 @@ class SMaster:
                     continue
                 try:
                     wrap_pub_bytes = peer_pub_path.read_bytes()
+                    # Normalize to the bare name the receiver's
+                    # ``_cluster_peer_context`` uses so an operator who
+                    # put a ``_master``-suffixed name in cluster_peers
+                    # doesn't cause silent AEAD-tag mismatch.
                     peers[peer] = salt.crypt.kem_wrap(
                         wrap_pub_bytes,
                         algorithm,
                         new_key,
-                        context=peer.encode(),
+                        context=str(peer).removesuffix("_master").encode(),
                     )
                 except Exception:  # pylint: disable=broad-except
                     log.exception(
@@ -4587,11 +4591,29 @@ class AuthFuncs(TransportMethods):
         _sym_algo = self.opts.get(
             "symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256
         )
+        # AES key size for the Crypticle under the legacy CBC path (the
+        # only value the pre-PR code ever used); ignored for the GCM
+        # opt-in which has a fixed 32-byte key. NOT ``opts["keysize"]``,
+        # which is the master RSA key size (PR #71035 F6 keysize bug).
+        _session_key_bits = 192
+        # Regenerate when the file is missing, older than publish_session,
+        # OR when the persisted key doesn't match the current symmetric
+        # algorithm's expected byte length. Matches the two parallel
+        # session_key sites in salt/channel/server.py.
+        needs_rewrite = False
         try:
             if now - path.stat().st_mtime > self.opts["publish_session"]:
-                salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
+                needs_rewrite = True
+            elif not salt.crypt.Crypticle.key_matches_algorithm(
+                salt.crypt.Crypticle.read_key(path), _session_key_bits, _sym_algo
+            ):
+                needs_rewrite = True
         except FileNotFoundError:
-            salt.crypt.Crypticle.write_key(path, symmetric_algorithm=_sym_algo)
+            needs_rewrite = True
+        if needs_rewrite:
+            salt.crypt.Crypticle.write_key(
+                path, key_size=_session_key_bits, symmetric_algorithm=_sym_algo
+            )
 
         entry = (
             path.stat().st_mtime,

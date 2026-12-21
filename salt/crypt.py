@@ -1897,7 +1897,9 @@ class MasterKeys(dict):
                         f"cluster_wrap.pub at {pub_path} does not match the "
                         f"public key derived from cluster_wrap.priv. One of "
                         f"the files has been tampered with or truncated. "
-                        f"Refusing to start."
+                        f"Refusing to start. If this is a partial restore "
+                        f"from backup, delete {pub_path} and restart; the "
+                        f"master will regenerate it from the priv seed."
                     )
             else:
                 # Priv exists without a pub (crash between the two writes
@@ -3335,6 +3337,12 @@ class AsyncAuth:
         except AuthenticationError:
             log.critical("KEX master-ephemeral signature failed")
             return _fail("sig_failed")
+        except KeyError as exc:
+            log.critical("KEX reply missing required field: %s", exc)
+            return _fail("malformed_reply")
+        except UnsupportedAlgorithm as exc:
+            log.critical("KEX reply used an unsupported algorithm: %s", exc)
+            return _fail("unsupported_algo")
         except Exception as exc:  # pylint: disable=broad-except
             log.critical("KEX AEAD unwrap failed: %s", exc)
             return _fail("aead_unwrap_failed")
