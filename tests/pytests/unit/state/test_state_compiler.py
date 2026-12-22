@@ -2,6 +2,7 @@
 :codeauthor: Nicole Thomas <nicole@saltstack.com>
 """
 
+import copy
 import logging
 from typing import Any
 
@@ -670,6 +671,88 @@ def test_verify_onlyif_parse_slots(tmp_path, minion_opts):
         state_obj = salt.state.State(minion_opts)
         return_result = state_obj._run_check_onlyif(low_data, "")
         assert expected_result == return_result
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"fun": "test.echo", "text": "yes"},
+        {"fun": "test.echo", "args": ["yes"]},
+        {"fun": "test.arg", "key": "yes", "get_return": "kwargs:key"},
+        {"fun": "test.echo", "text": "__slot__:salt:test.echo(yes)"},
+        {"fun": "test.echo", "args": ["__slot__:salt:test.echo(yes)"]},
+        {"fun": "test.arg", "values": ["__slot__:salt:test.echo(yes)"]},
+        {"fun": "test.arg", "nested": {"key": "__slot__:salt:test.echo(yes)"}},
+    ],
+)
+@pytest.mark.parametrize("requisite", ["onlyif", "unless"])
+def test_run_check_twice(minion_opts, requisite, entry):
+    """
+    A state can be checked more than once in a run, for example because of
+    prereq, listen or retry. The check must not change the low chunk.
+    See issue #65283.
+    """
+    low = {
+        "state": "test",
+        "name": "foo",
+        "__sls__": "test",
+        "__env__": "base",
+        "__id__": "foo",
+        requisite: [copy.deepcopy(entry)],
+        "order": 10000,
+        "fun": "nop",
+    }
+    with patch("salt.state.State._gather_pillar"):
+        state_obj = salt.state.State(minion_opts)
+        first = state_obj._run_check(low)
+        assert first["comment"] == [f"{requisite} condition is true"]
+        assert low[requisite] == [entry]
+        assert state_obj._run_check(low) == first
+
+
+@pytest.mark.parametrize("requisite", ["onlyif", "unless"])
+def test_run_check_ignores_earlier_retcode(minion_opts, requisite):
+    """
+    The retcode of an earlier command must not decide the result of a ``fun``
+    entry that does not set a retcode itself.
+    """
+    low = {
+        "state": "test",
+        "name": "foo",
+        "__sls__": "test",
+        "__env__": "base",
+        "__id__": "foo",
+        requisite: [{"fun": "test.true"}],
+        "order": 10000,
+        "fun": "nop",
+    }
+    with patch("salt.state.State._gather_pillar"):
+        state_obj = salt.state.State(minion_opts)
+        state_obj.functions["test.retcode"](1)
+        ret = state_obj._run_check(low)
+        assert ret["comment"] == [f"{requisite} condition is true"]
+
+
+def test_run_check_uses_retcode_of_slot(minion_opts):
+    """
+    A retcode that is set by a slot of the entry still decides the result.
+    """
+    low = {
+        "state": "test",
+        "name": "foo",
+        "__sls__": "test",
+        "__env__": "base",
+        "__id__": "foo",
+        "onlyif": [
+            {"fun": "test.arg", "key": "__slot__:salt:test.retcode(1)"},
+        ],
+        "order": 10000,
+        "fun": "nop",
+    }
+    with patch("salt.state.State._gather_pillar"):
+        state_obj = salt.state.State(minion_opts)
+        ret = state_obj._run_check(low)
+        assert ret["comment"] == ["onlyif condition is false"]
 
 
 def test_verify_onlyif_list_cmd(minion_opts):

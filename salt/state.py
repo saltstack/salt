@@ -1257,11 +1257,19 @@ class State:
 
     def _run_check_function(self, entry):
         """Format slot args and run unless/onlyif function."""
+        # The same entry is checked again for prereq, listen and retry
+        entry = copy.deepcopy(entry)
         fun = entry.pop("fun")
         args = entry.pop("args") if "args" in entry else []
+        get_return = entry.pop("get_return", None)
         cdata = {"args": args, "kwargs": entry}
+        # Do not mistake the retcode of an earlier command for one of this entry
+        self.state_con.pop("retcode", None)
         self.format_slots(cdata)
-        return self.functions[fun](*cdata["args"], **cdata["kwargs"])
+        result = self.functions[fun](*cdata["args"], **cdata["kwargs"])
+        if get_return:
+            result = salt.utils.data.traverse_dict_and_list(result, get_return)
+        return result
 
     def _run_check_onlyif(self, low: LowChunk, cmd_opts) -> dict[str, Any]:
         """
@@ -1311,10 +1319,7 @@ class State:
                     log.warning(ret["comment"])
                     return ret
 
-                get_return = entry.pop("get_return", None)
                 result = self._run_check_function(entry)
-                if get_return:
-                    result = salt.utils.data.traverse_dict_and_list(result, get_return)
                 if self.state_con.get("retcode", 0):
                     if not _check_cmd(self.state_con["retcode"]):
                         return ret
@@ -1389,10 +1394,7 @@ class State:
                     log.warning(ret["comment"])
                     return ret
 
-                get_return = entry.pop("get_return", None)
                 result = self._run_check_function(entry)
-                if get_return:
-                    result = salt.utils.data.traverse_dict_and_list(result, get_return)
                 if self.state_con.get("retcode", 0):
                     if _check_cmd(self.state_con["retcode"]):
                         return ret
