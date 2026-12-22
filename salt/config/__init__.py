@@ -140,6 +140,9 @@ VALID_OPTS = immutabletypes.freeze(
         # The fingerprint of the master key may be specified to increase security. Generate
         # a master fingerprint with `salt-key -F master`
         "master_finger": str,
+        # SSDP master discovery is unauthenticated; without master_finger set, discovery
+        # will refuse to run unless this is explicitly set to True.
+        "discovery_insecure_auth": bool,
         # Deprecated in 2019.2.0. Use 'random_master' instead.
         # Do not remove! Keep as an alias for usability.
         "master_shuffle": bool,
@@ -665,6 +668,7 @@ VALID_OPTS = immutabletypes.freeze(
         "event_return_blacklist": list,
         # default match type for filtering events tags: startswith, endswith, find, regex, fnmatch
         "event_match_type": str,
+        "event_publish_timeout": (int, float),
         # This pidfile to write out to when a daemon starts
         "pidfile": str,
         # Used with the SECO range master tops system
@@ -845,9 +849,8 @@ VALID_OPTS = immutabletypes.freeze(
         "pillar_source_merging_strategy": str,
         # Recursively merge lists by aggregating them instead of replacing them.
         "pillar_merge_lists": bool,
-        # When False, changes pillar.items()'s default (when the caller
-        # doesn't pass unmask=) to return unmasked pillar values. Does not
-        # affect pillar.get/item/raw/ext, no_log states, or general output.
+        # Feature flag: redact the pillar values from log output.
+        # Does not affect pillar function results or job returns.
         "pillar_mask_output": bool,
         # If True, values from included pillar SLS targets will override
         "pillar_includes_override_sls": bool,
@@ -896,6 +899,9 @@ VALID_OPTS = immutabletypes.freeze(
         # Subsystem to use to maintain eauth tokens. By default, tokens are stored on the local
         # filesystem
         "eauth_tokens": str,
+        # Restore pre-CVE-2026-41865 behavior: any valid, non-expired eauth token may access the
+        # salt-api event stream, regardless of '@events' ACL. Insecure; secure by default.
+        "events_insecure_auth": bool,
         # The number of open files a daemon is allowed to have open. Frequently needs to be increased
         # higher than the system default in order to account for the way zeromq consumes file handles.
         "max_open_files": int,
@@ -1142,6 +1148,11 @@ VALID_OPTS = immutabletypes.freeze(
         "minion_jid_queue_hwm": int,
         # Minion data cache driver (one of salt.cache.* modules)
         "cache": str,
+        # Master-only: allow the cache runner (runner.cache.*) to access the
+        # minions/minions_pre/minions_rejected/minions_denied banks, which
+        # are blocked by default since they hold grains/pillar/mine data for
+        # every minion.
+        "cache_runner_allow_minions_bank": bool,
         # Enables a fast in-memory cache booster and sets the expiration time.
         "memcache_expire_seconds": int,
         # Set a memcache limit in items (bank + key) per cache storage (driver + driver_opts).
@@ -1286,6 +1297,16 @@ VALID_OPTS = immutabletypes.freeze(
         "publish_signing_algorithm": str,
         # RSA encryption used for cluster peer-to-peer messages
         "cluster_encryption_algorithm": str,
+        # Long-term identity key family: "rsa" (default, 3008.x stable) or
+        # "ed25519" (opt-in). Must match on master and minion. Changing this
+        # on an already-deployed master requires regenerating keys and
+        # redistributing master.pub to all minions.
+        "key_type": str,
+        # Bulk cipher used by Crypticle for post-auth message encryption.
+        # Default "aes-192-cbc-hmac-sha256" preserves pre-PR byte layout.
+        # "aes-256-gcm-sha384" is the CNSA 2.0 opt-in. Must match on master
+        # and minion -- the key material is sized differently per algorithm.
+        "symmetric_algorithm": str,
         # the cache driver to be used to manage keys for both minion and master
         "keys.cache_driver": (type(None), str),
         "request_server_ttl": int,
@@ -1360,7 +1381,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "pillar_opts": False,
         "pillar_source_merging_strategy": "smart",
         "pillar_merge_lists": False,
-        "pillar_mask_output": True,
+        "pillar_mask_output": False,
         "pillar_includes_override_sls": False,
         # ``pillar_cache``, ``pillar_cache_ttl``, ``pillar_cache_backend``,
         # ``gpg_cache``, ``gpg_cache_ttl`` and ``gpg_cache_backend``
@@ -1625,6 +1646,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "extmod_blacklist": {},
         "minion_sign_messages": False,
         "discovery": False,
+        "discovery_insecure_auth": False,
         "schedule": {},
         "ssh_merge_pillar": True,
         "disabled_requisites": [],
@@ -1640,6 +1662,8 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "features": {},
         "encryption_algorithm": "OAEP-SHA1",
         "signing_algorithm": "PKCS1v15-SHA1",
+        "key_type": "rsa",
+        "symmetric_algorithm": "aes-192-cbc-hmac-sha256",
         "keys.cache_driver": "localfs_key",
         "pillar.cache_driver": None,
         "tracing": {
@@ -1741,6 +1765,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "pki_dir": os.path.join(salt.syspaths.LIB_STATE_DIR, "pki", "master"),
         "key_cache": "",
         "cachedir": os.path.join(salt.syspaths.CACHE_DIR, "master"),
+        "cache_runner_allow_minions_bank": False,
         "file_roots": {
             "base": [salt.syspaths.BASE_FILE_ROOTS_DIR, salt.syspaths.SPM_FORMULA_PATH]
         },
@@ -1853,7 +1878,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "pillar_safe_render_error": True,
         "pillar_source_merging_strategy": "smart",
         "pillar_merge_lists": False,
-        "pillar_mask_output": True,
+        "pillar_mask_output": False,
         "pillar_includes_override_sls": False,
         "pillar_cache": False,
         "pillar_cache_ttl": 3600,
@@ -1883,6 +1908,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "keep_acl_in_token": False,
         "eauth_acl_module": "",
         "eauth_tokens": "localfs",
+        "events_insecure_auth": False,
         "extension_modules": os.path.join(salt.syspaths.CACHE_DIR, "master", "extmods"),
         "module_dirs": [],
         "file_recv": False,
@@ -1960,6 +1986,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "event_return_whitelist": [],
         "event_return_blacklist": [],
         "event_match_type": "startswith",
+        "event_publish_timeout": 60,
         "runner_returns": True,
         "serial": "msgpack",
         "test": False,
@@ -2149,6 +2176,10 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "features": {},
         "publish_signing_algorithm": "PKCS1v15-SHA1",
         "cluster_encryption_algorithm": "OAEP-SHA1",
+        "encryption_algorithm": "OAEP-SHA1",
+        "signing_algorithm": "PKCS1v15-SHA1",
+        "key_type": "rsa",
+        "symmetric_algorithm": "aes-192-cbc-hmac-sha256",
         "keys.cache_driver": "localfs_key",
         "request_server_aes_session": 0,
         "request_server_ttl": 0,
@@ -4387,6 +4418,126 @@ def _adjust_log_file_override(overrides, default_log_file):
             )
 
 
+def _validate_crypto_opts(opts):
+    """
+    Shared config-load validation for crypto-agility opts. Applied on
+    both the minion and master side so a misconfiguration surfaces at
+    config load rather than at first auth / first rotation. ``opts`` is
+    mutated only through the ``.get("key_type", "rsa")`` fallback;
+    presence of ``encryption_algorithm``/``signing_algorithm`` is
+    guaranteed by the respective DEFAULT_* dicts.
+    """
+    if opts["encryption_algorithm"] not in salt.crypt.VALID_ENCRYPTION_ALGORITHMS:
+        raise salt.exceptions.SaltConfigurationError(
+            f"The encryption algorithm '{opts['encryption_algorithm']}' is not valid. "
+            f"Please specify one of {','.join(salt.crypt.VALID_ENCRYPTION_ALGORITHMS)}."
+        )
+    if opts["signing_algorithm"] not in salt.crypt.VALID_SIGNING_ALGORITHMS:
+        raise salt.exceptions.SaltConfigurationError(
+            f"The signing algorithm '{opts['signing_algorithm']}' is not valid. "
+            f"Please specify one of {','.join(salt.crypt.VALID_SIGNING_ALGORITHMS)}."
+        )
+    if opts.get("key_type", "rsa") not in salt.crypt.VALID_KEY_TYPES:
+        raise salt.exceptions.SaltConfigurationError(
+            f"The key_type '{opts['key_type']}' is not valid. "
+            f"Please specify one of {','.join(salt.crypt.VALID_KEY_TYPES)}."
+        )
+    if (
+        opts.get("symmetric_algorithm", salt.crypt.AES192_CBC_HMAC_SHA256)
+        not in salt.crypt.VALID_SYMMETRIC_ALGORITHMS
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"The symmetric_algorithm '{opts['symmetric_algorithm']}' is "
+            f"not valid. Please specify one of "
+            f"{','.join(salt.crypt.VALID_SYMMETRIC_ALGORITHMS)}."
+        )
+    # Cross-check: non-RSA identity keys cannot sign using RSA padding
+    # modes, and RSA keys cannot sign using PQ / Ed25519 algorithms. Catch
+    # misconfiguration at config-load rather than at first-auth failure.
+    _key_type = opts.get("key_type", "rsa")
+    _non_rsa_identity_sig = {
+        "ed25519": salt.crypt.ED25519_NONE,
+        "mldsa44": salt.crypt.MLDSA44_NONE,
+        "mldsa65": salt.crypt.MLDSA65_NONE,
+        "mldsa87": salt.crypt.MLDSA87_NONE,
+    }
+    expected_sig = _non_rsa_identity_sig.get(_key_type)
+    if expected_sig and opts["signing_algorithm"] != expected_sig:
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type={_key_type} requires signing_algorithm={expected_sig}"
+        )
+    if (
+        _key_type == "rsa"
+        and opts["signing_algorithm"] in _non_rsa_identity_sig.values()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"signing_algorithm={opts['signing_algorithm']} requires a "
+            f"non-RSA key_type"
+        )
+    # Non-RSA identity requires the KEX auth path. The legacy RSA-OAEP
+    # session-key wrap + X9.31 auth-reply digest signature are RSA-specific
+    # and cannot accommodate Ed25519 or ML-DSA identities. Catch at config
+    # load so operators aren't surprised by an opaque first-auth failure.
+    if (
+        _key_type != "rsa"
+        and opts["encryption_algorithm"] not in salt.crypt.KEX_ALGORITHMS
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type={_key_type} requires encryption_algorithm to be one of "
+            f"{list(salt.crypt.KEX_ALGORITHMS)}"
+        )
+    # X25519 standalone is not FIPS-approved (NIST policy), so OpenSSL's
+    # FIPS provider rejects it and the X25519-based KEX variants fail. The
+    # pure-ML-KEM-768 variant has no X25519 dependency and remains usable.
+    # Probe at runtime rather than inferring from fips_mode so operators on
+    # an upgraded host aren't locked out.
+    if (
+        opts["encryption_algorithm"] in salt.crypt.KEX_ALGORITHMS_REQUIRING_X25519
+        and not salt.crypt.x25519_available()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"encryption_algorithm={opts['encryption_algorithm']} requires "
+            f"X25519, which is not available in the OpenSSL this salt "
+            f"binary was built against. Standalone X25519 is not FIPS "
+            f"approved; on FIPS deployments pick MLKEM768-HKDF-SHA256 "
+            f"instead, or use an RSA OAEP variant."
+        )
+    if (
+        opts["encryption_algorithm"] == salt.crypt.MLKEM768_HKDF_SHA256
+        and not salt.crypt.mlkem768_available()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"encryption_algorithm={opts['encryption_algorithm']} requires "
+            f"ML-KEM-768, which is not available in the OpenSSL this salt "
+            f"binary was built against. Requires cryptography>=46 with "
+            f"OpenSSL 3.5+ (3.5.4+ FIPS provider for FIPS mode)."
+        )
+    if (
+        opts["encryption_algorithm"] == salt.crypt.MLKEM1024_HKDF_SHA384
+        and not salt.crypt.mlkem1024_available()
+    ):
+        raise salt.exceptions.SaltConfigurationError(
+            f"encryption_algorithm={opts['encryption_algorithm']} requires "
+            f"ML-KEM-1024 (CNSA 2.0 Category 5), which is not available in "
+            f"the OpenSSL this salt binary was built against. Requires "
+            f"cryptography>=46 with OpenSSL 3.5+ (3.5.4+ FIPS provider)."
+        )
+    # ML-DSA key types: refuse if the underlying library can't materialize
+    # the selected security level. ML-DSA-87 is the CNSA 2.0 requirement.
+    _mldsa_level = {
+        "mldsa44": 44,
+        "mldsa65": 65,
+        "mldsa87": 87,
+    }.get(_key_type)
+    if _mldsa_level is not None and not salt.crypt.mldsa_available(_mldsa_level):
+        raise salt.exceptions.SaltConfigurationError(
+            f"key_type={_key_type} requires ML-DSA-{_mldsa_level}, which is "
+            f"not available in the OpenSSL this salt binary was built "
+            f"against. Requires cryptography>=46 with OpenSSL 3.5.4+ FIPS "
+            f"provider."
+        )
+
+
 def apply_minion_config(
     overrides=None, defaults=None, cache_minion_id=False, minion_id=None
 ):
@@ -4521,16 +4672,7 @@ def apply_minion_config(
     _update_ssl_config(opts)
     _update_discovery_config(opts)
 
-    if opts["encryption_algorithm"] not in salt.crypt.VALID_ENCRYPTION_ALGORITHMS:
-        raise salt.exceptions.SaltConfigurationError(
-            f"The encryption algorithm '{opts['encryption_algorithm']}' is not valid. "
-            f"Please specify one of {','.join(salt.crypt.VALID_ENCRYPTION_ALGORITHMS)}."
-        )
-    if opts["signing_algorithm"] not in salt.crypt.VALID_SIGNING_ALGORITHMS:
-        raise salt.exceptions.SaltConfigurationError(
-            f"The signging algorithm '{opts['signing_algorithm']}' is not valid. "
-            f"Please specify one of {','.join(salt.crypt.VALID_SIGNING_ALGORITHMS)}."
-        )
+    _validate_crypto_opts(opts)
 
     # Store original `cachedir` value, before overriding,
     # to make overriding more accurate.
@@ -4565,6 +4707,17 @@ def _update_discovery_config(opts):
         if opts.get("__role") != "minion":
             for key in ["attempts", "pause", "match"]:
                 del discovery_config[key]
+        elif not opts.get("master_finger") and not opts.get("discovery_insecure_auth"):
+            raise salt.exceptions.SaltConfigurationError(
+                "The 'discovery' option is enabled but 'master_finger' is not "
+                "set. SSDP master discovery is unauthenticated: without a "
+                "pinned master public key fingerprint, a rogue responder on "
+                "the network could redirect this minion to an "
+                "attacker-controlled master. Set 'master_finger' to the "
+                "fingerprint of the intended master's public key, or set "
+                "'discovery_insecure_auth: True' to explicitly accept this "
+                "risk."
+            )
         opts["discovery"] = salt.utils.dictupdate.update(
             discovery_config, opts["discovery"], True, True
         )
@@ -4933,7 +5086,7 @@ def apply_master_config(overrides=None, defaults=None):
 
     if opts["publish_signing_algorithm"] not in salt.crypt.VALID_SIGNING_ALGORITHMS:
         raise salt.exceptions.SaltConfigurationError(
-            f"The  publish signging algorithm '{opts['publish_signing_algorithm']}' is not valid. "
+            f"The publish signing algorithm '{opts['publish_signing_algorithm']}' is not valid. "
             f"Please specify one of {','.join(salt.crypt.VALID_SIGNING_ALGORITHMS)}."
         )
 
@@ -4945,6 +5098,12 @@ def apply_master_config(overrides=None, defaults=None):
             f"The cluster encryption algorithm '{opts['cluster_encryption_algorithm']}' is not valid. "
             f"Please specify one of {','.join(salt.crypt.VALID_ENCRYPTION_ALGORITHMS)}."
         )
+
+    # Run the same crypto-agility validators the minion side does so a
+    # master misconfigured with e.g. ``key_type: mldsa87`` +
+    # ``encryption_algorithm: OAEP-SHA1`` surfaces at config load rather
+    # than at first auth / first cluster-rotation.
+    _validate_crypto_opts(opts)
 
     salt.features.setup_features(opts)
     return opts

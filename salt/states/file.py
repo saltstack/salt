@@ -3700,6 +3700,7 @@ def managed(
                     ignore_whitespace=ignore_whitespace,
                     ignore_comment_characters=ignore_comment_characters,
                     new_file_diff=new_file_diff,
+                    show_changes=show_changes,
                     **kwargs,
                 )
                 if any([ignore_ordering, ignore_whitespace, ignore_comment_characters]):
@@ -8988,6 +8989,7 @@ def serialize(
             saltenv=__env__,
             contents=contents,
             skip_verify=False,
+            show_changes=show_changes,
             **kwargs,
         )
 

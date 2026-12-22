@@ -726,6 +726,36 @@ Cache subsystem module to use for minion data cache.
 
     cache: consul
 
+.. conf_master:: cache_runner_allow_minions_bank
+
+``cache_runner_allow_minions_bank``
+------------------------------------
+
+Default: ``False``
+
+.. versionadded:: 3006.28
+
+The ``minions``, ``minions_pre``, ``minions_rejected``, and ``minions_denied``
+cache banks hold grains, pillar (often containing secrets), and mine data for
+every minion, plus key-management state. By default the ``cache`` runner
+(``runner.cache.list_``/``fetch``/``store``/``flush``) refuses to operate on
+these banks, since the master never needs to reach them this way itself.
+
+**This is a breaking change** for anyone currently using
+``salt-run cache.fetch``/``cache.flush`` directly against minion data (e.g. to
+inspect a minion's cached grains, or to purge a decommissioned minion's
+cache). If you rely on this, set this option to ``True`` to restore the
+previous behavior:
+
+.. code-block:: yaml
+
+    cache_runner_allow_minions_bank: True
+
+The ``tokens`` bank (eauth bearer tokens) has no equivalent override -- it is
+always blocked, since there is no legitimate reason to access it via this
+runner. Use ``runner.auth.list_tokens``/``runner.auth.del_token`` to manage
+tokens instead.
+
 .. conf_master:: memcache_expire_seconds
 
 ``memcache_expire_seconds``
@@ -834,6 +864,25 @@ documentation.
     event_return:
       - syslog
       - splunk
+
+.. conf_master:: event_publish_timeout
+
+``event_publish_timeout``
+-------------------------
+
+.. versionadded:: 3008.5
+
+Default: ``60``
+
+Upper bound in seconds for a single publish on the master's local event
+bus. If the pull side of the bus is wedged and the send does not complete
+within this time, the publish raises ``TimeoutError`` to the caller
+instead of blocking its worker forever. The bound is implemented with
+``asyncio`` on the event loop's monotonic clock.
+
+.. code-block:: yaml
+
+    event_publish_timeout: 60
 
 .. conf_master:: event_return_queue
 
@@ -2096,6 +2145,63 @@ the same module used for external authentication.
 .. code-block:: yaml
 
     eauth_acl_module: django
+
+.. conf_master:: queue_runner_allowlist
+
+``queue_runner_allowlist``
+--------------------------
+
+.. versionadded:: 3006.28
+
+Default: ``[]``
+
+List of ``module.function`` runner names that :py:func:`queue.process_runner
+<salt.runners.queue.process_runner>` is permitted to dispatch. Any queued job
+whose function name is not on this list is rejected and logged instead of
+being executed.
+
+.. note::
+    **Breaking change:** prior to 3006.28, ``process_runner`` would dispatch
+    any syntactically-valid queued function name, regardless of this option.
+    This allowed a confused-deputy privilege escalation (CVE-2026-47817): any
+    principal permitted to call ``queue.insert_runner`` could queue an
+    arbitrary runner call to be executed later with the master's full
+    privileges. ``queue_runner_allowlist`` is now required -- with it unset
+    (the default), ``process_runner`` dispatches nothing. Only add functions
+    here that are safe to trigger with attacker-influenced ``args``/
+    ``kwargs`` from any caller permitted to insert into the queue; the
+    allowlist restricts which functions can be queued, it does not
+    re-authorize the original caller against that function's own ACL.
+
+.. code-block:: yaml
+
+    queue_runner_allowlist:
+      - test.stdout_print
+      - event.send
+
+.. conf_master:: events_insecure_auth
+
+``events_insecure_auth``
+------------------------
+
+.. versionadded:: 3006.28
+
+Default: ``False``
+
+.. note::
+    **Breaking change:** prior to 3006.28, any valid, non-expired eauth
+    token could subscribe to the salt-api event stream (``/events``,
+    websocket endpoints) regardless of ACL. ``external_auth`` accounts now
+    require ``@events`` in their ACL to access the event stream. Setting
+    ``events_insecure_auth: True`` restores the previous (insecure)
+    behavior -- any valid token may subscribe, regardless of ACL -- as a
+    temporary migration aid while you update affected accounts' ACLs. This
+    reintroduces the original vulnerability and should not be left set
+    long-term.
+
+.. code-block:: yaml
+
+    events_insecure_auth: True
 
 .. conf_master:: file_recv
 
@@ -5207,21 +5313,32 @@ Recursively merge lists by aggregating them instead of replacing them.
 
 .. versionadded:: 3008.3
 
-Default: ``True``
+Default: ``False``
 
-Changes the *default* behavior of :py:func:`pillar.items
-<salt.modules.pillar.items>` when a caller doesn't explicitly pass
-``unmask``. When ``True`` (the default), ``pillar.items`` returns masked
-values (``**********``) by default, matching :py:func:`pillar.get
-<salt.modules.pillar.get>` and friends. Set to ``False`` to make
-``pillar.items`` default to returning real, unmasked values instead —
-useful for sites relying on the pre-masking ``pillar.items`` behavior.
+Redact pillar values from log output.
 
-This option does **not** disable pillar masking elsewhere: ``pillar.get``,
-``pillar.item``, ``pillar.raw``, ``pillar.ext``, ``no_log`` state output,
-and the general CLI output safety net are unaffected and keep redacting by
-default regardless of this setting. Callers of ``pillar.items`` can always
-override the default explicitly with ``unmask=True``/``unmask=False``.
+When ``False`` (the default), logging is unchanged.
+
+When ``True``, every string, bytes, integer and float value of the pillar a
+process receives that is at least four characters long is replaced by
+``**********`` in the message and in the arguments of the log records of the
+log handlers that exist when logging is set up. Booleans and shorter values are
+not redacted, because they would also match ordinary text. A value that is also
+ordinary text, such as a user name, is redacted everywhere it appears.
+
+Only the log output changes. The ``pillar`` functions, job returns and the
+output of the CLI always contain the real values, and the ``unmask`` argument
+of the ``pillar`` functions has no effect and gives a deprecation warning.
+
+.. versionchanged:: 3008.7
+    The default is now ``False`` and the option only affects log output. Before,
+    the default was ``True``, and the ``pillar`` functions returned masked
+    values unless ``unmask=True`` was passed.
+
+The option is read by the process that runs the code, so set it in the
+:conf_minion:`minion <pillar_mask_output>` configuration for the minions. A
+master does not register the pillar it compiles for minions, so this option
+does not redact the master's own logs.
 
 .. code-block:: yaml
 

@@ -29,7 +29,10 @@ import time
 
 import pytest
 
-from tests.pytests.integration.resources.conftest import DUMMY_RESOURCES
+from tests.pytests.integration.resources.conftest import (
+    DUMMY_RESOURCES,
+    DUMMY_RESOURCES_2,
+)
 
 pytestmark = [pytest.mark.slow_test]
 
@@ -113,6 +116,21 @@ def test_glob_wildcard_minion_pattern_includes_resources(salt_minion, salt_cli):
         assert data[rid] is True
 
 
+@pytest.mark.parametrize("compound", [False, True], ids=["exact", "compound"])
+def test_selecting_managing_minion_only_returns_that_minion(
+    salt_minion, salt_cli, compound
+):
+    target = salt_minion.id
+    args = ("test.ping",)
+    if compound:
+        target = target[:-1] + "?"
+        args = ("-C", *args)
+
+    ret = salt_cli.run(*args, minion_tgt=target)
+    assert ret.returncode == 0, ret
+    assert _salt_cli_json_dict(ret) == {salt_minion.id: True}
+
+
 def test_T_at_full_srn_returns_only_that_resource(salt_minion, salt_cli):
     """
     ``salt -C 'T@dummy:<id>' test.ping`` must return a response keyed to
@@ -142,17 +160,25 @@ def test_T_at_full_srn_returns_only_that_resource(salt_minion, salt_cli):
         ("compound_full_srn", ("-C", "test.ping"), "T@dummy:__ID__"),
         ("list_bare_resource_id", ("-L", "test.ping"), "__ID__"),
         ("glob_exact_resource_id", ("test.ping",), "__ID__"),
+        ("glob_resource_id", ("test.ping",), "dummy-*__SUFFIX__"),
+        ("pcre_resource_id", ("-E", "test.ping"), "^__ID__$"),
+        ("grain_resource_id", ("-G", "test.ping"), "resource_id:__ID__"),
+        ("grain_resource_prefix", ("-G", "test.ping"), "resource_id:__ID__*"),
+        ("compound_glob", ("-C", "test.ping"), "T@dummy and dummy-*__SUFFIX__"),
+        ("compound_regex", ("-C", "test.ping"), "T@dummy and E@^__ID__$"),
+        ("compound_list", ("-C", "test.ping"), "T@dummy and L@__ID__"),
     ],
 )
 def test_single_resource_targeting_forms_among_three(
     salt_minion, salt_cli, case_label, cli_args, minion_tgt_tmpl
 ):
     """
-    With three dummy resources, ``test.ping`` addressed to **one** resource must
-    return only that id using compound ``T@``, list ``-L``, or exact glob.
+    Each target expression selects exactly one of three resources.
     """
     target_id = DUMMY_RESOURCES[1]
-    tgt = minion_tgt_tmpl.replace("__ID__", target_id)
+    tgt = minion_tgt_tmpl.replace("__ID__", target_id).replace(
+        "__SUFFIX__", target_id[-1]
+    )
 
     ret = salt_cli.run(*cli_args, minion_tgt=tgt)
     assert ret.returncode == 0, (case_label, ret)
@@ -269,37 +295,30 @@ def test_grain_targeting_only_matching_resource(salt_minion, salt_cli):
         assert data is True or data == {}, f"Unexpected response shape: {data!r}"
 
 
-def test_grains_items_rejected_when_dummy_ships_no_grains_override(
-    salt_minion, salt_cli
-):
+def test_grains_items_returns_resource_grains(salt_minion, salt_cli):
     """
-    ``salt '<id>' grains.items`` — the ``dummy`` resource type ships no
-    per-type ``grains`` override, so under the deny-by-default resource
-    loader (#69881) ``grains.items`` is not reachable via the resource
-    surface.  The dispatch returns the "not supported for resource type"
-    rejection at the minion, and the CLI response is keyed to the
-    resource id (not the managing minion).
+    ``salt '<id>' grains.items`` dispatches through the common
+    ``salt/resources/modules/grains.py`` module and returns the
+    resource's merged grain dict (per-type ``<rtype>.grains()`` output
+    merged with the on-disk overlay), NOT the managing minion's
+    grains.
 
-    NOTE: this replaces an earlier test that asserted
-    ``salt.resources.dummy.grains()`` was reachable through the resource
-    loader's ``__grains__`` swap.  The swap still runs when a resource
-    function IS present in the loader — but ``grains.items`` itself
-    isn't there.  A dummy resource type that wanted to expose grains
-    would ship ``salt/resources/dummy/modules/grains.py`` (thin-wrap
-    ``__resource_funcs__["dummy.grains"]()`` or ``__minion__["grains.items"]``).
+    The dummy resource's ``grains()`` populates ``dummy_grain_1``,
+    ``dummy_grain_2``, ``dummy_grain_3`` and ``resource_id`` -- the
+    managing minion has none of those, so their presence in the
+    response is the signal that the common grains module ran in
+    resource context and not on the managing minion.
     """
     target_id = DUMMY_RESOURCES[0]
     ret = salt_cli.run("grains.items", minion_tgt=target_id)
-    # Rejection returns non-zero.
-    assert ret.returncode != 0, ret
+    assert ret.returncode == 0, ret
 
-    data = _salt_cli_json_dict(ret)
-    assert isinstance(data, dict), f"Expected dict, got: {data!r}"
-    payload = data.get(target_id) if target_id in data else data
-    assert isinstance(payload, str), (
-        f"Expected rejection string for {target_id} grains.items, got: " f"{payload!r}"
-    )
-    assert "not supported for resource type 'dummy'" in payload, payload
+    data = ret.data if isinstance(ret.data, dict) else {}
+    payload = data.get(target_id, data)
+    assert isinstance(payload, dict), f"Expected dict payload, got: {payload!r}"
+    # Resource-scoped grains present:
+    assert payload.get("dummy_grain_1") == "one", payload
+    assert payload.get("resource_id") == target_id, payload
     # The managing minion must NOT appear at the top level.
     assert salt_minion.id not in data, data
 
@@ -380,26 +399,25 @@ def test_all_configured_resources_registered_with_master(
 
 def test_state_single_against_resource_no_phantom_no_response(salt_minion, salt_cli):
     """
-    Regression for ``RESOURCE_STATE_RETURN_ATTRIBUTION_BUG.md`` — updated
-    for the #69881 deny-by-default loader.
+    Regression for ``RESOURCE_STATE_RETURN_ATTRIBUTION_BUG.md``.
 
-    A merge-fun state job against a pure-resource compound target —
-    ``salt -C 'T@dummy:<id>' state.single test.nop ...`` — must not
+    A merge-fun state job against a pure-resource compound target --
+    ``salt -C 'T@dummy:<id>' state.single test.nop ...`` -- must not
     produce a ``Minion did not return. [No response]`` line for the
-    targeted resource id. The original bug report observed both a
-    resource-side return *and* a phantom resource-id timeout in the CLI
-    output, indicating the master's wait set wrongly contained the
+    targeted resource id.  The original bug report observed both a
+    resource-side return *and* a phantom resource-id timeout in the
+    CLI output, indicating the master's wait set wrongly contained the
     resource id alongside the managing minion.
 
-    Post-#69881: the ``dummy`` resource type ships no per-type
-    ``state.py`` override, so the per-resource loader rejects
-    ``state.single`` with "not supported for resource type 'dummy'."
-    The "no phantom did not return" contract still applies — the
-    rejection IS a real return; there must not be a separate
+    The common ``state`` execution module (shipped under
+    ``salt/resources/modules/state.py``) runs the state through the
+    resource-scoped state loader, so the state return comes back
+    successfully.  The "no phantom did not return" contract still
+    applies -- the real return must not be shadowed by a separate
     "did not return" line for the resource id alongside it.
 
     Asserts:
-      * The rejection is present under the resource id key.
+      * A real state return is present under the resource id key.
       * No ``did not return`` / ``No response`` text in stdout or stderr.
       * No top-level response key whose value is a "did not return"
         error string.
@@ -415,7 +433,7 @@ def test_state_single_against_resource_no_phantom_no_response(salt_minion, salt_
 
     combined_output = (ret.stdout or "") + "\n" + (ret.stderr or "")
     assert "did not return" not in combined_output.lower(), (
-        f"Phantom 'Minion did not return' message in output — "
+        f"Phantom 'Minion did not return' message in output -- "
         f"the master's wait set is including the resource id incorrectly. "
         f"stdout={ret.stdout!r} stderr={ret.stderr!r}"
     )
@@ -436,16 +454,19 @@ def test_state_single_against_resource_no_phantom_no_response(salt_minion, salt_
             f"{key!r}: {value!r}"
         )
 
-    # The rejection must land under the resource id (this IS the
-    # resource's return; the "no phantom did not return" contract is
-    # satisfied because the resource returned a real value, just a
-    # negative one).
+    # The state return must land under the resource id, with a real
+    # state body (nop → result=True, comment=Success!).
     assert (
         target_id in data
     ), f"Expected resource id {target_id!r} in response; got {list(data)}"
     body = data[target_id]
-    assert isinstance(body, str), f"Expected rejection string, got: {body!r}"
-    assert "not supported for resource type 'dummy'" in body, body
+    assert isinstance(body, dict), f"Expected state-return dict, got: {body!r}"
+    state_returns = list(body.values())
+    assert state_returns, body
+    assert all(
+        isinstance(entry, dict) and entry.get("result") is True
+        for entry in state_returns
+    ), body
 
 
 def test_state_single_against_single_resource_keyed_by_resource_id(
@@ -454,15 +475,12 @@ def test_state_single_against_single_resource_keyed_by_resource_id(
     """
     For a state job against a pure-resource compound target, the
     response must be keyed by the **resource id**, not by the managing
-    minion. Matches the shape of ``test.ping`` against the same target
-    so consumers can write one ``data[resource_id]`` pattern regardless
-    of function.
+    minion.  Matches the shape of ``test.ping`` against the same
+    target so consumers can write one ``data[resource_id]`` pattern
+    regardless of function.
 
-    Post-#69881: the ``dummy`` resource type ships no per-type
-    ``state.py`` override, so ``state.single`` is rejected at the
-    per-resource loader with "not supported for resource type 'dummy'".
-    The key-by-resource-id shape contract still holds — the rejection
-    string lands under the resource id, not under the managing minion.
+    The common ``state`` execution module runs ``state.single`` for
+    the resource and the state return lands under the resource id.
     """
     target_id = DUMMY_RESOURCES[0]
     ret = salt_cli.run(
@@ -472,8 +490,7 @@ def test_state_single_against_single_resource_keyed_by_resource_id(
         "name=resource-id-keyed-state-return",
         minion_tgt=f"T@dummy:{target_id}",
     )
-    # Rejection returns non-zero.
-    assert ret.returncode != 0, ret
+    assert ret.returncode == 0, ret
 
     data = _salt_cli_json_dict(ret)
     assert isinstance(data, dict), f"Expected dict, got: {data!r}"
@@ -489,23 +506,27 @@ def test_state_single_against_single_resource_keyed_by_resource_id(
 
     body = data[target_id]
     assert isinstance(
-        body, str
-    ), f"Expected rejection string under {target_id!r}, got: {body!r}"
-    assert "not supported for resource type 'dummy'" in body, body
+        body, dict
+    ), f"Expected state-return dict under {target_id!r}, got: {body!r}"
+    state_returns = list(body.values())
+    assert state_returns, body
+    assert all(
+        isinstance(entry, dict) and entry.get("result") is True
+        for entry in state_returns
+    ), body
 
 
 def test_state_single_against_bare_type_returns_per_resource(salt_minion, salt_cli):
     """
     Bare-type resource target (``T@dummy`` matches all 3 dummy
     resources): the response must contain one top-level entry per
-    resource — matching how ``salt -C 'T@dummy' test.ping`` already
-    renders — instead of a single merged block under the managing
+    resource -- matching how ``salt -C 'T@dummy' test.ping`` already
+    renders -- instead of a single merged block under the managing
     minion id.
 
-    Post-#69881: ``state.single`` is rejected per resource (dummy
-    ships no ``state.py`` override), so each per-resource entry
-    carries the "not supported for resource type" string.  The
-    per-resource shape contract still holds.
+    The common ``state`` execution module runs ``state.single`` per
+    resource, so each per-resource entry carries a real state return
+    body (nop → result=True).
     """
     ret = salt_cli.run(
         "-C",
@@ -514,8 +535,7 @@ def test_state_single_against_bare_type_returns_per_resource(salt_minion, salt_c
         "name=bare-type-per-resource-return",
         minion_tgt="T@dummy",
     )
-    # Rejection returns non-zero.
-    assert ret.returncode != 0, ret
+    assert ret.returncode == 0, ret
 
     data = ret.data
     assert isinstance(data, dict), f"Expected dict, got: {data!r}"
@@ -530,42 +550,47 @@ def test_state_single_against_bare_type_returns_per_resource(salt_minion, salt_c
     ), f"Managing minion unexpectedly in bare-type response: {list(data)}"
 
     for rid, body in data.items():
-        assert isinstance(body, str), f"{rid!r} body not string: {body!r}"
-        assert "not supported for resource type 'dummy'" in body, (rid, body)
+        assert isinstance(body, dict), f"{rid!r} body not state-return dict: {body!r}"
+        state_returns = list(body.values())
+        assert state_returns, (rid, body)
+        assert all(
+            isinstance(entry, dict) and entry.get("result") is True
+            for entry in state_returns
+        ), (rid, body)
 
 
-def test_state_single_against_bare_resource_id_keyed_by_resource_id(
-    salt_minion, salt_cli
+@pytest.mark.parametrize(
+    "option,target",
+    [
+        ([], "{id}"),
+        ([], "dummy-*{suffix}"),
+        (["-L"], "{id}"),
+        (["-E"], "^{id}$"),
+        (["-C"], "T@dummy and E@^{id}$"),
+    ],
+)
+def test_state_single_against_resource_keyed_by_resource_id(
+    salt_minion, salt_cli, option, target
 ):
     """
-    Regression: ``salt '<id>' state.single test.nop ...`` (bare
-    resource id, ``tgt_type=glob``, no wildcards) must return under
-    the resource id — same shape as ``salt '<id>' test.ping``.
+    A state job addressed to one resource returns under its resource
+    ID.
 
-    The minion-side bug this test guards against: for a bare-id glob
-    target, ``_is_pure_resource_target`` used to only recognise
-    compound ``T@`` / ``M@`` expressions as pure-resource, so a bare-id
-    glob for a merge-mode function produced no return — only the
-    master's "did not return" timeout.  The fix in ``salt/minion.py``
-    recognises an exact (no-wildcard) glob whose ``tgt`` names a
-    managed resource as a pure-resource target so the resource
-    dispatch fires.
-
-    Post-#69881: ``state.single`` is rejected at the per-resource
-    loader (dummy ships no ``state.py`` override).  The bare-id
-    keying + no-phantom-timeout contracts still hold — the response
-    lands under the resource id with the "not supported for resource
-    type" rejection, and there is no phantom "did not return" line.
+    The common ``state`` execution module runs ``state.single`` for
+    the resource and the state return lands under the resource id for
+    every targeting form (bare-id, glob, ``-L``, ``-E``, ``-C``).  No
+    phantom "did not return" line for the resource id alongside the
+    real return.
     """
     target_id = DUMMY_RESOURCES[0]
     ret = salt_cli.run(
+        *option,
         "state.single",
         "test.nop",
-        "name=bare-id-keyed-state-return",
-        minion_tgt=target_id,
+        "name=per-resource-state-return",
+        minion_tgt=target.format(id=target_id, suffix=target_id[-1]),
     )
-    # Rejection returns non-zero.
-    assert ret.returncode != 0, ret
+    assert ret.returncode == 0, ret
 
     data = _salt_cli_json_dict(ret)
     # Salt-factories unwraps single-key envelopes when ``minion_tgt``
@@ -580,8 +605,13 @@ def test_state_single_against_bare_resource_id_keyed_by_resource_id(
     else:
         # Unwrapped envelope: body IS the resource's payload.
         body = data
-    assert isinstance(body, str), f"Expected rejection string, got: {body!r}"
-    assert "not supported for resource type 'dummy'" in body, body
+    assert isinstance(body, dict), f"Expected state-return dict, got: {body!r}"
+    state_returns = list(body.values())
+    assert state_returns, body
+    assert all(
+        isinstance(entry, dict) and entry.get("result") is True
+        for entry in state_returns
+    ), body
     # No phantom "did not return" entries.
     if isinstance(data, dict):
         for key, value in data.items():
@@ -594,3 +624,30 @@ def test_state_single_against_bare_resource_id_keyed_by_resource_id(
         f"Phantom 'Minion did not return' in output: "
         f"stdout={ret.stdout!r} stderr={ret.stderr!r}"
     )
+
+
+def test_compound_resources_by_owner_and_exclusion(
+    salt_minion, salt_minion_2, salt_cli
+):
+    target_id, sibling_id, _ = DUMMY_RESOURCES
+    other_id = DUMMY_RESOURCES_2[0]
+    for target, expected in (
+        (f"M@{salt_minion.id}", {salt_minion.id: True}),
+        (f"M@{salt_minion.id} and T@dummy", dict.fromkeys(DUMMY_RESOURCES, True)),
+        (
+            f"T@dummy and not M@{salt_minion.id}",
+            dict.fromkeys(DUMMY_RESOURCES_2, True),
+        ),
+        (
+            f"M@{salt_minion.id} and L@{target_id},{sibling_id},{other_id} "
+            f"and not E@^{sibling_id}$",
+            {target_id: True},
+        ),
+        (
+            f"T@dummy:{target_id} or {salt_minion_2.id}",
+            {target_id: True, salt_minion_2.id: True},
+        ),
+    ):
+        ret = salt_cli.run("--static", "-C", "test.ping", minion_tgt=target)
+        assert ret.returncode == 0, ret
+        assert _salt_cli_json_dict(ret) == expected

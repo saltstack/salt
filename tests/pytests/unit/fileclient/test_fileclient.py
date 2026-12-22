@@ -10,7 +10,7 @@ import pytest
 
 import salt.utils.files
 from salt import fileclient
-from salt.exceptions import MinionError
+from salt.exceptions import CommandExecutionError, MinionError
 from tests.support.mock import AsyncMock, MagicMock, Mock, patch
 
 log = logging.getLogger(__name__)
@@ -157,6 +157,35 @@ def test_cache_raises_exception_on_non_eexist_ioerror(client_opts):
             with pytest.raises(OSError):
                 with fileclient.Client(client_opts)._cache_loc("testfile") as c_ref_itr:
                     assert c_ref_itr == "/__test__/files/base/testfile"
+
+
+@pytest.mark.skip_on_windows(reason="POSIX symlinks only.")
+def test_cache_loc_rejects_symlink_escape(tmp_path):
+    """
+    salt.utils.path.join()'s traversal guard only strips literal '..'
+    sequences; it cannot detect a symlink placed inside the cache root that
+    points outside of it. _cache_loc must reject that case via clean_path's
+    realpath-based containment check instead.
+    """
+    cachedir = tmp_path / "cachedir"
+    escape_target = tmp_path / "outside"
+    escape_target.mkdir()
+    base_dir = cachedir / "files" / "base"
+    base_dir.mkdir(parents=True)
+    (base_dir / "evil").symlink_to(escape_target, target_is_directory=True)
+
+    client_opts_ = {"extension_modules": "", "cachedir": str(cachedir)}
+    with pytest.raises(CommandExecutionError):
+        with fileclient.Client(client_opts_)._cache_loc("evil/pwn"):
+            pass
+
+
+def test_cache_loc_accepts_normal_path(tmp_path):
+    """A normal path with no symlink involved is unaffected by the new check."""
+    cachedir = tmp_path / "cachedir"
+    client_opts_ = {"extension_modules": "", "cachedir": str(cachedir)}
+    with fileclient.Client(client_opts_)._cache_loc("testfile") as dest:
+        assert dest == str(cachedir / "files" / "base" / "testfile")
 
 
 def test_cache_extrn_path_valid(client_opts):

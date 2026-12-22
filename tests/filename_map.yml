@@ -127,6 +127,7 @@ salt/auth/*:
 
 salt/cache/*:
   - pytests.unit.cache.test_cache
+  - pytests.unit.cache.test_localfs_key_symlink
   - pytests.unit.cache.test_memcache
   - pytests.functional.cache.test_consul
   - pytests.functional.cache.test_etcd
@@ -340,6 +341,9 @@ salt/utils/schedule.py:
   - pytests.unit.utils.scheduler.test_maxrunning
   - pytests.unit.utils.scheduler.test_helpers
   - pytests.unit.utils.scheduler.test_schedule
+
+salt/utils/verify.py:
+  - pytests.unit.utils.verify.test_clean_path
 
 salt/utils/vt.py:
   - integration.cli.test_custom_module

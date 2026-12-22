@@ -24,6 +24,113 @@ __func_alias__ = {
 }
 
 
+# Cache banks that are always blocked from the cache runner. They contain
+# credential material (eauth bearer tokens, minion public keys, master keys,
+# denied minion keys) that the master only ever reaches via internal APIs.
+# No override: there is no legitimate reason to fetch/list/flush/store any of
+# these via the runner. See CVE-2026-47805 follow-up.
+_ALWAYS_BLOCKED_BANKS = frozenset({"tokens", "keys", "master_keys", "denied_keys"})
+
+# Cache banks blocked by default but reachable when the operator opts in via
+# ``cache_runner_allow_minions_bank``. These are host-metadata banks (grains,
+# pillar, mine data, and per-minion state) that some operators legitimately
+# inspect/purge via cache.fetch/cache.flush.
+_OPTIONAL_BLOCKED_BANKS = frozenset(
+    {
+        "minions",
+        "minions_pre",
+        "minions_rejected",
+        "minions_denied",
+        "mine",
+        "grains",
+        "pillar",
+    }
+)
+
+
+def _validate_cache_args(bank, cachedir, key=None):
+    """Reject bank/cachedir/key values that escape the configured cache root."""
+    # bank must not resolve to something with leading '..' after normpath
+    norm_bank = os.path.normpath(bank)
+    if norm_bank.startswith(".."):
+        raise SaltInvocationError(
+            f"Invalid cache bank '{bank}': path traversal is not allowed"
+        )
+    # Normalize the bank before matching the reserved-bank lists so that
+    # case-insensitive filesystems (Windows/NTFS, APFS, HFS+) cannot bypass
+    # the denylist by requesting 'MINIONS' or 'Tokens'. Also strip surrounding
+    # separators and fold backslashes to forward slashes so
+    # 'minions\\somehost' and '/minions/' match the same bank.
+    match_bank = norm_bank.replace("\\", "/").strip("/").lower()
+    top_bank = match_bank.split("/", 1)[0]
+    # The tokens/keys/master_keys/denied_keys banks hold credential material;
+    # the master only ever accesses them via internal APIs (see e.g.
+    # runner.auth.list_tokens/del_token for the intended token-management
+    # path), never through this runner. Always blocked, no override.
+    if top_bank in _ALWAYS_BLOCKED_BANKS:
+        raise SaltInvocationError(
+            f"Invalid cache bank '{bank}': this bank is reserved and not "
+            "accessible via the cache runner"
+        )
+    # The minions/mine/grains/pillar banks hold per-minion data (often
+    # containing secrets). Blocked by default for the same reason as tokens,
+    # but some operators legitimately use cache.fetch/cache.flush on this
+    # data directly (e.g. inspecting cached grains, purging a decommissioned
+    # minion's cache) - allow them to opt back in explicitly.
+    if top_bank in _OPTIONAL_BLOCKED_BANKS and not __opts__.get(
+        "cache_runner_allow_minions_bank"
+    ):
+        raise SaltInvocationError(
+            f"Invalid cache bank '{bank}': this bank is reserved and not "
+            "accessible via the cache runner by default. Set "
+            "'cache_runner_allow_minions_bank: True' in the master config "
+            "to restore access."
+        )
+    # A caller-supplied cachedir must be within (or equal to) the master's
+    # configured cachedir so authenticated users cannot redirect cache
+    # operations at arbitrary filesystem locations.
+    if cachedir is not None:
+        root = os.path.realpath(os.path.abspath(__opts__["cachedir"]))
+        target = os.path.realpath(os.path.abspath(cachedir))
+        if target != root and not target.startswith(root + os.sep):
+            raise SaltInvocationError(
+                f"cachedir '{cachedir}' is outside the configured cache root"
+            )
+    # A caller-supplied ``key`` becomes part of the on-disk filename in the
+    # cache driver (localfs.flush/fetch/etc. build
+    # ``<cachedir>/<bank>/<key>.p``). ``salt.utils.path.join`` collapses
+    # ``..`` segments in ``key`` so an unvalidated key can escape the cache
+    # root even when ``bank`` is safe. Reject ``..`` segments, absolute
+    # paths, backslashes (Windows separators), and NUL bytes. Forward slashes
+    # in a single ``key`` are permitted because legitimate callers (e.g. the
+    # pillar cache) use ``<minion_id>:<pillarenv>`` keys where ``pillarenv``
+    # may itself contain ``/``.
+    if key is not None:
+        if not isinstance(key, str):
+            raise SaltInvocationError(
+                f"Invalid cache key {key!r}: key must be a string"
+            )
+        if "\x00" in key:
+            raise SaltInvocationError(
+                f"Invalid cache key '{key}': NUL bytes are not allowed"
+            )
+        if "\\" in key:
+            raise SaltInvocationError(
+                f"Invalid cache key '{key}': backslash is not allowed"
+            )
+        if os.path.isabs(key):
+            raise SaltInvocationError(
+                f"Invalid cache key '{key}': absolute paths are not allowed"
+            )
+        # Reject any '..' path segment (whole components, not substrings so
+        # a legitimate key like 'foo..bar' still passes).
+        parts = key.replace("\\", "/").split("/")
+        if any(part == ".." for part in parts):
+            raise SaltInvocationError(
+                f"Invalid cache key '{key}': path traversal is not allowed"
+            )
+
+
 def grains(tgt, tgt_type="glob", **kwargs):
     """
     .. versionchanged:: 2017.7.0
@@ -387,6 +494,7 @@ def store(bank, key, data, cachedir=None):
 
         salt-run cache.store mycache mykey 'The time has come the walrus said'
     """
+    _validate_cache_args(bank, cachedir, key=key)
     if cachedir is None:
         cachedir = __opts__["cachedir"]
 
@@ -407,6 +515,7 @@ def list_(bank, cachedir=None):
 
         salt-run cache.list cloud/active/ec2/myec2 cachedir=/var/cache/salt/
     """
+    _validate_cache_args(bank, cachedir)
     if cachedir is None:
         cachedir = __opts__["cachedir"]
 
@@ -427,6 +536,7 @@ def fetch(bank, key, cachedir=None):
 
         salt-run cache.fetch cloud/active/ec2/myec2 myminion cachedir=/var/cache/salt/
     """
+    _validate_cache_args(bank, cachedir, key=key)
     if cachedir is None:
         cachedir = __opts__["cachedir"]
 
@@ -449,6 +559,7 @@ def flush(bank, key=None, cachedir=None):
         salt-run cache.flush cloud/active/ec2/myec2 cachedir=/var/cache/salt/
         salt-run cache.flush cloud/active/ec2/myec2 myminion cachedir=/var/cache/salt/
     """
+    _validate_cache_args(bank, cachedir, key=key)
     if cachedir is None:
         cachedir = __opts__["cachedir"]
 

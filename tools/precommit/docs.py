@@ -353,6 +353,13 @@ def check_module_indexes(ctx: Context, files: list[pathlib.Path]) -> int:
                 # shallower is package-bookkeeping noise.
                 if len(module.parts) != 4:
                     continue
+                # salt/resources/{modules,states}/__init__.py are the
+                # common cross-type trees shipped with Salt, not
+                # resource types themselves.  Their individual module
+                # stubs are linked from the index via the "Common
+                # cross-type modules" toctree, not the rtype autosummary.
+                if module.parent.stem in ("modules", "states"):
+                    continue
                 modules.add(module.parent.stem)
             elif module.name == "__init__.py":
                 continue

@@ -5,8 +5,10 @@ import time
 import pytest
 
 import salt.cache
+import salt.utils.verify
 from salt.exceptions import SaltCacheError
 from salt.utils.files import fopen
+from tests.support.mock import patch
 
 log = logging.getLogger(__name__)
 
@@ -222,3 +224,119 @@ def test_list(cache):
     #
     # assert contains works as expected
     assert cache.list("denied_keys") == ["minion_a"]
+
+
+@pytest.fixture
+def isolated_cache(minion_opts, tmp_path):
+    """
+    A localfs_key cache on its own pki_dir, for tests that rearrange the key
+    directories and would otherwise disturb the shared one used above.
+    """
+    pki_dir = tmp_path / "pki"
+    for name in ("minions", "minions_pre", "minions_rejected", "minions_denied"):
+        (pki_dir / name).mkdir(parents=True)
+    opts = minion_opts.copy()
+    opts["cache"] = "localfs_key"
+    opts["pki_dir"] = str(pki_dir)
+    return salt.cache.factory(opts)
+
+
+def _write_key(path, content):
+    with fopen(str(path), "w") as fh_:
+        fh_.write(content)
+
+
+def test_list_all(isolated_cache):
+    isolated_cache.store(
+        "keys", "minion_x", {"state": "pending", "pub": "RSAKEY_minion_x"}
+    )
+    isolated_cache.store(
+        "keys", "minion_y", {"state": "accepted", "pub": "RSAKEY_minion_y"}
+    )
+    isolated_cache.store(
+        "keys", "minion_z", {"state": "rejected", "pub": "RSAKEY_minion_z"}
+    )
+    isolated_cache.store("denied_keys", "minion_a", ["RSAKEY_minion_a"])
+
+    assert isolated_cache.list_all("keys") == {
+        "minion_x": {"state": "pending"},
+        "minion_y": {"state": "accepted"},
+        "minion_z": {"state": "rejected"},
+    }
+    assert isolated_cache.list_all("keys", include_data=True) == {
+        "minion_x": {"state": "pending", "pub": "RSAKEY_minion_x"},
+        "minion_y": {"state": "accepted", "pub": "RSAKEY_minion_y"},
+        "minion_z": {"state": "rejected", "pub": "RSAKEY_minion_z"},
+    }
+    assert isolated_cache.list_all("denied_keys") == {"minion_a": "RSAKEY_minion_a"}
+
+
+@pytest.mark.skip_on_windows(reason="Backslash is a path separator on Windows")
+def test_list_and_list_all_skip_invalid_names(isolated_cache):
+    """
+    Names valid_id() rejects stay out of list() and list_all(), even though
+    those no longer call valid_id() itself.
+    """
+    pki_dir = isolated_cache.opts["pki_dir"]
+    _write_key(os.path.join(pki_dir, "minions", "minion_y"), "RSAKEY_minion_y")
+    _write_key(os.path.join(pki_dir, "minions", "bad\\id"), "RSAKEY_bad")
+    _write_key(os.path.join(pki_dir, "minions_denied", "bad\\id"), "RSAKEY_bad")
+
+    assert isolated_cache.list("keys") == ["minion_y"]
+    assert isolated_cache.list("denied_keys") == []
+    assert isolated_cache.list_all("keys") == {"minion_y": {"state": "accepted"}}
+    assert isolated_cache.list_all("denied_keys") == {}
+
+
+@pytest.mark.skip_on_windows(reason="Uses POSIX symlinks")
+def test_list_all_skips_dotfiles_and_symlinked_keys(isolated_cache, tmp_path):
+    pki_dir = isolated_cache.opts["pki_dir"]
+    outside = tmp_path / "outside_key"
+    _write_key(outside, "RSAKEY_outside")
+    _write_key(os.path.join(pki_dir, "minions", "minion_y"), "RSAKEY_minion_y")
+    _write_key(os.path.join(pki_dir, "minions", ".hidden"), "RSAKEY_hidden")
+    os.symlink(str(outside), os.path.join(pki_dir, "minions", "linked"))
+    os.symlink(str(outside), os.path.join(pki_dir, "minions_denied", "linked"))
+
+    assert isolated_cache.list_all("keys") == {"minion_y": {"state": "accepted"}}
+    assert isolated_cache.list_all("denied_keys") == {}
+
+
+@pytest.mark.skip_on_windows(reason="Uses POSIX symlinks")
+def test_list_and_list_all_follow_symlinked_key_dir(isolated_cache, tmp_path):
+    """
+    A key directory may be a symlink to somewhere outside pki_dir, e.g. to
+    keep accepted keys in git. See #68178.
+    """
+    pki_dir = isolated_cache.opts["pki_dir"]
+    elsewhere = tmp_path / "accepted_keys"
+    elsewhere.mkdir()
+    _write_key(elsewhere / "minion_y", "RSAKEY_minion_y")
+    os.rmdir(os.path.join(pki_dir, "minions"))
+    os.symlink(str(elsewhere), os.path.join(pki_dir, "minions"))
+
+    assert isolated_cache.list("keys") == ["minion_y"]
+    assert isolated_cache.list_all("keys", include_data=True) == {
+        "minion_y": {"state": "accepted", "pub": "RSAKEY_minion_y"}
+    }
+
+
+def test_list_and_list_all_do_not_resolve_paths(isolated_cache):
+    """
+    Resolving each listed key's real path costs an lstat per path component,
+    per key, and dominated master CPU with many minions. See #71012.
+    """
+    pki_dir = isolated_cache.opts["pki_dir"]
+    for idx in range(5):
+        _write_key(os.path.join(pki_dir, "minions", f"minion_{idx}"), "RSAKEY")
+        _write_key(os.path.join(pki_dir, "minions_denied", f"minion_{idx}"), "RSAKEY")
+
+    with patch.object(
+        salt.utils.verify, "_realpath", wraps=salt.utils.verify._realpath
+    ) as realpath:
+        assert len(isolated_cache.list("keys")) == 5
+        assert len(isolated_cache.list("denied_keys")) == 5
+        assert len(isolated_cache.list_all("keys")) == 5
+        assert len(isolated_cache.list_all("denied_keys")) == 5
+
+    assert realpath.call_count == 0

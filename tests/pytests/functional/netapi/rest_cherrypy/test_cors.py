@@ -1,3 +1,4 @@
+import cherrypy
 import pytest
 
 from tests.support.mock import MagicMock, patch
@@ -6,6 +7,9 @@ from tests.support.mock import MagicMock, patch
 @pytest.fixture
 def app(app):
     app.wsgi_application.config["global"]["tools.cors_tool.on"] = True
+    apiopts = {"cors_origin": ["https://domain.com"]}
+    app.wsgi_application.config["global"]["apiopts"] = apiopts
+    cherrypy.config["apiopts"] = apiopts
     return app
 
 

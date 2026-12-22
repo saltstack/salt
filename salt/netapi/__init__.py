@@ -6,6 +6,7 @@ import copy
 import inspect
 import logging
 import os
+import time
 
 import salt.auth
 import salt.client
@@ -55,6 +56,50 @@ def sum_permissions(token, eauth):
         for group in user_groups & eauth_groups:
             perms.extend(eauth[f"{group}%"])
     return perms
+
+
+def check_events_access(opts, auth_token, session_cache=None):
+    """
+    Return True if auth_token grants access to the salt-api event stream.
+
+    :param dict opts: The master opts
+    :param str auth_token: A salt-api session token or raw Salt eauth token
+    :param dict session_cache: Optional CherryPy session cache used to resolve
+        salt-api session tokens to Salt eauth tokens
+    """
+    try:
+        int(auth_token, 16)
+    except (TypeError, ValueError):
+        return False
+
+    if session_cache is not None:
+        orig_session, _ = session_cache.get(auth_token, ({}, None))
+        salt_token = orig_session.get("token", auth_token)
+    else:
+        salt_token = auth_token
+
+    if not salt_token:
+        return False
+
+    load_auth = salt.auth.LoadAuth(opts)
+    token_dict = load_auth.get_tok(salt_token)
+    if not token_dict or token_dict.get("expire", 0) <= time.time():
+        return False
+
+    if opts.get("events_insecure_auth"):
+        # CVE-2026-41865 requires '@events' in a token's auth_list to access
+        # the event stream. This opt-out restores the pre-fix behavior (any
+        # valid, non-expired token may subscribe) for sites that need time
+        # to update external_auth ACLs after upgrading. Insecure: grants
+        # event-stream access to every authenticated user regardless of ACL.
+        return True
+
+    auth_list = load_auth.get_auth_list({}, token=token_dict)
+    if not auth_list:
+        return False
+
+    ckminions = salt.utils.minions.CkMinions(opts)
+    return ckminions.events_check(auth_list)
 
 
 class NetapiClient:

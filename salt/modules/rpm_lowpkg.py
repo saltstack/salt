@@ -5,6 +5,7 @@ Support for rpm
 import logging
 import os
 import re
+import shlex
 
 import salt.utils.decorators.path
 import salt.utils.itertools
@@ -479,7 +480,10 @@ def diff(package_path, path):
         "| cpio -i --quiet --to-stdout .{1} "
         "| diff -u --label 'A {1}' --from-file=- --label 'B {1}' {1}"
     )
-    res = __salt__["cmd.shell"](cmd.format(package_path, path), output_loglevel="trace")
+    res = __salt__["cmd.shell"](
+        cmd.format(shlex.quote(package_path), shlex.quote(path)),
+        output_loglevel="trace",
+    )
     if res and res.startswith("Binary file"):
         return f"File '{path}' is binary and its content has been modified."
 
@@ -772,6 +776,54 @@ def checksum(*paths, **kwargs):
             __salt__["file.file_exists"](package_file)
         ) and not __salt__["cmd.retcode"](
             cmd_, ignore_retcode=True, output_loglevel="trace", python_shell=False
+        )
+
+    return ret
+
+
+def verify_signature(*paths, **kwargs):
+    """
+    Return whether each RPM file carries a valid, trusted GPG signature.
+
+    Unlike :py:func:`~salt.modules.rpm_lowpkg.checksum`, an RPM with no GPG
+    signature at all is treated as invalid here: ``rpm -K`` reports success
+    for an unsigned package as long as its digests are internally
+    consistent, which doesn't tell you anything about the provenance of the
+    package. This function requires an actual, trusted signature to be
+    present and valid.
+
+    root
+        use root as top level directory (default: "/")
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' lowpkg.verify_signature /path/to/package1.rpm
+        salt '*' lowpkg.verify_signature /path/to/package1.rpm /path/to/package2.rpm
+    """
+    ret = dict()
+
+    if not paths:
+        raise CommandExecutionError("No package files has been specified.")
+
+    cmd = ["rpm"]
+    if kwargs.get("root"):
+        cmd.extend(["--root", kwargs["root"]])
+    cmd.extend(["-K", "-v"])
+    for package_file in paths:
+        if not __salt__["file.file_exists"](package_file):
+            ret[package_file] = False
+            continue
+        result = __salt__["cmd.run_all"](
+            cmd + [package_file],
+            ignore_retcode=True,
+            output_loglevel="trace",
+            python_shell=False,
+            env={"LC_ALL": "C", "LANG": "C"},
+        )
+        ret[package_file] = (
+            result["retcode"] == 0 and "signature" in result["stdout"].lower()
         )
 
     return ret

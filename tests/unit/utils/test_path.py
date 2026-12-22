@@ -280,3 +280,112 @@ class TestWhich(TestCase):
                                     os.sep + "bin",
                                     "this-binary-exists-under-windows.CMD",
                                 )
+
+
+class TestWhichSymlinkDotDot(TestCase):
+    """
+    Regression tests for CVE-2026-47799: which() must correctly resolve
+    executables that are symlinks whose relative targets contain '..' components
+    (e.g. npm/bower install pattern: /usr/local/bin/bower -> ../lib/node_modules/.bin/bower).
+    The CVE fix to salt.utils.path.join() stripped '..', breaking which() for
+    such symlinks. The fix is to use os.path.join in resolve() instead.
+    """
+
+    @pytest.mark.skip_on_windows(reason="POSIX symlink behaviour only.")
+    def test_which_resolves_symlink_with_dotdot_target(self):
+        """
+        which() should return the symlink path when the symlink target uses '..'
+        and the resolved real file is executable.
+        """
+        # Simulate: /usr/local/bin/bower -> ../lib/node_modules/bower/bin/bower
+        # The real file lives at /usr/local/lib/node_modules/bower/bin/bower.
+        symlink_path = "/usr/local/bin/bower"
+        symlink_target = "../lib/node_modules/bower/bin/bower"
+        real_path = "/usr/local/lib/node_modules/bower/bin/bower"
+
+        def fake_islink(path):
+            # Only the symlink itself is a link; the real target is not.
+            return path == symlink_path
+
+        def fake_readlink(path):
+            return symlink_target
+
+        def fake_isfile(path):
+            return path == real_path
+
+        def fake_access(path, mode):
+            return path == real_path
+
+        with patch("salt.utils.platform.is_windows", lambda: False):
+            with patch("os.path.islink", fake_islink):
+                with patch("salt.utils.path.readlink", fake_readlink):
+                    with patch("os.path.isfile", fake_isfile):
+                        with patch("os.access", fake_access):
+                            with patch.dict(os.environ, {"PATH": "/usr/local/bin"}):
+                                result = salt.utils.path.which("bower")
+        assert (
+            result == symlink_path
+        ), f"which() should find bower via symlink with '..' target, got: {result!r}"
+
+    @pytest.mark.skip_on_windows(reason="POSIX symlink behaviour only.")
+    def test_which_dotdot_symlink_returns_none_when_target_missing(self):
+        """
+        which() should return None when the resolved real file does not exist,
+        even if the symlink itself exists with a '..' target.
+        """
+        symlink_path = "/usr/local/bin/bower"
+        symlink_target = "../lib/node_modules/bower/bin/bower"
+
+        def fake_islink(path):
+            return path == symlink_path
+
+        def fake_readlink(path):
+            return symlink_target
+
+        with patch("salt.utils.platform.is_windows", lambda: False):
+            with patch("os.path.islink", fake_islink):
+                with patch("salt.utils.path.readlink", fake_readlink):
+                    with patch("os.path.isfile", lambda path: False):
+                        with patch("os.access", lambda path, mode: False):
+                            with patch.dict(os.environ, {"PATH": "/usr/local/bin"}):
+                                result = salt.utils.path.which("bower")
+        assert result is None
+
+
+class PathJoinTraversalTestCase(TestCase):
+    """
+    Tests that salt.utils.path.join strips leading '..' components from
+    non-root parts, preventing directory traversal beyond the root.
+    """
+
+    @pytest.mark.skip_on_windows(reason="POSIX paths only.")
+    def test_dotdot_traversal_is_stripped(self):
+        result = salt.utils.path.join("/var/cache/salt", "../../etc/shadow")
+        assert not result.startswith("/etc"), (
+            "Traversal '../../etc/shadow' must not escape root, got: " + result
+        )
+        assert result.startswith("/var/cache/salt"), (
+            "Result must stay under root, got: " + result
+        )
+
+    @pytest.mark.skip_on_windows(reason="POSIX paths only.")
+    def test_single_dotdot_traversal_is_stripped(self):
+        result = salt.utils.path.join("/var/cache/salt", "../passwd")
+        assert not result.startswith("/var/cache/passwd"), (
+            "Single '../' traversal must not escape root, got: " + result
+        )
+        assert result.startswith("/var/cache/salt"), (
+            "Result must stay under root, got: " + result
+        )
+
+    @pytest.mark.skip_on_windows(reason="POSIX paths only.")
+    def test_legitimate_subpath_is_unchanged(self):
+        result = salt.utils.path.join("/var/cache/salt", "minions/myminion")
+        assert result == "/var/cache/salt/minions/myminion"
+
+    @pytest.mark.skip_on_windows(reason="POSIX paths only.")
+    def test_absolute_part_is_made_relative(self):
+        result = salt.utils.path.join("/var/cache/salt", "/etc/shadow")
+        assert result.startswith("/var/cache/salt"), (
+            "Absolute part '/etc/shadow' must not override root, got: " + result
+        )
