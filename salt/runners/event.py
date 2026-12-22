@@ -72,7 +72,7 @@ def send(tag, data=None):
         salt-run state.orchestrate orch.command pillar='{"exit_code": 1}'
     """
     data = data or {}
-    event = salt.utils.event.get_master_event(
+    with salt.utils.event.get_master_event(
         __opts__, __opts__["sock_dir"], listen=False
-    )
-    return event.fire_event(data, tag)
+    ) as event:
+        return event.fire_event(data, tag)

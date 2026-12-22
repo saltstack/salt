@@ -20,8 +20,8 @@ def pause(jid, state_id=None, duration=None):
     state id. This needs to pass in the jid of the running state and can
     optionally pass in a duration in seconds.
     """
-    minion = salt.minion.MasterMinion(__opts__)
-    minion.functions["state.pause"](jid, state_id, duration)
+    with salt.minion.MasterMinion(__opts__) as minion:
+        minion.functions["state.pause"](jid, state_id, duration)
 
 
 set_pause = salt.utils.functools.alias_function(pause, "set_pause")
@@ -31,8 +31,8 @@ def resume(jid, state_id=None):
     """
     Remove a pause from a jid, allowing it to continue
     """
-    minion = salt.minion.MasterMinion(__opts__)
-    minion.functions["state.resume"](jid, state_id)
+    with salt.minion.MasterMinion(__opts__) as minion:
+        minion.functions["state.resume"](jid, state_id)
 
 
 rm_pause = salt.utils.functools.alias_function(resume, "rm_pause")
@@ -46,8 +46,8 @@ def soft_kill(jid, state_id=None):
     If a state_id is not passed then the jid referenced will be safely exited
     at the beginning of the next state run.
     """
-    minion = salt.minion.MasterMinion(__opts__)
-    minion.functions["state.soft_kill"](jid, state_id)
+    with salt.minion.MasterMinion(__opts__) as minion:
+        minion.functions["state.soft_kill"](jid, state_id)
 
 
 def orchestrate(
@@ -118,7 +118,6 @@ def orchestrate(
     if pillar is not None and not isinstance(pillar, dict):
         raise SaltInvocationError("Pillar data must be formatted as a dictionary")
     __opts__["file_client"] = "local"
-    minion = salt.minion.MasterMinion(__opts__)
 
     if pillarenv is None and "pillarenv" in __opts__:
         pillarenv = __opts__["pillarenv"]
@@ -127,19 +126,20 @@ def orchestrate(
     if orchestration_jid is None:
         orchestration_jid = salt.utils.jid.gen_jid(__opts__)
 
-    running = minion.functions["state.sls"](
-        mods,
-        test,
-        exclude,
-        pillar=pillar,
-        saltenv=saltenv,
-        pillarenv=pillarenv,
-        pillar_enc=pillar_enc,
-        __pub_jid=orchestration_jid,
-        orchestration_jid=orchestration_jid,
-        orchestration_user=orchestration_user,
-    )
-    ret = {"data": {minion.opts["id"]: running}, "outputter": "highstate"}
+    with salt.minion.MasterMinion(__opts__) as minion:
+        running = minion.functions["state.sls"](
+            mods,
+            test,
+            exclude,
+            pillar=pillar,
+            saltenv=saltenv,
+            pillarenv=pillarenv,
+            pillar_enc=pillar_enc,
+            __pub_jid=orchestration_jid,
+            orchestration_jid=orchestration_jid,
+            orchestration_user=orchestration_user,
+        )
+        ret = {"data": {minion.opts["id"]: running}, "outputter": "highstate"}
     res = __utils__["state.check_result"](ret["data"])
     if res:
         ret["retcode"] = 0
@@ -172,11 +172,11 @@ def orchestrate_single(fun, name, test=None, queue=False, pillar=None, **kwargs)
             raise SaltInvocationError("Pillar data must be formatted as a dictionary")
 
     __opts__["file_client"] = "local"
-    minion = salt.minion.MasterMinion(__opts__)
-    running = minion.functions["state.single"](
-        fun, name, test=None, queue=False, **kwargs
-    )
-    ret = {minion.opts["id"]: running}
+    with salt.minion.MasterMinion(__opts__) as minion:
+        running = minion.functions["state.single"](
+            fun, name, test=None, queue=False, **kwargs
+        )
+        ret = {minion.opts["id"]: running}
     __jid_event__.fire_event({"data": ret, "outputter": "highstate"}, "progress")
     return ret
 
@@ -203,11 +203,11 @@ def orchestrate_high(data, test=None, queue=False, pillar=None, **kwargs):
     if pillar is not None and not isinstance(pillar, dict):
         raise SaltInvocationError("Pillar data must be formatted as a dictionary")
     __opts__["file_client"] = "local"
-    minion = salt.minion.MasterMinion(__opts__)
-    running = minion.functions["state.high"](
-        data, test=None, queue=False, pillar=pillar, **kwargs
-    )
-    ret = {minion.opts["id"]: running}
+    with salt.minion.MasterMinion(__opts__) as minion:
+        running = minion.functions["state.high"](
+            data, test=None, queue=False, pillar=pillar, **kwargs
+        )
+        ret = {minion.opts["id"]: running}
     __jid_event__.fire_event({"data": ret, "outputter": "highstate"}, "progress")
     return ret
 
@@ -239,19 +239,17 @@ def orchestrate_show_sls(
         raise SaltInvocationError("Pillar data must be formatted as a dictionary")
 
     __opts__["file_client"] = "local"
-    minion = salt.minion.MasterMinion(__opts__)
-    running = minion.functions["state.show_sls"](
-        mods,
-        test,
-        queue,
-        pillar=pillar,
-        pillarenv=pillarenv,
-        pillar_enc=pillar_enc,
-        saltenv=saltenv,
-    )
-
-    ret = {minion.opts["id"]: running}
-    return ret
+    with salt.minion.MasterMinion(__opts__) as minion:
+        running = minion.functions["state.show_sls"](
+            mods,
+            test,
+            queue,
+            pillar=pillar,
+            pillarenv=pillarenv,
+            pillar_enc=pillar_enc,
+            saltenv=saltenv,
+        )
+        return {minion.opts["id"]: running}
 
 
 orch_show_sls = salt.utils.functools.alias_function(
@@ -316,16 +314,15 @@ def graph(
         )
 
     __opts__["file_client"] = "local"
-    minion = salt.minion.MasterMinion(__opts__)
-
-    return minion.functions["state.graph"](
-        mods,
-        test=test,
-        pillar=pillar,
-        saltenv=saltenv,
-        pillarenv=pillarenv,
-        pillar_enc=pillar_enc,
-    )
+    with salt.minion.MasterMinion(__opts__) as minion:
+        return minion.functions["state.graph"](
+            mods,
+            test=test,
+            pillar=pillar,
+            saltenv=saltenv,
+            pillarenv=pillarenv,
+            pillar_enc=pillar_enc,
+        )
 
 
 def graph_highstate(
@@ -379,13 +376,12 @@ def graph_highstate(
         )
 
     __opts__["file_client"] = "local"
-    minion = salt.minion.MasterMinion(__opts__)
-
-    return minion.functions["state.graph_highstate"](
-        pillar=pillar,
-        pillarenv=pillarenv,
-        pillar_enc=pillar_enc,
-    )
+    with salt.minion.MasterMinion(__opts__) as minion:
+        return minion.functions["state.graph_highstate"](
+            pillar=pillar,
+            pillarenv=pillarenv,
+            pillar_enc=pillar_enc,
+        )
 
 
 def event(

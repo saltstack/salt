@@ -1037,8 +1037,8 @@ class RemoteFuncs:
                 "conf_file": self.opts["conf_file"],
             }
         )
-        runner = salt.runner.Runner(opts)
-        return runner.run()
+        with salt.runner.Runner(opts) as runner:
+            return runner.run()
 
     def pub_ret(self, load, skip_verify=False):
         """

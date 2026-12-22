@@ -35,7 +35,7 @@ def cmd(name, fun=None, arg=(), **kwargs):
     ret = {"name": name, "changes": {}, "comment": "", "result": True}
     if fun is None:
         fun = name
-    client = salt.wheel.WheelClient(__opts__)
     low = {"fun": fun, "arg": arg, "kwargs": kwargs}
-    client.cmd_async(low)
+    with salt.wheel.WheelClient(__opts__) as client:
+        client.cmd_async(low)
     return ret

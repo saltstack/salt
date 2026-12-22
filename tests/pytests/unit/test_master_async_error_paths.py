@@ -405,14 +405,11 @@ async def test_clear_runner_exception_is_wrapped_in_error_shape():
         "username": "u",
     }
     clear.ckminions.runner_check.return_value = True
-    with patch(
-        "salt.runner.RunnerClient",
-        MagicMock(
-            return_value=MagicMock(
-                asynchronous=MagicMock(side_effect=RuntimeError("boom"))
-            )
-        ),
-    ):
+    with patch("salt.runner.RunnerClient") as runner_client:
+        runner_client.return_value.__exit__.return_value = None
+        runner_client.return_value.__enter__.return_value.asynchronous.side_effect = (
+            RuntimeError("boom")
+        )
         ret = await clear.runner(
             {"eauth": "pam", "username": "u", "password": "p", "fun": "foo"}
         )

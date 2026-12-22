@@ -446,5 +446,5 @@ def runner(fun, arg=None, timeout=5):
         arg = []
 
     # Create and run the runner
-    runner = salt.runner.RunnerClient(__opts__["__master_opts__"])
-    return runner.cmd(fun, arg)
+    with salt.runner.RunnerClient(__opts__["__master_opts__"]) as client:
+        return client.cmd(fun, arg)

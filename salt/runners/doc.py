@@ -28,9 +28,8 @@ def runner():
 
         salt-run doc.runner
     """
-    client = salt.runner.RunnerClient(__opts__)
-    ret = client.get_docs()
-    return ret
+    with salt.runner.RunnerClient(__opts__) as client:
+        return client.get_docs()
 
 
 def wheel():
@@ -43,9 +42,8 @@ def wheel():
 
         salt-run doc.wheel
     """
-    client = salt.wheel.Wheel(__opts__)
-    ret = client.get_docs()
-    return ret
+    with salt.wheel.Wheel(__opts__) as client:
+        return client.get_docs()
 
 
 def execution():

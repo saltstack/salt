@@ -912,35 +912,41 @@ class SSH(MultiprocessingStateMixin):
                 jid, job_load
             )
 
-        for ret, retcode in self.handle_ssh(mine=mine):
-            host = next(iter(ret))
-            self.cache_job(jid, host, ret[host], fun)
-            if self.event:
-                id_, data = next(iter(ret.items()))
-                if not isinstance(data, dict):
-                    data = {"return": data}
-                if "id" not in data:
-                    data["id"] = id_
-                if "fun" not in data:
-                    data["fun"] = fun
-                if "fun_args" not in data:
-                    data["fun_args"] = args
-                if "retcode" not in data:
-                    data["retcode"] = retcode
-                if "success" not in data:
-                    data["success"] = data["retcode"] == salt.defaults.exitcodes.EX_OK
-                if "return" not in data:
-                    if data["success"]:
-                        data["return"] = data.get("stdout")
-                    else:
-                        data["return"] = data.get("stderr", data.get("stdout"))
-                data["jid"] = (
-                    jid  # make the jid in the payload the same as the jid in the tag
-                )
-                self.event.fire_event(
-                    data, salt.utils.event.tagify([jid, "ret", host], "job")
-                )
-            yield ret
+        try:
+            for ret, retcode in self.handle_ssh(mine=mine):
+                host = next(iter(ret))
+                self.cache_job(jid, host, ret[host], fun)
+                if self.event:
+                    id_, data = next(iter(ret.items()))
+                    if not isinstance(data, dict):
+                        data = {"return": data}
+                    if "id" not in data:
+                        data["id"] = id_
+                    if "fun" not in data:
+                        data["fun"] = fun
+                    if "fun_args" not in data:
+                        data["fun_args"] = args
+                    if "retcode" not in data:
+                        data["retcode"] = retcode
+                    if "success" not in data:
+                        data["success"] = (
+                            data["retcode"] == salt.defaults.exitcodes.EX_OK
+                        )
+                    if "return" not in data:
+                        if data["success"]:
+                            data["return"] = data.get("stdout")
+                        else:
+                            data["return"] = data.get("stderr", data.get("stdout"))
+                    data["jid"] = (
+                        jid  # make the jid in the payload the same as the jid in the tag
+                    )
+                    self.event.fire_event(
+                        data, salt.utils.event.tagify([jid, "ret", host], "job")
+                    )
+                yield ret
+        finally:
+            if self.event is not None:
+                self.event.destroy()
 
     def cache_job(self, jid, id_, ret, fun):
         """
@@ -1109,8 +1115,8 @@ class SSH(MultiprocessingStateMixin):
         finally:
             if os.path.exists(proc_file):
                 os.remove(proc_file)
-        if self.event is not None:
-            self.event.destroy()
+            if self.event is not None:
+                self.event.destroy()
         if self.opts.get("static"):
             salt.output.display_output(sret, outputter, self.opts)
 

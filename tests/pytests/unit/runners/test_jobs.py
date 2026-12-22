@@ -17,6 +17,21 @@ def configure_loader_modules():
     }
 
 
+class _MasterMinionDouble:
+    """
+    Context manager support shared by the MasterMinion doubles below
+    """
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
 def test_list_jobs_with_search_target():
     """
     test jobs.list_jobs runner with search_target args
@@ -43,12 +58,9 @@ def test_list_jobs_with_search_target():
     def return_mock_jobs():
         return mock_jobs_cache
 
-    class MockMasterMinion:
+    class MockMasterMinion(_MasterMinionDouble):
 
         returners = {"local_cache.get_jids": return_mock_jobs}
-
-        def __init__(self, *args, **kwargs):
-            pass
 
     returns = {
         "all": mock_jobs_cache,
@@ -139,12 +151,9 @@ def test_list_jobs_search_metadata_state_apply():
     def return_mock_jobs():
         return mock_jobs_cache
 
-    class MockMasterMinion:
+    class MockMasterMinion(_MasterMinionDouble):
 
         returners = {"local_cache.get_jids": return_mock_jobs}
-
-        def __init__(self, *args, **kwargs):
-            pass
 
     with patch.object(salt.minion, "MasterMinion", MockMasterMinion):
         result = jobs.list_jobs(search_metadata={"task_id": "bb52013a"})

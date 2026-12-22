@@ -45,6 +45,12 @@ class Mockrunner:
         def __init__(self, opts):
             pass
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
         @property
         def functions(self):
             return sysmod.__salt__

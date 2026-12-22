@@ -49,6 +49,6 @@ def cmd(name, func=None, arg=(), **kwargs):
     local_opts.update(__opts__)
     local_opts["async"] = True  # ensure this will be run asynchronous
     local_opts.update({"fun": func, "arg": arg, "kwarg": kwargs})
-    runner = salt.runner.Runner(local_opts)
-    runner.run()
+    with salt.runner.Runner(local_opts) as runner:
+        runner.run()
     return ret

@@ -8,7 +8,7 @@ import salt.config
 import salt.utils.reactor
 import salt.utils.user
 from salt.runners import state as state_runner
-from tests.support.mock import Mock, patch
+from tests.support.mock import MagicMock, Mock, patch
 
 REACTOR_SLS = """
 run_orch:
@@ -30,14 +30,20 @@ def configure_loader_modules():
     return {state_runner: {"__opts__": {}, "__jid_event__": Mock()}}
 
 
+def _mock_master_minion(functions):
+    mock_master_minion = MagicMock()
+    mock_master_minion.__enter__.return_value = mock_master_minion
+    mock_master_minion.functions = functions
+    mock_master_minion.opts = {"id": "dummy"}
+    return mock_master_minion
+
+
 def test_orchestrate_single_passes_pillar():
     """
     test state.orchestrate_single passes given pillar to state.single
     """
-    mock_master_minion = Mock()
     mock_state_single = Mock()
-    mock_master_minion.functions = {"state.single": mock_state_single}
-    mock_master_minion.opts = {"id": "dummy"}
+    mock_master_minion = _mock_master_minion({"state.single": mock_state_single})
     test_pillar = {"test_entry": "exists"}
     with patch("salt.minion.MasterMinion", Mock(return_value=mock_master_minion)):
         state_runner.orchestrate_single(
@@ -50,10 +56,8 @@ def test_orchestrate_single_does_not_pass_none_pillar():
     """
     test state.orchestrate_single does not pass pillar=None to state.single
     """
-    mock_master_minion = Mock()
     mock_state_single = Mock()
-    mock_master_minion.functions = {"state.single": mock_state_single}
-    mock_master_minion.opts = {"id": "dummy"}
+    mock_master_minion = _mock_master_minion({"state.single": mock_state_single})
     with patch("salt.minion.MasterMinion", Mock(return_value=mock_master_minion)):
         state_runner.orchestrate_single(
             fun="pillar.get", name="test_entry", pillar=None
@@ -62,9 +66,7 @@ def test_orchestrate_single_does_not_pass_none_pillar():
 
 
 def _orchestrate():
-    mock_master_minion = Mock()
-    mock_master_minion.functions = {"state.sls": Mock(return_value={})}
-    mock_master_minion.opts = {"id": "dummy"}
+    mock_master_minion = _mock_master_minion({"state.sls": Mock(return_value={})})
     with patch.dict(state_runner.__opts__, {"user": "salt"}), patch.object(
         state_runner,
         "__utils__",

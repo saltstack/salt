@@ -210,10 +210,10 @@ def down(
         timeout=timeout,
         gather_job_timeout=gather_job_timeout,
     ).get("down", [])
-    for minion in ret:
-        if removekeys:
-            wheel = salt.wheel.Wheel(__opts__)
-            wheel.call_func("key.delete", match=minion)
+    if removekeys and ret:
+        with salt.wheel.Wheel(__opts__) as wheel:
+            for minion in ret:
+                wheel.call_func("key.delete", match=minion)
     return ret
 
 

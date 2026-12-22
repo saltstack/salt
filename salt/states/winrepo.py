@@ -84,8 +84,8 @@ def genrepo(name, force=False, allow_empty=False):
     if not execute and not force:
         return ret
 
-    runner = salt.runner.RunnerClient(master_config)
-    runner_ret = runner.cmd("winrepo.genrepo", [])
+    with salt.runner.RunnerClient(master_config) as runner:
+        runner_ret = runner.cmd("winrepo.genrepo", [])
     ret["changes"] = {"winrepo": runner_ret}
     if isinstance(runner_ret, dict) and runner_ret == {} and not allow_empty:
         os.remove(winrepo_cachefile)

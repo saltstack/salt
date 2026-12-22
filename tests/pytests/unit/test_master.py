@@ -4123,6 +4123,7 @@ async def test_clearfuncs_runner_offloads_asynchronous_launch_to_executor():
     fake_pub = {"jid": "20260101000000000000", "tag": "salt/run/x"}
 
     runner_client = MagicMock()
+    runner_client.__enter__.return_value = runner_client
     runner_client.asynchronous = MagicMock(return_value=fake_pub)
 
     loop = asyncio.get_running_loop()
@@ -4144,6 +4145,7 @@ async def test_clearfuncs_runner_offloads_asynchronous_launch_to_executor():
     assert len(calls) == 1
     assert calls[0][0] is None
     runner_client.asynchronous.assert_called_once()
+    runner_client.__exit__.assert_called_once()
 
 
 # --- wheel -----------------------------------------------------------------
