@@ -1184,6 +1184,73 @@ def test_del_repo_error():
         assert result == expected
 
 
+@pytest.mark.parametrize(
+    "repo",
+    [
+        "../escaped",
+        "sub/dir",
+        "/absolute",
+        "a]\nenabled=0\n[b",
+        "with space",
+        "",
+    ],
+)
+def test_mod_repo_create_invalid_repo_id(tmp_path, repo):
+    """
+    pkg.mod_repo refuses to create a repo whose ID is not a valid repo ID,
+    instead of using it in the name and the section header of a new file
+    """
+    repo_dir = tmp_path / "yum.repos.d"
+    repo_dir.mkdir()
+    with pytest.raises(SaltInvocationError, match="not a valid repo ID"):
+        yumpkg.mod_repo(
+            repo,
+            basedir=str(repo_dir),
+            name="Example",
+            baseurl="http://example.invalid/",
+        )
+    # nothing was written, inside or outside of the repo directory
+    assert [path for path in tmp_path.rglob("*") if path.is_file()] == []
+
+
+def test_mod_repo_create_valid_repo_id(tmp_path):
+    """
+    pkg.mod_repo creates a repo for an ID made of all the allowed characters
+    """
+    repo_dir = tmp_path / "yum.repos.d"
+    repo_dir.mkdir()
+    repo = "Example-repo_1.2:x86_64"
+    repofile = f"{repo_dir}/{repo}.repo"
+    ret = yumpkg.mod_repo(
+        repo,
+        basedir=str(repo_dir),
+        name="Example",
+        baseurl="http://example.invalid/",
+    )
+    assert ret == {
+        repofile: {repo: {"name": "Example", "baseurl": "http://example.invalid/"}}
+    }
+    assert [str(path) for path in tmp_path.rglob("*") if path.is_file()] == [repofile]
+    parsed = configparser.ConfigParser()
+    parsed.read(repofile)
+    assert parsed.sections() == [repo]
+
+
+def test_mod_repo_modify_existing_repo_id_not_checked(tmp_path):
+    """
+    A repo that already exists can still be modified, whatever its ID is
+    """
+    repo_dir = tmp_path / "yum.repos.d"
+    repo_dir.mkdir()
+    repofile = repo_dir / "existing.repo"
+    repofile.write_text(
+        "[existing repo]\nname=Existing\nbaseurl=http://example.invalid/\n"
+    )
+    ret = yumpkg.mod_repo("existing repo", basedir=str(repo_dir), enabled=0)
+    assert ret[str(repofile)]["existing repo"]["enabled"] == 0
+    assert "enabled=0" in repofile.read_text()
+
+
 def test_del_repo_single_file():
     basedir = "/mr/krabs"
     ret_dict = {

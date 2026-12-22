@@ -47,6 +47,13 @@ log = logging.getLogger(__name__)
 
 __HOLD_PATTERN = r"[\w+]+(?:[.-][^-]+)*"
 
+# Characters allowed in a repo ID. yum, dnf and dnf5 all use the same set and
+# ignore or reject a repo whose ID has any other character:
+# yum:  yum/misc.py, validate_repoid() (line 1307)
+# dnf:  dnf/repo.py, _REPOID_CHARS (line 54)
+# dnf5: libdnf5/repo/repo.cpp, REPOID_CHARS (line 21)
+_REPO_ID_CHARS = frozenset(string.ascii_letters + string.digits + "-_.:")
+
 # dnf5 stores version locks in a TOML file rather than the legacy plain
 # text output exposed by ``dnf versionlock list``. The path is fixed in
 # upstream dnf5; tests override this constant.
@@ -3291,6 +3298,16 @@ def mod_repo(repo, basedir=None, **kwargs):
                 "The repo does not exist and needs to be created, but none "
                 "of the following basedir directories exist: {}".format(basedirs)
             )
+        if not use_copr:
+            # The repo ID becomes the name of the new file and its section
+            # header, so only accept what yum and dnf accept as a repo ID.
+            if not repo or not _REPO_ID_CHARS.issuperset(repo):
+                raise SaltInvocationError(
+                    "The repo does not exist and needs to be created, but "
+                    f"{repo!r} is not a valid repo ID. A repo ID may only "
+                    "contain ASCII letters, digits and the characters "
+                    "'-', '_', '.' and ':'"
+                )
         repofile = f"{newdir}/{repo}.repo"
         if use_copr:
             # Is copr plugin installed?
