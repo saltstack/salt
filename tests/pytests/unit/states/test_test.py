@@ -437,6 +437,24 @@ def test_check_pillar_present():
         assert test.check_pillar("salt", present="my_pillar") == ret
 
 
+def test_check_pillar_type_check_does_not_leak_value():
+    """Type checks see the real pillar value and the return does not expose it."""
+    pillar_value = 987654321
+
+    def pillar_get(key, default=None, **kwargs):
+        if key != "my_pillar":
+            return default
+        return pillar_value
+
+    pillar_mock = MagicMock(side_effect=pillar_get)
+    with patch.dict(test.__salt__, {"pillar.get": pillar_mock}):
+        ret = test.check_pillar("salt", integer="my_pillar")
+
+    assert ret == {"name": "salt", "changes": {}, "result": True, "comment": ""}
+    assert str(pillar_value) not in repr(ret)
+    pillar_mock.assert_called_once_with("my_pillar", None)
+
+
 def test_check_pillar_string():
     """
     Test to ensure the check_pillar function works properly with the 'key_type'
