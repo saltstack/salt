@@ -39,9 +39,7 @@ Findings covered
   ``publish_drain_timeout`` seconds (default 5 s).  Fix: cancel those
   drain tasks in ``_discard_slow_client`` so the closures release.
 
-All four tests are marked ``xfail(strict=True)`` because they encode
-the post-fix contract; they will start failing loudly (and CI will
-notice) the moment the fix ships and the ``xfail`` needs to come off.
+All four findings are fixed; these tests keep them that way.
 """
 
 import asyncio
@@ -52,6 +50,7 @@ import tornado.ioloop
 import tornado.iostream
 
 import salt.config
+import salt.payload
 import salt.transport.tcp
 import salt.utils.msgpack
 from tests.support.mock import MagicMock, patch
@@ -141,18 +140,6 @@ async def test_pub_server_stream_read_unpacker_has_max_buffer_size_cap(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "unfixed on 3008.x head as of 2026-08-26 -- "
-        "salt.config.apply_master_config() forces ipc_write_buffer=0 when "
-        "the operator hasn't set it, so slow subscribers can grow the "
-        "per-stream write buffer to ~47 MB before publish_drain_timeout "
-        "fires (fuzz report "
-        "agents/reports/fuzz-pubserverchannel-3008x-20260826-0918.md, "
-        "recommendation R2-2026-08 / P3)"
-    ),
-)
 def test_master_default_ipc_write_buffer_is_bounded(tmp_path):
     """
     Post-fix contract: a master config with no ``ipc_write_buffer``
@@ -185,6 +172,17 @@ def test_master_default_ipc_write_buffer_is_bounded(tmp_path):
         "slow-subscriber writes trip StreamBufferFullError instead of "
         "growing the tornado _StreamBuffer without bound"
     )
+
+
+def test_master_ipc_write_buffer_zero_stays_unlimited(tmp_path):
+    conf_file = tmp_path / "master"
+    conf_file.write_text(f"root_dir: {tmp_path}\nipc_write_buffer: 0\n")
+    assert salt.config.master_config(str(conf_file))["ipc_write_buffer"] == 0
+
+
+def test_master_default_ipc_write_buffer_fits_largest_payload():
+    default = salt.config.apply_master_config()["ipc_write_buffer"]
+    assert default > salt.payload._DEFAULT_MAX_PAYLOAD_SIZE
 
 
 # ---------------------------------------------------------------------------

@@ -110,6 +110,8 @@ def _gather_buffer_space():
 # For the time being this will be a fixed calculation
 # TODO: Allow user configuration
 _DFLT_IPC_WBUFFER = int(_gather_buffer_space() * 0.5)
+# Must stay above salt.payload._DEFAULT_MAX_PAYLOAD_SIZE so one large message still fits
+_DFLT_MASTER_IPC_WBUFFER = 128 << 20
 # TODO: Reserved for future use
 _DFLT_IPC_RBUFFER = int(_gather_buffer_space() * 0.5)
 
@@ -4931,7 +4933,7 @@ def apply_master_config(overrides=None, defaults=None):
     if overrides.get("ipc_write_buffer", "") == "dynamic":
         opts["ipc_write_buffer"] = _DFLT_IPC_WBUFFER
     if "ipc_write_buffer" not in overrides:
-        opts["ipc_write_buffer"] = 0
+        opts["ipc_write_buffer"] = _DFLT_MASTER_IPC_WBUFFER
     using_ip_for_id = False
     append_master = False
     if not opts.get("id"):

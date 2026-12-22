@@ -176,7 +176,7 @@ def _cap_stream_write_buffer(stream, opts):
     ``StreamBufferFullError`` at the ceiling so the caller can drop the
     peer / apply backpressure instead of silently ballooning.
 
-    ``0`` / unset preserves the historical unbounded behavior (opt-in).
+    ``0`` / unset means unbounded; ``master_config`` sets a bounded default.
     Existing sites that apply the same cap on the server-side accepted
     streams (see ``PubServer._apply_write_buffer_cap`` and the
     ``SaltMessageServer`` kwarg) already use this opt; this helper is
