@@ -168,6 +168,12 @@ round about 16 connection attempts a second. These values should be altered to
 values that match your environment. Keep in mind though, that it may grow over
 time and that more minions might raise the problem again.
 
+The TCP transport does not use recon_default. A minion on the TCP transport
+starts at :conf_minion:`tcp_reconnect_backoff` seconds, doubles the wait after
+each failed attempt in a row up to recon_max, and with recon_randomize waits a
+random time between half the wait and the full wait. See
+:ref:`the TCP transport documentation <tcp-reconnecting>` for details.
+
 Too many minions returning at once
 ----------------------------------
 
