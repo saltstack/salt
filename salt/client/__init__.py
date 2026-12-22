@@ -695,6 +695,13 @@ class LocalClient:
 
         :param batch: The batch identifier of systems to execute on
 
+        Minions that do not return are only reported as such if
+        ``expect_minions=True`` is passed, in which case each one is yielded
+        as ``{minion_id: {"failed": True}}``. A function which itself returns
+        that dictionary cannot be told apart from this. With ``raw=True`` the
+        entry is shaped like the other raw returns instead:
+        ``{"data": {"id": minion_id, "return": {}, "retcode": 0, "failed": True}}``.
+
         :returns: A generator of minion returns
 
         .. code-block:: python
@@ -724,6 +731,7 @@ class LocalClient:
             "batch": batch,
             "failhard": kwargs.get("failhard", self.opts.get("failhard", False)),
             "raw": kwargs.get("raw", False),
+            "expect_minions": kwargs.get("expect_minions", False),
         }
 
         if "timeout" in kwargs:
@@ -747,7 +755,14 @@ class LocalClient:
             if key not in opts:
                 opts[key] = val
         batch = salt.cli.batch.Batch(opts, eauth=eauth, quiet=True)
+        # ``saltutil`` needs the marker object itself, to tell it apart from an
+        # equal return value. Everyone else gets a copy they are free to modify.
+        keep_marker = kwargs.get("_keep_no_return_marker", False)
         for ret, _ in batch.run():
+            if opts["expect_minions"] and not keep_marker:
+                for key, value in ret.items():
+                    if value is salt.utils.batch_state.NO_RETURN:
+                        ret[key] = dict(value)
             yield ret
 
     def cmd(

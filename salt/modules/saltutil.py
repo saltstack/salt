@@ -35,6 +35,7 @@ import salt.payload
 import salt.runner
 import salt.state
 import salt.utils.args
+import salt.utils.batch_state
 import salt.utils.event
 import salt.utils.extmods
 import salt.utils.files
@@ -1852,6 +1853,8 @@ def _exec(
     if batch:
         _cmd = client.cmd_batch
         cmd_kwargs.update({"batch": batch})
+        if kwargs.get("expect_minions"):
+            cmd_kwargs["_keep_no_return_marker"] = True
     elif subset:
         _cmd = client.cmd_subset
         cmd_kwargs.update({"subset": subset, "cli": True})
@@ -1871,6 +1874,10 @@ def _exec(
     if batch:
         old_ret, fcn_ret = fcn_ret, {}
         for key, value in old_ret.items():
+            if value is salt.utils.batch_state.NO_RETURN:
+                # Same shape cmd_iter uses for a minion that did not return.
+                fcn_ret[key] = dict(value)
+                continue
             fcn_ret[key] = {
                 "out": (
                     value.get("out", "highstate")

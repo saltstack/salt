@@ -80,6 +80,9 @@ class Batch:
         ping_gen = self.local.cmd_iter(
             *args,
             gather_job_timeout=self.opts["gather_job_timeout"],
+            # Report targets which the publisher cannot list itself, such as
+            # minions that only a syndic knows about.
+            expect_minions=bool(self.opts.get("expect_minions")),
             **self.pub_kwargs,
         )
 
@@ -107,6 +110,10 @@ class Batch:
                             "minion '%s' failed test.ping - will be returned as a down minion",
                             m,
                         )
+                        # A target the publisher reports as missing is not in
+                        # its ``minions`` list, so count it as down here.
+                        if self.opts.get("expect_minions"):
+                            nret.add(m)
                     else:
                         fret.add(m)
 
@@ -150,10 +157,24 @@ class Batch:
         when ``raw=True``).  Minion returns carrying ``failed: True``
         (and ``failhard`` halt events) are recorded internally but not
         yielded, preserving the pre-Phase-2 yield shape.
+
+        With ``expect_minions`` set in ``opts``, a minion that did not
+        answer the initial ping, or did not return after the job was sent
+        to it, is yielded as :meth:`_no_return` builds it, with retcode 0.
         """
         self.minions, self.ping_gen, self.down_minions = self.gather_minions()
+        expect_minions = self.opts.get("expect_minions", False)
+        raw_mode = bool(self.opts.get("raw"))
+        # Yielded after the dispatched minions: ``saltutil.cmd`` stops reading
+        # once it has one yield per listed target.
+        down_returns = (
+            [(self._no_return(m, raw_mode), 0) for m in self.down_minions]
+            if expect_minions
+            else []
+        )
 
         if not self.minions:
+            yield from down_returns
             return
 
         batch_jid = salt.utils.jid.gen_jid(self.opts)
@@ -196,7 +217,6 @@ class Batch:
             show_verbose = False
 
         return_value = self.opts.get("return", self.opts.get("ret", ""))
-        raw_mode = bool(self.opts.get("raw"))
 
         iters = []
         minion_tracker = {}  # iter -> {"minions": [...], "active": bool}
@@ -211,6 +231,9 @@ class Batch:
         found = None if self.opts.get("order_masters") else set()
         # IDs already yielded, with their return or as not returned.
         reported = set()
+        # IDs an iterator marked as missing, for ``expect_minions``. The return
+        # can still be read after the marker, so they are yielded at the end.
+        unanswered = {}
         # We retain the raw return objects (event envelopes in raw mode,
         # minion-return dicts otherwise) separately from the normalized
         # data fed to the state machine so display_output and the yield
@@ -279,6 +302,13 @@ class Batch:
                         "active": True,
                     }
 
+                if expect_minions:
+                    for minion_id, data in new_returns.items():
+                        if data.get("failed") is True:
+                            unanswered[minion_id] = None
+                        else:
+                            unanswered.pop(minion_id, None)
+
                 halted_mid_yield = False
                 for minion_id, data in new_returns.items():
                     # A return arriving after the minion was reported as not
@@ -312,7 +342,9 @@ class Batch:
                     if minion_id in reported:
                         continue
                     reported.add(minion_id)
-                    if raw_mode:
+                    if expect_minions:
+                        yield self._no_return(minion_id, raw_mode), 0
+                    elif raw_mode:
                         yield {"data": {"id": minion_id, "return": {}, "retcode": 0}}, 0
                     else:
                         yield {minion_id: {}}, 0
@@ -338,6 +370,10 @@ class Batch:
                     if not salt.utils.batch_state.is_batch_done(state):
                         time.sleep(0.02)
 
+            for minion_id in unanswered:
+                if minion_id not in reported:
+                    yield self._no_return(minion_id, raw_mode), 0
+            yield from down_returns
             output.on_batch_done(state)
         finally:
             terminal_tag = (
@@ -366,6 +402,19 @@ class Batch:
             # drain quiesces those warnings at the source.
             self._teardown_event_handle()
             self.local.destroy()
+
+    @staticmethod
+    def _no_return(minion_id, raw_mode):
+        """
+        What :meth:`run` yields for a minion without a return when
+        ``expect_minions`` is set. In raw mode it keeps the envelope shape of
+        the other returns.
+        """
+        if raw_mode:
+            return {
+                "data": {"id": minion_id, "return": {}, "retcode": 0, "failed": True}
+            }
+        return {minion_id: salt.utils.batch_state.NO_RETURN}
 
     def _poll_iterators(self, iters, minion_tracker, raw_mode, raw_by_minion):
         """

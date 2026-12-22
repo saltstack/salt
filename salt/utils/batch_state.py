@@ -27,6 +27,11 @@ import salt.utils.jid
 
 log = logging.getLogger(__name__)
 
+# Yielded by ``salt.cli.batch`` in place of a return value for a minion that did
+# not return, when ``expect_minions`` is set.  Test for it with ``is``: a
+# function can legitimately return an equal dict.
+NO_RETURN = {"failed": True}
+
 Action = collections.namedtuple(
     "Action",
     [
