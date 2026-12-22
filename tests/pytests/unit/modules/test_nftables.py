@@ -939,72 +939,67 @@ def test_get_policy():
     """
     Test the current policy for the specified table/chain
     """
-    list_rules_return = """
-    {
-      "nftables": [
+    list_rules_return = json.dumps(
         {
-          "table": {
-            "family": "ip",
-            "name": "filter",
-            "handle": 47
-          }
-        },
-        {
-          "chain": {
-            "family": "ip",
-            "table": "filter",
-            "name": "input",
-            "handle": 1,
-            "type": "filter",
-            "hook": "input",
-            "prio": 0,
-            "policy": "accept"
-          }
-        },
-        {
-          "chain": {
-            "family": "ip",
-            "table": "filter",
-            "name": "forward",
-            "handle": 2,
-            "type": "filter",
-            "hook": "forward",
-            "prio": 0,
-            "policy": "accept"
-          }
-        },
-        {
-          "chain": {
-            "family": "ip",
-            "table": "filter",
-            "name": "output",
-            "handle": 3,
-            "type": "filter",
-            "hook": "output",
-            "prio": 0,
-            "policy": "accept"
-          }
+            "nftables": [
+                {"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
+                {"table": {"family": "ip", "name": "filter", "handle": 47}},
+                {
+                    "chain": {
+                        "family": "ip",
+                        "table": "filter",
+                        "name": "input",
+                        "handle": 1,
+                        "type": "filter",
+                        "hook": "input",
+                        "prio": 0,
+                        "policy": "accept",
+                    }
+                },
+                {
+                    "chain": {
+                        "family": "ip",
+                        "table": "filter",
+                        "name": "custom",
+                        "handle": 2,
+                    }
+                },
+                {"table": {"family": "ip", "name": "firewall", "handle": 48}},
+                {
+                    "chain": {
+                        "family": "ip",
+                        "table": "firewall",
+                        "name": "input",
+                        "handle": 1,
+                        "type": "filter",
+                        "hook": "input",
+                        "prio": 10,
+                        "policy": "drop",
+                    }
+                },
+            ]
         }
-      ]
-    }
-    """
-    expected = json.loads(list_rules_return)
+    )
 
     assert (
         nftables.get_policy(table="filter", chain=None, family="ipv4")
         == "Error: Chain needs to be specified"
     )
 
-    with patch.object(nftables, "get_rules_json", MagicMock(return_value=expected)):
-        assert (
-            nftables.get_policy(table="filter", chain="input", family="ipv4")
-            == "accept"
-        )
+    # Mock the output of nft and not get_rules_json, so that the test sees the
+    # data in the shape that get_rules_json returns.
+    with patch.dict(
+        nftables.__salt__, {"cmd.run": MagicMock(return_value=list_rules_return)}
+    ):
+        assert nftables.get_policy(table="filter", chain="input") == "accept"
+        # A table can have any name, it is not the type of the chain
+        assert nftables.get_policy(table="firewall", chain="input") == "drop"
+        # A chain without a hook has no policy
+        assert nftables.get_policy(table="filter", chain="custom") is None
+        assert nftables.get_policy(table="filter", chain="missing") is None
 
-    with patch.object(nftables, "get_rules_json", MagicMock(return_value=expected)):
-        assert (
-            nftables.get_policy(table="filter", chain="missing", family="ipv4") is None
-        )
+    with patch.dict(nftables.__salt__, {"cmd.run": MagicMock(return_value="")}):
+        assert nftables.get_policy(table="filter", chain="input") is None
 
 
 # 'set_policy' function tests: 1
