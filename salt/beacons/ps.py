@@ -197,8 +197,14 @@ def beacon(config: list) -> list[dict[str, Any]]:
         process_name = next(iter(process.keys()))
         proc_config = process[process_name]
         expected_status = proc_config.get("status", "running")
+        username = proc_config.get("username", "")
 
-        found = [p for p in procs if _safe_name(p) == process_name]
+        found = [
+            p
+            for p in procs
+            if _safe_name(p) == process_name
+            and (not username or _safe_username(p) == username)
+        ]
 
         # Skip if the expected status condition is not met
         if (found and expected_status == "stopped") or (
@@ -207,15 +213,6 @@ def beacon(config: list) -> list[dict[str, Any]]:
             continue
 
         current_result: dict[str, Any] = {process_name: {}}
-        username = proc_config.get("username", "")
-
-        if username:
-            found = [
-                p
-                for p in procs
-                if _safe_name(p) == process_name and _safe_username(p) == username
-            ]
-
         current_result[process_name]["status"] = "running" if found else "stopped"
 
         current_result[process_name]["instances"] = (

@@ -267,6 +267,70 @@ def test_multiple_ps_select_by_username_running():
         ]
 
 
+def test_running_status_with_username_ignores_other_users_processes():
+    with patch(
+        "psutil.process_iter", autospec=True, spec_set=True
+    ) as mock_process_iter:
+        mock_process_iter.return_value = [
+            FakeProcess(
+                _name="w3svc.exe",
+                pid=4,
+                _username="DOMAIN\\bob",
+                _create_time=1306289803.47,
+            ),
+        ]
+        config = [
+            {
+                "processes": [
+                    {
+                        "w3svc.exe": {
+                            "status": "running",
+                            "username": "DOMAIN\\alice",
+                        }
+                    },
+                ]
+            }
+        ]
+
+        ret = ps.validate(config)
+        assert ret == (True, "Valid beacon configuration")
+
+        ret = ps.beacon(config)
+        assert ret == []
+
+
+def test_stopped_status_with_username_reports_absent_user_process():
+    with patch(
+        "psutil.process_iter", autospec=True, spec_set=True
+    ) as mock_process_iter:
+        mock_process_iter.return_value = [
+            FakeProcess(
+                _name="w3svc.exe",
+                pid=4,
+                _username="DOMAIN\\bob",
+                _create_time=1306289803.47,
+            ),
+        ]
+        config = [
+            {
+                "processes": [
+                    {
+                        "w3svc.exe": {
+                            "status": "stopped",
+                            "username": "DOMAIN\\alice",
+                        }
+                    },
+                ]
+            }
+        ]
+
+        ret = ps.validate(config)
+        assert ret == (True, "Valid beacon configuration")
+
+        ret = ps.beacon(config)
+        assert ret == [{"w3svc.exe": {"status": "stopped", "instances": []}}]
+
+
 def test_multiple_instances_of_ps_running():
     with patch(
         "psutil.process_iter", autospec=True, spec_set=True
