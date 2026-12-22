@@ -1177,17 +1177,13 @@ def get_policy(table="filter", chain=None, family="ipv4"):
 
     nft_family = _NFTABLES_FAMILIES[family]
 
-    rules = get_rules_json(family=nft_family)
+    for rule in get_rules_json(family=nft_family):
+        chain_info = rule.get("chain", {})
+        if chain_info.get("table") == table and chain_info.get("name") == chain:
+            # Only base chains have a policy
+            return chain_info.get("policy")
 
-    try:
-        for rule in rules["nftables"]:
-            if (
-                rule.get("chain", {}).get("name") == chain
-                and rule.get("chain", {}).get("type") == table
-            ):
-                return rule["chain"]["policy"]
-    except (KeyError, TypeError, ValueError):
-        return None
+    return None
 
 
 def set_policy(table="filter", chain=None, policy=None, family="ipv4"):
