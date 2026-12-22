@@ -523,6 +523,50 @@ async def test_tcppubserverpublisher_close_resolves_connecting_future_69187(io_l
                 await asyncio.sleep(0.05)
 
 
+async def test_tcppubserverpublisher_close_retrieves_done_connect_future(io_loop):
+    """
+    Regression test for #71064 (transport half).
+
+    When ``_connect()`` fails it calls
+    ``self._connecting_future.set_exception(e)`` (see
+    ``test_tcppubserverpublisher_close_during_connect_no_attribute_error_69187``).
+    That exception is only ever read back by a *subsequent* ``connect()``
+    call.  ``close()`` nulled ``_connecting_future`` without reading a
+    completed future's exception, so the dropped future reported
+    "Future exception was never retrieved" when asyncio GC'd it.
+
+    ``close()`` must consume a completed future's exception (and must not
+    trip over a cancelled one) before dropping it.
+    """
+    publisher = salt.transport.tcp._TCPPubServerPublisher(
+        host="127.0.0.1", port=4511, path=None, io_loop=io_loop
+    )
+    future = tornado.concurrent.Future()
+    future.set_exception(tornado.iostream.StreamClosedError("Stream is closed"))
+    publisher._connecting_future = future
+
+    publisher.close()
+
+    # ``_log_traceback`` is the flag asyncio checks at GC to decide whether
+    # a finished future's exception was ever retrieved; reading
+    # ``.exception()`` clears it.
+    assert future._log_traceback is False
+    assert publisher._connecting_future is None
+
+    # A cancelled connecting future must not break ``close()`` either.
+    publisher2 = salt.transport.tcp._TCPPubServerPublisher(
+        host="127.0.0.1", port=4511, path=None, io_loop=io_loop
+    )
+    cancelled = tornado.concurrent.Future()
+    cancelled.cancel()
+    publisher2._connecting_future = cancelled
+
+    publisher2.close()
+
+    assert cancelled.cancelled()
+    assert publisher2._connecting_future is None
+
+
 @pytest.mark.usefixtures("_squash_exepected_message_client_warning")
 async def test_message_client_cleanup_on_close(client_socket, temp_salt_master):
     """
@@ -1518,14 +1562,20 @@ def test_pub_server_close_falls_back_when_sync_wrapper_close_raises(master_opts)
     assert server.pub_sock is None
 
     # The raising exception must have been logged with a traceback so
-    # operators can see why the fallback path fired.
-    assert (
-        mock_log.error.called
-    ), "Expected log.error to record the SyncWrapper.close failure"
-    _, kwargs = mock_log.error.call_args
-    assert kwargs.get("exc_info") is True, (
-        "log.error must be called with exc_info=True so the traceback "
-        "surfaces alongside the failure message"
+    # operators can see why the fallback path fired.  Accept either
+    # ``log.error(..., exc_info=True)`` or ``log.exception(...)`` --
+    # Python's ``logger.exception`` is exactly ``logger.error`` with
+    # ``exc_info=True`` baked in, so the two are functionally equivalent
+    # for recording the stack alongside the message.  Salt #70998's
+    # drive-by cleanup on tcp.py switched this from the former to the
+    # latter; the test was written against the former.
+    error_logged_with_traceback = mock_log.error.called and (
+        mock_log.error.call_args.kwargs.get("exc_info") is True
+    )
+    exception_logged = mock_log.exception.called
+    assert error_logged_with_traceback or exception_logged, (
+        "Expected log.error(..., exc_info=True) or log.exception(...) "
+        "to record the SyncWrapper.close failure with a traceback"
     )
 
 

@@ -799,6 +799,11 @@ async def test_handle_pool_publish_clustered_master_id_68462(
     fake_master_key.decrypt.return_value = aes_bytes
     fake_peer_key = MagicMock()
     fake_peer_key.decrypt.return_value = digest
+    # Sender-dispatch mirror: the receiver checks ``key.key_type`` to
+    # decide between RSA-decrypt-of-digest and non-RSA verify-of-aes.
+    # These legacy tests are the RSA path; pin the attribute so the
+    # MagicMock does not accidentally fall into the non-RSA branch.
+    fake_peer_key.key_type = salt.crypt.KEY_TYPE_RSA
     # 3008.x's handle_pool_publish reads the peer pubkey via
     # ``self.master_key.fetch("peers/<bare>.pub")`` (the refactored
     # MasterKeys API) rather than the 3006.x/3007.x ``salt.crypt.PublicKey``
@@ -1715,8 +1720,14 @@ async def test_cluster_join_handler_skips_joiner_in_notify_broadcast(tmp_path):
     channel._discover_candidates = {joiner_id: (joiner_pub_pem, token)}
 
     # ---- Master key ---------------------------------------------------
+    # ``_cluster_decrypt`` reuses the already-loaded identity key via
+    # ``self.master_key.master_key.decrypt(...)``; mock it to return
+    # ``token.encode() + ""`` so the ``secret``/``key`` payloads decode
+    # to the expected value (secret == opts["cluster_secret"] == "").
+    token_bytes = token.encode() + b""
     fake_master_key = MagicMock()
     fake_master_key.master_rsa_path = str(tmp_path / "master.pem")
+    fake_master_key.master_key.decrypt.return_value = token_bytes
     channel.master_key = fake_master_key
 
     # ---- Pushers -----------------------------------------------------
@@ -1891,6 +1902,11 @@ async def test_auth_errors_replayed_under_their_own_tag(cluster_master_opts):
 
     fake_peer_key = MagicMock()
     fake_peer_key.decrypt.return_value = digest
+    # Sender-dispatch mirror: the receiver checks ``key.key_type`` to
+    # decide between RSA-decrypt-of-digest and non-RSA verify-of-aes.
+    # These legacy tests are the RSA path; pin the attribute so the
+    # MagicMock does not accidentally fall into the non-RSA branch.
+    fake_peer_key.key_type = salt.crypt.KEY_TYPE_RSA
 
     # 3008.x fetches peer public keys through ``MasterKeys`` (cache-backed),
     # not via ``salt.crypt.PublicKey(path)`` as earlier branches did.  Stub

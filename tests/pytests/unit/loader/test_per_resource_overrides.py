@@ -108,7 +108,7 @@ def test_no_override_exposes_only_common_resource_modules(loader_opts):
         loader_opts, "logical_test", resource_funcs=rfuncs, utils=utils
     )
 
-    common_prefixes = {"grains", "state", "saltutil", "sys", "test"}
+    common_prefixes = {"grains", "pillar", "state", "saltutil", "sys", "test"}
     stock_only_prefixes = {
         "cmd",
         "file",
