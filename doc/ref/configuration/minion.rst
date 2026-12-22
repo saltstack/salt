@@ -3663,6 +3663,27 @@ executed in a thread.
 
     multiprocessing: True
 
+.. conf_minion:: prevent_sleep
+
+``prevent_sleep``
+-----------------
+
+.. versionadded:: 3008.7
+
+Default: ``False``
+
+When enabled on Windows minions, Salt acquires a Windows kernel power request
+(``PowerRequestSystemRequired`` and ``PowerRequestExecutionRequired``) while
+executing minion daemon jobs, ``salt-call`` invocations, and user-configured
+scheduled jobs, releasing it when execution completes. Active requests can be
+inspected with ``powercfg /requests``. This setting has no effect on
+non-Windows platforms and does not override critical-battery hibernation or
+user-initiated sleep.
+
+.. code-block:: yaml
+
+    prevent_sleep: True
+
 .. conf_minion:: process_count_max
 
 ``process_count_max``

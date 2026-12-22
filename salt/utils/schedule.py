@@ -11,6 +11,7 @@ Requires that python-dateutil is installed on the minion.
 """
 
 
+import contextlib
 import copy
 import datetime
 import errno
@@ -763,6 +764,25 @@ class Schedule:
         """
         Execute this method in a multiprocess or thread
         """
+        job_name = data.get("name", "") if isinstance(data, dict) else ""
+        if (
+            sys.platform == "win32"
+            and self.opts.get("prevent_sleep", False)
+            and self.opts.get("__role") != "master"
+            and not job_name.startswith("__")
+        ):
+            import salt.utils.win_power as _win_power  # pylint: disable=import-outside-toplevel
+
+            sleep_ctx = _win_power.prevent_sleep(
+                f"Salt scheduled job {job_name}: {func}"
+            )
+        else:
+            sleep_ctx = contextlib.nullcontext()
+
+        with sleep_ctx:
+            return self._handle_func(multiprocessing_enabled, func, data, jid=jid)
+
+    def _handle_func(self, multiprocessing_enabled, func, data, jid=None):
         if (
             salt.utils.platform.spawning_platform()
             or self.opts.get("transport") == "zeromq"

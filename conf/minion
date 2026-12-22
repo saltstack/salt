@@ -803,6 +803,12 @@
 # for a full explanation.
 #multiprocessing: True
 
+# Prevent Windows minions from entering idle sleep while executing minion jobs,
+# salt-call invocations, or user-configured scheduled jobs. Uses Windows kernel
+# power requests (visible via ``powercfg /requests``) and has no effect on
+# non-Windows platforms.
+#prevent_sleep: False
+
 # Limit the maximum amount of processes or threads created by salt-minion.
 # This is useful to avoid resource exhaustion in case the minion receives more
 # publications than it is able to handle, as it limits the number of spawned
