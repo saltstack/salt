@@ -192,16 +192,16 @@ def update_git_repos(opts=None, clean=False, masterless=False):
                         key = next(iter(result))
                         result = result[key]
                 else:
-                    mminion = salt.minion.MasterMinion(opts)
-                    result = mminion.functions["state.single"](
-                        "git.latest",
-                        name=remote_url,
-                        rev=rev,
-                        branch="winrepo",
-                        target=gittarget,
-                        force_checkout=True,
-                        force_reset=True,
-                    )
+                    with salt.minion.MasterMinion(opts) as mminion:
+                        result = mminion.functions["state.single"](
+                            "git.latest",
+                            name=remote_url,
+                            rev=rev,
+                            branch="winrepo",
+                            target=gittarget,
+                            force_checkout=True,
+                            force_reset=True,
+                        )
                     if isinstance(result, list):
                         # Errors were detected
                         raise CommandExecutionError(

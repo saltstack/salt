@@ -1736,10 +1736,6 @@ class Map(Cloud):
                 map_ = self.opts["map_data"]
         else:
             # 'map' is provided, try to use it
-            local_minion_opts = copy.deepcopy(self.opts)
-            local_minion_opts["file_client"] = "local"
-            self.minion = salt.minion.MasterMinion(local_minion_opts)
-
             if not os.path.isfile(self.opts["map"]):
                 if not (self.opts["map"]).startswith("salt://"):
                     log.error(
@@ -1747,7 +1743,10 @@ class Map(Cloud):
                     )
                     raise SaltCloudNotFound()
             if (self.opts["map"]).startswith("salt://"):
-                cached_map = self.minion.functions["cp.cache_file"](self.opts["map"])
+                local_minion_opts = copy.deepcopy(self.opts)
+                local_minion_opts["file_client"] = "local"
+                with salt.minion.MasterMinion(local_minion_opts) as minion:
+                    cached_map = minion.functions["cp.cache_file"](self.opts["map"])
             else:
                 cached_map = self.opts["map"]
             try:

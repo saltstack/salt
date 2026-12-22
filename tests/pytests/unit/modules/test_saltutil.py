@@ -280,6 +280,12 @@ class _FakeClient:
         self._ret = ret
         self._exc = exc
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
     def cmd(self, name, **kwargs):
         if self._exc is not None:
             raise self._exc
@@ -350,6 +356,7 @@ def test_runner_runs_as_master_user_when_needed():
 
 def test_runner_runs_in_process_when_no_drop():
     rclient = MagicMock()
+    rclient.__enter__.return_value = rclient
     rclient.functions = {}
     rclient.cmd.return_value = "in-process"
     with patch.dict(saltutil.__opts__, {"master_job_cache": "local_cache"}):
@@ -379,6 +386,7 @@ def test_wheel_runs_as_master_user_when_needed():
 
 def test_wheel_runs_in_process_when_no_drop():
     wclient = MagicMock()
+    wclient.__enter__.return_value = wclient
     wclient.functions = {}
     wclient.cmd.return_value = "in-process"
     with patch.dict(saltutil.__opts__, {"__role": "master"}):

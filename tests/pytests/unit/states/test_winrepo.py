@@ -31,6 +31,12 @@ class MockRunnerClient:
             init method
             """
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
         @staticmethod
         def cmd(arg1, arg2):
             """

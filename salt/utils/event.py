@@ -195,8 +195,8 @@ def fire_args(opts, jid, tag_data, prefix=""):
     else:
         tag = tagify(tag_suffix, prefix)
         try:
-            _event = get_master_event(opts, opts["sock_dir"], listen=False)
-            _event.fire_event(tag_data, tag=tag)
+            with get_master_event(opts, opts["sock_dir"], listen=False) as _event:
+                _event.fire_event(tag_data, tag=tag)
         except Exception as exc:  # pylint: disable=broad-except
             # Don't let a problem here hold up the rest of the orchestration
             log.warning(

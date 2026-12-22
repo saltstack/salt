@@ -83,16 +83,16 @@ def active(display_progress=False):
             else:
                 ret[job["jid"]]["Running"].append({minion: job["pid"]})
 
-    mminion = salt.minion.MasterMinion(__opts__)
-    for jid in ret:
-        returner = _get_returner(
-            (__opts__["ext_job_cache"], __opts__["master_job_cache"])
-        )
-        data = mminion.returners[f"{returner}.get_jid"](jid)
-        if data:
-            for minion in data:
-                if minion not in ret[jid]["Returned"]:
-                    ret[jid]["Returned"].append(minion)
+    with salt.minion.MasterMinion(__opts__) as mminion:
+        for jid in ret:
+            returner = _get_returner(
+                (__opts__["ext_job_cache"], __opts__["master_job_cache"])
+            )
+            data = mminion.returners[f"{returner}.get_jid"](jid)
+            if data:
+                for minion in data:
+                    if minion not in ret[jid]["Returned"]:
+                        ret[jid]["Returned"].append(minion)
 
     return ret
 
@@ -131,10 +131,6 @@ def lookup_jid(
         salt-run jobs.lookup_jid 20130916125524463507 --out=highstate
     """
     ret = {}
-    mminion = salt.minion.MasterMinion(__opts__)
-    returner = _get_returner(
-        (__opts__["ext_job_cache"], ext_source, __opts__["master_job_cache"])
-    )
 
     try:
         data = list_job(jid, ext_source=ext_source, display_progress=display_progress)
@@ -193,7 +189,6 @@ def list_job(jid, ext_source=None, display_progress=False):
         salt-run jobs.list_job 20130916125524463507 --out=pprint
     """
     ret = {"jid": jid}
-    mminion = salt.minion.MasterMinion(__opts__)
     returner = _get_returner(
         (__opts__["ext_job_cache"], ext_source, __opts__["master_job_cache"])
     )
@@ -202,15 +197,16 @@ def list_job(jid, ext_source=None, display_progress=False):
             {"message": f"Querying returner: {returner}"}, "progress"
         )
 
-    job = mminion.returners[f"{returner}.get_load"](jid)
-    ret.update(_format_jid_instance(jid, job))
-    ret["Result"] = mminion.returners[f"{returner}.get_jid"](jid)
+    with salt.minion.MasterMinion(__opts__) as mminion:
+        job = mminion.returners[f"{returner}.get_load"](jid)
+        ret.update(_format_jid_instance(jid, job))
+        ret["Result"] = mminion.returners[f"{returner}.get_jid"](jid)
 
-    fstr = "{}.get_endtime".format(__opts__["master_job_cache"])
-    if __opts__.get("job_cache_store_endtime") and fstr in mminion.returners:
-        endtime = mminion.returners[fstr](jid)
-        if endtime:
-            ret["EndTime"] = endtime
+        fstr = "{}.get_endtime".format(__opts__["master_job_cache"])
+        if __opts__.get("job_cache_store_endtime") and fstr in mminion.returners:
+            endtime = mminion.returners[fstr](jid)
+            if endtime:
+                ret["EndTime"] = endtime
 
     return ret
 
@@ -308,9 +304,8 @@ def list_jobs(
         __jid_event__.fire_event(
             {"message": f"Querying returner {returner} for jobs."}, "progress"
         )
-    mminion = salt.minion.MasterMinion(__opts__)
-
-    ret = mminion.returners[f"{returner}.get_jids"]()
+    with salt.minion.MasterMinion(__opts__) as mminion:
+        ret = mminion.returners[f"{returner}.get_jids"]()
 
     mret = {}
     for item in ret:
@@ -403,12 +398,11 @@ def list_jobs_filter(
         __jid_event__.fire_event(
             {"message": f"Querying returner {returner} for jobs."}, "progress"
         )
-    mminion = salt.minion.MasterMinion(__opts__)
-
     fun = f"{returner}.get_jids_filter"
-    if fun not in mminion.returners:
-        raise NotImplementedError(f"'{fun}' returner function not implemented yet.")
-    ret = mminion.returners[fun](count, filter_find_job)
+    with salt.minion.MasterMinion(__opts__) as mminion:
+        if fun not in mminion.returners:
+            raise NotImplementedError(f"'{fun}' returner function not implemented yet.")
+        ret = mminion.returners[fun](count, filter_find_job)
 
     if outputter:
         return {"outputter": outputter, "data": ret}
@@ -431,24 +425,23 @@ def print_job(jid, ext_source=None):
     returner = _get_returner(
         (__opts__["ext_job_cache"], ext_source, __opts__["master_job_cache"])
     )
-    mminion = salt.minion.MasterMinion(__opts__)
+    with salt.minion.MasterMinion(__opts__) as mminion:
+        try:
+            job = mminion.returners[f"{returner}.get_load"](jid)
+            ret[jid] = _format_jid_instance(jid, job)
+        except TypeError:
+            ret[jid]["Result"] = (
+                "Requested returner {} is not available. Jobs cannot be "
+                "retrieved. Check master log for details.".format(returner)
+            )
+            return ret
+        ret[jid]["Result"] = mminion.returners[f"{returner}.get_jid"](jid)
 
-    try:
-        job = mminion.returners[f"{returner}.get_load"](jid)
-        ret[jid] = _format_jid_instance(jid, job)
-    except TypeError:
-        ret[jid]["Result"] = (
-            "Requested returner {} is not available. Jobs cannot be "
-            "retrieved. Check master log for details.".format(returner)
-        )
-        return ret
-    ret[jid]["Result"] = mminion.returners[f"{returner}.get_jid"](jid)
-
-    fstr = "{}.get_endtime".format(__opts__["master_job_cache"])
-    if __opts__.get("job_cache_store_endtime") and fstr in mminion.returners:
-        endtime = mminion.returners[fstr](jid)
-        if endtime:
-            ret[jid]["EndTime"] = endtime
+        fstr = "{}.get_endtime".format(__opts__["master_job_cache"])
+        if __opts__.get("job_cache_store_endtime") and fstr in mminion.returners:
+            endtime = mminion.returners[fstr](jid)
+            if endtime:
+                ret[jid]["EndTime"] = endtime
 
     return ret
 

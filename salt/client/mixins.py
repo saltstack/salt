@@ -2,6 +2,7 @@
 A collection of mixins useful for the various *Client interfaces
 """
 
+import contextlib
 import copy
 import fnmatch
 import logging
@@ -495,6 +496,16 @@ class AsyncClientMixin(ClientStateMixin):
     tag_prefix = None
 
     @classmethod
+    def _owned_instance(cls, instance, opts):
+        """
+        Return a context manager for the client to use in a new process. A
+        client created here is closed on exit, the caller's is left open.
+        """
+        if instance is None:
+            return cls(opts)
+        return contextlib.nullcontext(instance)
+
+    @classmethod
     def _proc_function_remote(
         cls, *, instance, opts, fun, low, user, tag, jid, daemonize=True
     ):
@@ -518,13 +529,11 @@ class AsyncClientMixin(ClientStateMixin):
         low["__user__"] = user
         low["__tag__"] = tag
 
-        if instance is None:
-            instance = cls(opts)
-
-        try:
-            return instance.cmd_sync(low)
-        except salt.exceptions.EauthAuthenticationError as exc:
-            log.error(exc)
+        with cls._owned_instance(instance, opts) as client:
+            try:
+                return client.cmd_sync(low)
+            except salt.exceptions.EauthAuthenticationError as exc:
+                log.error(exc)
 
     @classmethod
     def _proc_function(
@@ -555,15 +564,13 @@ class AsyncClientMixin(ClientStateMixin):
             # Configure logging once daemonized
             salt._logging.setup_logging()
 
-        if instance is None:
-            instance = cls(opts)
-
         # pack a few things into low
         low["__jid__"] = jid
         low["__user__"] = user
         low["__tag__"] = tag
 
-        return instance.low(fun, low, full_return=full_return)
+        with cls._owned_instance(instance, opts) as client:
+            return client.low(fun, low, full_return=full_return)
 
     def cmd_async(self, low):
         """

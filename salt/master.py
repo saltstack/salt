@@ -6026,21 +6026,20 @@ class ClearFuncs(TransportMethods):
         # Authorized. Do the job!
         try:
             fun = clear_load.pop("fun")
-            runner_client = salt.runner.RunnerClient(self.opts)
+
+            def _start_runner():
+                # The thread owns the client: if this coroutine is cancelled,
+                # the thread may still be using it.
+                with salt.runner.RunnerClient(self.opts) as runner_client:
+                    return runner_client.asynchronous(
+                        fun, clear_load.get("kwarg", {}), username, local=True
+                    )
+
             # ``RunnerClient.asynchronous`` forks a subprocess and joins it,
             # blocking the calling thread. Offload so the MWorker event loop
             # stays responsive while the runner job spins up.
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                None,
-                functools.partial(
-                    runner_client.asynchronous,
-                    fun,
-                    clear_load.get("kwarg", {}),
-                    username,
-                    local=True,
-                ),
-            )
+            return await loop.run_in_executor(None, _start_runner)
         except Exception as exc:  # pylint: disable=broad-except
             log.error("Exception occurred while introspecting %s: %s", fun, exc)
             return {
@@ -6636,10 +6635,10 @@ class ClearFuncs(TransportMethods):
 
         try:
             fun = clear_load.pop("fun")
-            runner_client = salt.runner.RunnerClient(self.opts)
-            return runner_client.asynchronous(
-                fun, clear_load.get("kwarg", {}), username, local=True
-            )
+            with salt.runner.RunnerClient(self.opts) as runner_client:
+                return runner_client.asynchronous(
+                    fun, clear_load.get("kwarg", {}), username, local=True
+                )
         except Exception as exc:  # pylint: disable=broad-except
             log.error("Exception occurred while introspecting %s: %s", fun, exc)
             return {

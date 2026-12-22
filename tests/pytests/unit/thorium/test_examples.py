@@ -213,6 +213,7 @@ def test_runner_cmd_example_forwards_kwargs_to_async_runner(thorium_env):
     The runner.cmd example should pass kwargs through to the runner invocation.
     """
     runner_instance = MagicMock()
+    runner_instance.__enter__.return_value = runner_instance
 
     with patch.object(
         thorium_runner, "__opts__", thorium_env["opts"], create=True
@@ -235,6 +236,7 @@ def test_runner_cmd_example_forwards_kwargs_to_async_runner(thorium_env):
         "pillar": {"target": "db01"},
     }
     runner_instance.run.assert_called_once()
+    runner_instance.__exit__.assert_called_once()
 
 
 def test_wheel_cmd_example_queues_master_side_wheel_action(thorium_env):
@@ -242,6 +244,7 @@ def test_wheel_cmd_example_queues_master_side_wheel_action(thorium_env):
     The wheel.cmd example should queue the expected wheel low data.
     """
     wheel_client = MagicMock()
+    wheel_client.__enter__.return_value = wheel_client
 
     with patch.object(
         thorium_wheel, "__opts__", thorium_env["opts"], create=True
@@ -254,3 +257,4 @@ def test_wheel_cmd_example_queues_master_side_wheel_action(thorium_env):
     wheel_client.cmd_async.assert_called_once_with(
         {"fun": "key.reject", "arg": (), "kwargs": {"match": "old-minion"}}
     )
+    wheel_client.__exit__.assert_called_once()

@@ -96,10 +96,8 @@ def test_down_removekeys_boolean(removekeys, deleted):
         manage, "status", MagicMock(return_value={"down": ["minion-a", "minion-b"]})
     ), patch("salt.wheel.Wheel") as wheel:
         assert manage.down(removekeys=removekeys) == ["minion-a", "minion-b"]
-    calls = [
-        call.kwargs["match"] for call in wheel.return_value.call_func.call_args_list
-    ]
-    assert calls == deleted
+    client = wheel.return_value.__enter__.return_value
+    assert [call.kwargs["match"] for call in client.call_func.call_args_list] == deleted
 
 
 def test_down_default_does_not_delete_keys():

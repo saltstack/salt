@@ -183,31 +183,31 @@ def runner_doc(*args):
         salt '*' sys.runner_doc 'cache.clear_*'
 
     """
-    run_ = salt.runner.Runner(__opts__)
     docs = {}
-    if not args:
-        for fun in run_.functions:
-            docs[fun] = run_.functions[fun].__doc__
-        return salt.utils.doc.strip_rst(docs)
-
-    for module in args:
-        _use_fnmatch = False
-        if "*" in module:
-            target_mod = module
-            _use_fnmatch = True
-        elif module:
-            # allow both "sys" and "sys." to match sys, without also matching
-            # sysctl
-            target_mod = module + "." if not module.endswith(".") else module
-        else:
-            target_mod = ""
-        if _use_fnmatch:
-            for fun in fnmatch.filter(run_.functions, target_mod):
-                docs[fun] = run_.functions[fun].__doc__
-        else:
+    with salt.runner.Runner(__opts__) as run_:
+        if not args:
             for fun in run_.functions:
-                if fun == module or fun.startswith(target_mod):
+                docs[fun] = run_.functions[fun].__doc__
+            return salt.utils.doc.strip_rst(docs)
+
+        for module in args:
+            _use_fnmatch = False
+            if "*" in module:
+                target_mod = module
+                _use_fnmatch = True
+            elif module:
+                # allow both "sys" and "sys." to match sys, without also matching
+                # sysctl
+                target_mod = module + "." if not module.endswith(".") else module
+            else:
+                target_mod = ""
+            if _use_fnmatch:
+                for fun in fnmatch.filter(run_.functions, target_mod):
                     docs[fun] = run_.functions[fun].__doc__
+            else:
+                for fun in run_.functions:
+                    if fun == module or fun.startswith(target_mod):
+                        docs[fun] = run_.functions[fun].__doc__
     return salt.utils.doc.strip_rst(docs)
 
 
@@ -518,8 +518,8 @@ def runner_argspec(module=""):
 
         salt '*' sys.runner_argspec 'winrepo.*'
     """
-    run_ = salt.runner.Runner(__opts__)
-    return salt.utils.args.argspec_report(run_.functions, module)
+    with salt.runner.Runner(__opts__) as run_:
+        return salt.utils.args.argspec_report(run_.functions, module)
 
 
 def list_state_functions(*args, **kwargs):  # pylint: disable=unused-argument
@@ -638,22 +638,22 @@ def list_runners(*args):
         salt '*' sys.list_runners 'm*'
 
     """
-    run_ = salt.runner.Runner(__opts__)
     runners = set()
-    if not args:
-        for func in run_.functions:
-            runners.add(func.split(".")[0])
-        return sorted(runners)
-
-    for module in args:
-        if "*" in module:
-            for func in fnmatch.filter(run_.functions, module):
-                runners.add(func.split(".")[0])
-        else:
+    with salt.runner.Runner(__opts__) as run_:
+        if not args:
             for func in run_.functions:
-                mod_test = func.split(".")[0]
-                if mod_test == module:
-                    runners.add(mod_test)
+                runners.add(func.split(".")[0])
+            return sorted(runners)
+
+        for module in args:
+            if "*" in module:
+                for func in fnmatch.filter(run_.functions, module):
+                    runners.add(func.split(".")[0])
+            else:
+                for func in run_.functions:
+                    mod_test = func.split(".")[0]
+                    if mod_test == module:
+                        runners.add(mod_test)
     return sorted(runners)
 
 
@@ -684,22 +684,22 @@ def list_runner_functions(*args, **kwargs):  # pylint: disable=unused-argument
     # ## NOTE: **kwargs is used here to prevent a traceback when garbage
     # ##       arguments are tacked on to the end.
 
-    run_ = salt.runner.Runner(__opts__)
-    if not args:
-        # We're being asked for all functions
-        return sorted(run_.functions)
-
     names = set()
-    for module in args:
-        if "*" in module or "." in module:
-            for func in fnmatch.filter(run_.functions, module):
-                names.add(func)
-        else:
-            # "sys" should just match sys without also matching sysctl
-            moduledot = module + "."
-            for func in run_.functions:
-                if func.startswith(moduledot):
+    with salt.runner.Runner(__opts__) as run_:
+        if not args:
+            # We're being asked for all functions
+            return sorted(run_.functions)
+
+        for module in args:
+            if "*" in module or "." in module:
+                for func in fnmatch.filter(run_.functions, module):
                     names.add(func)
+            else:
+                # "sys" should just match sys without also matching sysctl
+                moduledot = module + "."
+                for func in run_.functions:
+                    if func.startswith(moduledot):
+                        names.add(func)
     return sorted(names)
 
 

@@ -415,6 +415,12 @@ def test_minion_runner_plain_function_name_allowed(funcs):
         def __init__(self, opts):
             self.opts = opts
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
         def run(self):
             return sentinel
 

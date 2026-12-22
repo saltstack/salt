@@ -2176,38 +2176,37 @@ def runner(
     if "master_job_cache" not in __opts__:
         master_config = os.path.join(os.path.dirname(__opts__["conf_file"]), "master")
         master_opts = salt.config.master_config(master_config)
-        rclient = salt.runner.RunnerClient(master_opts)
     else:
         master_opts = __opts__
-        rclient = salt.runner.RunnerClient(__opts__)
 
-    if name in rclient.functions:
-        aspec = salt.utils.args.get_function_argspec(rclient.functions[name])
-        if "saltenv" in aspec.namedargs:
-            kwarg["saltenv"] = saltenv
+    with salt.runner.RunnerClient(master_opts) as rclient:
+        if name in rclient.functions:
+            aspec = salt.utils.args.get_function_argspec(rclient.functions[name])
+            if "saltenv" in aspec.namedargs:
+                kwarg["saltenv"] = saltenv
 
-    if name in ["state.orchestrate", "state.orch", "state.sls"]:
-        kwarg["orchestration_jid"] = jid
+        if name in ["state.orchestrate", "state.orch", "state.sls"]:
+            kwarg["orchestration_jid"] = jid
 
-    if jid:
-        salt.utils.event.fire_args(
-            __opts__,
-            jid,
-            {"type": "runner", "name": name, "args": arg, "kwargs": kwarg},
-            prefix="run",
-        )
+        if jid:
+            salt.utils.event.fire_args(
+                __opts__,
+                jid,
+                {"type": "runner", "name": name, "args": arg, "kwargs": kwarg},
+                prefix="run",
+            )
 
-    cmd_kwargs = {
-        "arg": arg,
-        "pub_data": pub_data,
-        "kwarg": kwarg,
-        "print_event": False,
-        "full_return": full_return,
-    }
-    runas = _master_user_runas(master_opts)
-    if runas:
-        return _client_cmd_as(runas, rclient, name, cmd_kwargs)
-    return rclient.cmd(name, **cmd_kwargs)
+        cmd_kwargs = {
+            "arg": arg,
+            "pub_data": pub_data,
+            "kwarg": kwarg,
+            "print_event": False,
+            "full_return": full_return,
+        }
+        runas = _master_user_runas(master_opts)
+        if runas:
+            return _client_cmd_as(runas, rclient, name, cmd_kwargs)
+        return rclient.cmd(name, **cmd_kwargs)
 
 
 def wheel(name, *args, **kwargs):
@@ -2251,10 +2250,8 @@ def wheel(name, *args, **kwargs):
     if __opts__["__role"] == "minion":
         master_config = os.path.join(os.path.dirname(__opts__["conf_file"]), "master")
         master_opts = salt.config.client_config(master_config)
-        wheel_client = salt.wheel.WheelClient(master_opts)
     else:
         master_opts = __opts__
-        wheel_client = salt.wheel.WheelClient(__opts__)
 
     # The WheelClient cmd needs args, kwargs, and pub_data separated out from
     # the "normal" kwargs structure, which at this point contains __pub_x keys.
@@ -2267,31 +2264,34 @@ def wheel(name, *args, **kwargs):
             valid_kwargs[key] = val
 
     try:
-        if name in wheel_client.functions:
-            aspec = salt.utils.args.get_function_argspec(wheel_client.functions[name])
-            if "saltenv" in aspec.namedargs:
-                valid_kwargs["saltenv"] = saltenv
+        with salt.wheel.WheelClient(master_opts) as wheel_client:
+            if name in wheel_client.functions:
+                aspec = salt.utils.args.get_function_argspec(
+                    wheel_client.functions[name]
+                )
+                if "saltenv" in aspec.namedargs:
+                    valid_kwargs["saltenv"] = saltenv
 
-        if jid:
-            salt.utils.event.fire_args(
-                __opts__,
-                jid,
-                {"type": "wheel", "name": name, "args": valid_kwargs},
-                prefix="run",
-            )
+            if jid:
+                salt.utils.event.fire_args(
+                    __opts__,
+                    jid,
+                    {"type": "wheel", "name": name, "args": valid_kwargs},
+                    prefix="run",
+                )
 
-        cmd_kwargs = {
-            "arg": args,
-            "pub_data": pub_data,
-            "kwarg": valid_kwargs,
-            "print_event": False,
-            "full_return": True,
-        }
-        runas = _master_user_runas(master_opts)
-        if runas:
-            ret = _client_cmd_as(runas, wheel_client, name, cmd_kwargs)
-        else:
-            ret = wheel_client.cmd(name, **cmd_kwargs)
+            cmd_kwargs = {
+                "arg": args,
+                "pub_data": pub_data,
+                "kwarg": valid_kwargs,
+                "print_event": False,
+                "full_return": True,
+            }
+            runas = _master_user_runas(master_opts)
+            if runas:
+                ret = _client_cmd_as(runas, wheel_client, name, cmd_kwargs)
+            else:
+                ret = wheel_client.cmd(name, **cmd_kwargs)
     except SaltInvocationError:
         raise CommandExecutionError(
             "This command can only be executed on a minion that is located on "
