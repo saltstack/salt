@@ -88,6 +88,11 @@ salt-master start. The simplest recipe on a onedir install is:
 ``--no-deps`` keeps ``salt-pip`` from upgrading the bundled cffi.
 
 .. note::
+    pygit2_ 1.15.0 through 1.21.0 leak a small amount of memory on every ref
+    and path lookup, which adds up in long-running master processes. Use
+    1.21.1 or newer where possible.
+
+.. note::
     SSH authentication in pygit2 (see :ref:`pygit2-authentication-ssh`)
     requires libssh2_ (*not* libssh) to be linked into the libgit2_ build.
     Distro libgit2 packages already include libssh2 support. If you are
