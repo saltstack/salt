@@ -1,5 +1,6 @@
 import importlib
 import os
+import sys
 import time
 from types import SimpleNamespace
 
@@ -928,3 +929,48 @@ def test_fetch_request_check_without_request_file(tmp_path):
 
     assert ret is False
     provider.fetch.assert_not_called()
+
+
+@pytest.mark.skipif(not HAS_PYGIT2, reason="This host lacks proper pygit2 support")
+@pytest.mark.skip_on_windows(
+    reason="Skip Pygit2 on windows, due to pygit2 access error on windows"
+)
+@pytest.mark.parametrize("lookup", ("branch", "tag", "missing", "path"))
+def test_pygit2_lookups_do_not_accumulate_memory(
+    _prepare_provider, _pygit2_file_list_repo, lookup
+):
+    """
+    pygit2 1.15.0 through 1.21.0 leak a reference to the string passed to each
+    lookup, so repeating a lookup must not hand pygit2 a new string every time
+    (issue #67931).
+    """
+    provider = _prepare_provider
+    if lookup == "path":
+        provider.repo = _pygit2_file_list_repo["repo"]
+        provider.get_tree = lambda tgt_env: _pygit2_file_list_repo["tree"]
+
+        def call():
+            # A new string per call, like a path unpacked from a minion request
+            path = "/".join(["sub", "deep", "d.txt"])
+            assert provider.find_file(path, "base")[0] is not None
+
+    else:
+        provider.remotecallbacks = None
+        provider.credentials = None
+        provider.init_remote()
+        provider.fetch()
+        func, ref, found = {
+            "branch": (provider.get_tree_from_branch, "master", True),
+            "tag": (provider.get_tree_from_tag, "simple_tag", True),
+            "missing": (provider.get_tree_from_tag, "does_not_exist", False),
+        }[lookup]
+
+        def call():
+            assert (func(ref) is not None) is found
+
+    for _ in range(50):
+        call()
+    before = sys.getallocatedblocks()
+    for _ in range(1000):
+        call()
+    assert sys.getallocatedblocks() - before < 500

@@ -19,6 +19,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -2436,7 +2437,7 @@ class Pygit2(GitProvider):
                 blob = None
                 break
             try:
-                entry = tree[path]
+                entry = tree[self._lookup_name(path)]
                 mode = entry.filemode
                 if stat.S_ISLNK(mode):
                     # Path is a symlink. The blob data corresponding to this
@@ -2460,6 +2461,16 @@ class Pygit2(GitProvider):
             return blob, str(blob.id), mode
         return None, None, None
 
+    @staticmethod
+    def _lookup_name(name):
+        """
+        Return the interned copy of a ref name or path to pass to pygit2.
+
+        pygit2 1.15.0 through 1.21.0 leak a reference to the string on every
+        lookup. Passing the same object each time keeps that from growing.
+        """
+        return sys.intern(str(name))
+
     def get_tree_from_branch(self, ref):
         """
         Return a pygit2.Tree object matching a head ref fetched into
@@ -2467,7 +2478,9 @@ class Pygit2(GitProvider):
         """
         try:
             return self.peel(
-                self.repo.lookup_reference(f"refs/remotes/origin/{ref}")
+                self.repo.lookup_reference(
+                    self._lookup_name(f"refs/remotes/origin/{ref}")
+                )
             ).tree
         except KeyError:
             return None
@@ -2477,7 +2490,9 @@ class Pygit2(GitProvider):
         Return a pygit2.Tree object matching a tag ref fetched into refs/tags/
         """
         try:
-            return self.peel(self.repo.lookup_reference(f"refs/tags/{ref}")).tree
+            return self.peel(
+                self.repo.lookup_reference(self._lookup_name(f"refs/tags/{ref}"))
+            ).tree
         except KeyError:
             return None
 
