@@ -1056,6 +1056,7 @@ class LocalClient:
         kwarg=None,
         show_jid=False,
         verbose=False,
+        found=None,
         **kwargs,
     ):
         """
@@ -1064,6 +1065,10 @@ class LocalClient:
 
         The function signature is the same as :py:meth:`cmd` with the
         following exceptions.
+
+        :param set found: IDs which have already returned for this job. Pass
+            the same set to every iterator that shares a ``jid``, see
+            :py:meth:`get_iter_returns`.
 
         :returns: A generator yielding the individual minion returns, or None
             when no returns are available. This allows for actions to be
@@ -1107,6 +1112,7 @@ class LocalClient:
                     tgt=tgt,
                     tgt_type=tgt_type,
                     block=False,
+                    found=found,
                     **iter_kwargs,
                 ):
                     if fn_ret and any([show_jid, verbose]):
@@ -1245,10 +1251,16 @@ class LocalClient:
         tgt_type="glob",
         expect_minions=False,
         block=True,
+        found=None,
         **kwargs,
     ):
         """
         Watch the event system and return job data as it comes in
+
+        :param set found: IDs which have already returned. It is updated in
+            place. Iterators which watch the same ``jid`` through one event
+            handle consume each other's return events, so they have to share
+            this set to know which of their minions are still outstanding.
 
         :returns: all of the information for the JID
         """
@@ -1272,7 +1284,8 @@ class LocalClient:
         # timeouts per minion, id_ -> timeout time
         minion_timeouts = {}
 
-        found = set()
+        if found is None:
+            found = set()
         missing = set()
         # Check to see if the jid is real, if not return the empty dict
         try:
