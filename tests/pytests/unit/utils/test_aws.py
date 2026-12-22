@@ -80,20 +80,16 @@ def test_get_metadata_imdsv2():
 def test_assumed_creds_not_updating_dictionary_while_iterating():
     mock_cache = {
         "expired": {
-            "Expiration": time.mktime(salt.utils.timeutil.utcnow().timetuple()),
+            "Expiration": time.time(),
         },
         "not_expired_1": {
-            "Expiration": time.mktime(
-                (salt.utils.timeutil.utcnow() + timedelta(days=1)).timetuple()
-            ),
+            "Expiration": time.time() + 86400,
             "AccessKeyId": "mock_AccessKeyId",
             "SecretAccessKey": "mock_SecretAccessKey",
             "SessionToken": "mock_SessionToken",
         },
         "not_expired_2": {
-            "Expiration": time.mktime(
-                (salt.utils.timeutil.utcnow() + timedelta(seconds=300)).timetuple()
-            ),
+            "Expiration": time.time() + 300,
         },
     }
     with patch.dict(aws.__AssumeCache__, mock_cache):
@@ -105,20 +101,16 @@ def test_assumed_creds_not_updating_dictionary_while_iterating():
 def test_assumed_creds_deletes_expired_key():
     mock_cache = {
         "expired": {
-            "Expiration": time.mktime(salt.utils.timeutil.utcnow().timetuple()),
+            "Expiration": time.time(),
         },
         "not_expired_1": {
-            "Expiration": time.mktime(
-                (salt.utils.timeutil.utcnow() + timedelta(days=1)).timetuple()
-            ),
+            "Expiration": time.time() + 86400,
             "AccessKeyId": "mock_AccessKeyId",
             "SecretAccessKey": "mock_SecretAccessKey",
             "SessionToken": "mock_SessionToken",
         },
         "not_expired_2": {
-            "Expiration": time.mktime(
-                (salt.utils.timeutil.utcnow() + timedelta(seconds=300)).timetuple()
-            ),
+            "Expiration": time.time() + 300,
         },
     }
     creds_dict = {
@@ -233,3 +225,40 @@ def test_query_returns_the_error_when_all_retries_are_used():
         )
     assert get.call_count == aws.AWS_MAX_RETRIES
     assert "error" in ret
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Etc/GMT-9", "Etc/GMT+9"])
+@pytest.mark.parametrize(
+    "lifetime, expected_key",
+    [(-60, "new"), (3000, "cached")],
+    ids=["expired", "still-valid"],
+)
+def test_assumed_creds_cache_expiry_does_not_depend_on_time_zone(
+    zone, lifetime, expected_key
+):
+    # STS returns the expiration as seconds since the epoch.
+    cached = {
+        "AccessKeyId": "cached",
+        "SecretAccessKey": "secret",
+        "SessionToken": "token",
+        "Expiration": time.time() + lifetime,
+    }
+    response_mock = MagicMock()
+    response_mock.status_code = 200
+    response_mock.json.return_value = {
+        "AssumeRoleResponse": {
+            "AssumeRoleResult": {"Credentials": dict(cached, AccessKeyId="new")},
+        },
+    }
+    try:
+        with patched_environ(TZ=zone):
+            time.tzset()
+            with patch.dict(aws.__AssumeCache__, {"role": cached}, clear=True), patch(
+                "salt.config.get_id", return_value=("minion", False)
+            ), patch.object(aws, "sig4", return_value=({}, "fakeurl.com")), patch(
+                "requests.request", return_value=response_mock
+            ):
+                access_key = aws.assumed_creds({}, "role")[0]
+    finally:
+        time.tzset()
+    assert access_key == expected_key
