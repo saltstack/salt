@@ -194,6 +194,48 @@ def test_batch_status_sees_running_sync_cli_batch(cli_batch, manager, opts):
     assert seen["during"]["total"] == 2
 
 
+def test_sync_cli_batch_events_carry_no_return_bodies(cli_batch, manager, opts):
+    """
+    The events a sync CLI batch fires for the manager must not embed the
+    minion returns.  The CLI is a subscriber of the same bus and reads
+    its own events back, so their size delays the returns queued behind
+    them.  The returns are still yielded, and ``batch.status`` still
+    counts the minions.
+    """
+    cli_batch.local.event.get_event = MagicMock(return_value=None)
+    cli_batch.local.event.subscribe = MagicMock(return_value=None)
+    cli_batch.local.event.unsubscribe = MagicMock(return_value=None)
+    cli_batch.gather_minions = MagicMock(return_value=[["m1", "m2"], [], []])
+
+    fired = []
+
+    def _capture(payload, tag):
+        fired.append((tag, payload))
+        manager._handle_event({"tag": tag, "data": payload})
+
+    cli_batch.local.event.fire_event = MagicMock(side_effect=_capture)
+
+    def _make_iter(*args, **kwargs):
+        for m in args[0]:
+            yield {m: {"ret": {"some": "return"}, "retcode": 0}}
+
+    cli_batch.local.cmd_iter_no_block = MagicMock(side_effect=_make_iter)
+
+    with _patch_runner_opts(opts):
+        yielded = [ret for ret, _ in Batch.run(cli_batch)]
+        jid = fired[0][1]["jid"]
+        status = batch_runner.status(jid)
+
+    assert yielded == [{"m1": {"some": "return"}}, {"m2": {"some": "return"}}]
+    states = [payload["state"] for _, payload in fired if "state" in payload]
+    assert fired[-1][0].endswith("/complete")
+    assert states[-1]["done"] == {"m1": {"retcode": 0}, "m2": {"retcode": 0}}
+    for state in states:
+        for data in state["done"].values():
+            assert "ret" not in data
+    assert status["completed"] == 2
+
+
 def test_batch_stop_halts_sync_cli_batch(cli_batch, manager, opts):
     """
     ``salt-run batch.stop <jid>`` fires ``salt/batch/<jid>/stop``,

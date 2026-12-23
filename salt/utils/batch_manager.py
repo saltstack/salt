@@ -190,9 +190,10 @@ class BatchManager(salt.utils.process.SignalHandlingProcess):
           and adopts the JID into the in-memory active set.
         * **Sync CLI** (``driver="cli"``) — the sync CLI cannot
           safely write under the master's ``cachedir`` (see issue
-          #69418), so it ships the full state in the event data
-          under ``data["state"]``.  This handler persists that state
-          to ``.batch.p``, registers the JID in the active index,
+          #69418), so it ships its state, without the minion returns,
+          in the event data under ``data["state"]``.  This handler
+          persists that state to ``.batch.p``, registers the JID in
+          the active index,
           but does **not** add it to ``self.active_batches`` — the
           CLI process owns the iterator and driving the state
           machine.  The manager only acts as a visibility layer for
