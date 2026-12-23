@@ -1582,6 +1582,28 @@ class Single:
             return False
         return True
 
+    def check_thin_dir_version(self):
+        """
+        Like check_thin_dir, but also fetch the remote ext_mods version stamp
+        in the same exec_cmd round-trip. Returns (thin_dir_exists, ext_version);
+        ext_version is None when the stamp is absent.
+
+        Exit codes: 10 = no thin dir, 11 = thin dir but no stamp, 0 = stamp
+        present (its contents on stdout).
+        """
+        qdir = shlex.quote(self.thin_dir)
+        cmd = (
+            f"test -d {qdir} || exit 10; "
+            f"test -f {qdir}/ext_version || exit 11; "
+            f"cat {qdir}/ext_version"
+        )
+        stdout, stderr, retcode = self.shell.exec_cmd("sh -c " + shlex.quote(cmd))
+        if retcode == 10:
+            return False, None
+        if retcode == 11:
+            return True, None
+        return True, (stdout.strip() or None)
+
     def deploy(self):
         """
         Deploy salt-thin
@@ -2349,22 +2371,34 @@ ARGS = {arguments}\n'''.format(
         log.debug("Regenerating extension modules tarball before command execution")
         self.mods = mod_data(self.fsclient)
 
-        # Deploy the fresh tarball only if the remote thin dir already exists;
-        # otherwise the subsequent shim invocation will trigger a full
-        # ``deploy()`` which uploads the thin (creating the dir) and then
-        # ``deploy_ext()`` using the regenerated ``self.mods`` from above.
-        # Skipping this when the dir is missing avoids an scp failure on
-        # OpenSSH 9+ clients, whose scp uses SFTP by default and refuses to
-        # upload into a non-existent remote directory.
-        if self.check_thin_dir():
-            log.debug("Deploying extension modules tarball to remote system")
-            self.deploy_ext()
-        else:
+        # Deploy ext_mods only when the remote actually needs them. Two gates:
+        # (1) the thin dir must already exist -- otherwise the shim's full
+        #     deploy() uploads thin + ext_mods together, which also avoids an
+        #     scp-into-missing-dir failure on OpenSSH 9+ (SFTP refuses it);
+        # (2) the remote ext_version stamp must differ from what we would ship
+        #     -- if it matches, the upload is redundant and we skip it.
+        # check_thin_dir_version() reads existence and the stamp in one
+        # round-trip, so the skip costs no extra session. The shim re-checks
+        # the same stamp and proceeds when it matches, so skipping is safe.
+        thin_dir_exists, remote_ext_ver = self.check_thin_dir_version()
+        if not thin_dir_exists:
             log.debug(
                 "Remote thin dir %s does not exist yet; deferring ext_mods "
                 "deployment to the full deploy() triggered by the shim.",
                 self.thin_dir,
             )
+        elif remote_ext_ver == self.mods.get("version"):
+            log.debug(
+                "Remote ext_mods already current (%s); skipping ext_mods upload",
+                remote_ext_ver,
+            )
+        else:
+            log.debug(
+                "Deploying extension modules tarball (remote=%s expected=%s)",
+                remote_ext_ver,
+                self.mods.get("version"),
+            )
+            self.deploy_ext()
 
         cmd_str = self._cmd_str()
         trace_carrier = {}
