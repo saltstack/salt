@@ -2493,42 +2493,116 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
                 # IPC event bus after the first stream failure.
                 per_loop = self._async_pub_by_loop = weakref.WeakKeyDictionary()
 
-            entry = per_loop.get(loop)
-            if entry is not None:
-                pub, _lock = entry
-                # PATCH: also invalidate on a dead stream.  If the
-                # puller side went away (slow-subscriber discard, ZMTP
-                # heartbeat failure, subscriber process restart) the
-                # stream is closed but the entry is still cached -- next
-                # ``send`` raises ``StreamClosedError`` forever until we
-                # rebuild.  A closed stream is unrecoverable in
-                # tornado's ``IOStream``; drop the entry so we
-                # reconnect below.
-                stream = getattr(pub, "stream", None)
-                if stream is None or stream.closed():
-                    # PATCH: close the stale publisher explicitly so
-                    # its Python object graph (``Unpacker``,
-                    # ``_connecting_future``) is released now rather
-                    # than lingering until the next GC pass.  See the
-                    # matching close in the ``StreamClosedError``
-                    # rebuild branch below.
-                    try:
-                        pub.close()
-                    except Exception:  # pylint: disable=broad-except
-                        pass
-                    del per_loop[loop]
-                    entry = None
-
-            if entry is None:
-                pub = _TCPPubServerPublisher(
-                    self.pull_host,
-                    self.pull_port,
-                    self.pull_path,
+            # PATCH: serialize the cache-miss creation window with a
+            # per-loop creation lock.  Without this, concurrent
+            # ``asyncio.gather`` callers (notably state-sync's N
+            # ``send_channel`` coroutines at
+            # ``channel/server.py:_send_state_sync_chunks``) all
+            # observe ``entry is None``, all construct their own
+            # ``_TCPPubServerPublisher``, all ``await pub.connect()``,
+            # and only the last ``per_loop[loop] = entry`` write
+            # survives -- N-1 publishers orphan and emit
+            # "unclosed publisher client" ``ResourceWarning`` at GC.
+            # Field evidence: cluster3-fast CI run 50909802244 showed
+            # 23/17/14 of those warnings across the 3 masters during
+            # a ``cluster_peer_unreachable`` scenario; master-1
+            # eventually wedged to the point its own ``salt`` CLI
+            # could not complete ``test.ping``.
+            #
+            # This lock is DISTINCT from the per-publisher send lock
+            # stored as the second element of ``per_loop[loop]``: the
+            # send lock serializes ``pub.send()`` to prevent frame
+            # interleaving on the shared stream (one lock per
+            # publisher); the creation lock serializes construction
+            # (one lock per loop, reused across publisher
+            # replacements).  The two never nest -- the creation
+            # lock is released before ``pub, lock = entry`` runs --
+            # so no deadlock potential.
+            #
+            # The ``StreamClosedError`` rebuild path below at the
+            # ``_TCPPubServerPublisher`` reconstruction is NOT
+            # covered by this lock: doing so would invert the lock
+            # order relative to a fresh publish (rebuild holds
+            # send_lock then would acquire creation_lock; fresh
+            # publish acquires creation_lock then send_lock) and
+            # deadlock.  The rebuild path's existing CAS pop (``pop
+            # only if current_entry[0] is stale_pub``) already
+            # handles the healthy-peer case.
+            creation_locks = getattr(self, "_async_pub_creation_locks", None)
+            if creation_locks is None:
+                creation_locks = self._async_pub_creation_locks = (
+                    weakref.WeakKeyDictionary()
                 )
-                await pub.connect()
-                lock = asyncio.Lock()
-                entry = (pub, lock)
-                per_loop[loop] = entry
+            # Lazy-init of ``creation_lock`` is safe without a
+            # meta-lock: both the ``get`` and the assignment are
+            # await-free, so cooperative scheduling prevents two
+            # tasks from both observing ``None`` and both setting.
+            creation_lock = creation_locks.get(loop)
+            if creation_lock is None:
+                creation_lock = asyncio.Lock()
+                creation_locks[loop] = creation_lock
+
+            async with creation_lock:
+                entry = per_loop.get(loop)
+                if entry is not None:
+                    pub, _lock = entry
+                    # PATCH: also invalidate on a dead stream.  If the
+                    # puller side went away (slow-subscriber discard,
+                    # ZMTP heartbeat failure, subscriber process
+                    # restart) the stream is closed but the entry is
+                    # still cached -- next ``send`` raises
+                    # ``StreamClosedError`` forever until we rebuild.
+                    # A closed stream is unrecoverable in tornado's
+                    # ``IOStream``; drop the entry so we reconnect
+                    # below.
+                    stream = getattr(pub, "stream", None)
+                    if stream is None or stream.closed():
+                        # PATCH: close the stale publisher explicitly
+                        # so its Python object graph (``Unpacker``,
+                        # ``_connecting_future``) is released now
+                        # rather than lingering until the next GC
+                        # pass.  See the matching close in the
+                        # ``StreamClosedError`` rebuild branch below.
+                        try:
+                            pub.close()
+                        except Exception:  # pylint: disable=broad-except
+                            pass
+                        # ``pop`` instead of ``del``: idempotent if a
+                        # prior task already evicted the entry while
+                        # we were waiting on the creation lock.
+                        per_loop.pop(loop, None)
+                        entry = None
+
+                if entry is None:
+                    pub = _TCPPubServerPublisher(
+                        self.pull_host,
+                        self.pull_port,
+                        self.pull_path,
+                    )
+                    # PATCH: close the half-constructed publisher on
+                    # connect failure so it does not orphan with
+                    # ``_closing = False`` and trip
+                    # ``_TCPPubServerPublisher.__del__``'s
+                    # ``warn_until_close``.  Mirrors ``peer.py:105``'s
+                    # ``try/except: client.close(); raise`` pattern.
+                    # ``BaseException`` so a ``CancelledError`` during
+                    # cluster teardown is also handled.  The inner
+                    # ``close()`` is wrapped because
+                    # ``_TCPPubServerPublisher.close`` can raise a
+                    # non-EBADF ``OSError`` from ``stream.close()``;
+                    # the caller needs to see the original connect
+                    # exception, not the shadowing cleanup error.
+                    try:
+                        await pub.connect()
+                    except BaseException:
+                        try:
+                            pub.close()
+                        except Exception:  # pylint: disable=broad-except
+                            pass
+                        raise
+                    lock = asyncio.Lock()
+                    entry = (pub, lock)
+                    per_loop[loop] = entry
             pub, lock = entry
             async with lock:
                 # PATCH (#69998 review): Re-resolve the active publisher
@@ -2639,6 +2713,15 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
             except Exception:  # pylint: disable=broad-except
                 pass
             self._async_pub_by_loop = None
+        # PATCH: drop the per-loop creation-lock map for consistency
+        # with ``_async_pub_by_loop``.  ``asyncio.Lock`` instances
+        # hold no FDs so there is nothing to release here; nulling
+        # the map just drops the lock refs promptly.  A concurrent
+        # ``publish()`` holding ``creation_lock`` is unaffected --
+        # its ``async with`` block keeps the lock alive until the
+        # task completes.
+        if getattr(self, "_async_pub_creation_locks", None) is not None:
+            self._async_pub_creation_locks = None
         if self.pub_server:
             try:
                 self.pub_server.close()

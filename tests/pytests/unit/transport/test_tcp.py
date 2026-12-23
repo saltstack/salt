@@ -1381,6 +1381,317 @@ async def test_publish_closes_stale_publisher_on_stream_closed(master_opts):
         server.close()
 
 
+async def test_publish_concurrent_cache_miss_single_flight(master_opts):
+    """
+    When ``PublishServer.publish`` is invoked from an async context
+    (the ``master_async_mworker=True`` bypass path) and N concurrent
+    tasks race through the ``if entry is None:`` cache-miss branch on
+    the same loop, only ONE ``_TCPPubServerPublisher`` must be
+    constructed and no net file descriptor must leak.
+
+    Pre-fix (3008.x HEAD) path at ``tcp.py`` lines 2584-2593:
+
+        entry = per_loop.get(loop)        # all N see None
+        ...
+        if entry is None:
+            pub = _TCPPubServerPublisher(...)   # N constructions
+            await pub.connect()                 # YIELDS -- all N resume here
+            lock = asyncio.Lock()
+            entry = (pub, lock)
+            per_loop[loop] = entry              # last-write-wins
+
+    After the race only 1 publisher is referenced from ``per_loop``;
+    the other N-1 are only held by the per-task local ``pub`` for the
+    duration of the remaining send, then orphan + GC fires
+    ``__del__`` -> ``warn_until_close("unclosed publisher client ...")``.
+
+    Observed on master-1/-2/-3 in CI run 50909802244 (cluster3-fast):
+    23/17/14 "unclosed publisher client" warnings during a
+    ``cluster_peer_unreachable`` scenario; each state-sync burst at
+    ``channel/server.py:_send_state_sync_chunks`` fires 10-12
+    ``send_channel`` coroutines via ``asyncio.gather`` and each burst
+    leaks N-1 publishers.
+
+    This test drives the race in isolation: N concurrent
+    ``publish()`` calls on the same loop, with a controllable
+    ``_TCPPubServerPublisher.connect`` that yields on a shared
+    ``asyncio.Event``.  The fake publisher allocates a real FD
+    (``os.open("/dev/null")``) at construction and releases it in
+    ``close()`` so ``psutil.Process().num_fds()`` reflects real
+    resource pressure -- pre-fix, N FDs are open simultaneously
+    while the gather'd tasks race; post-fix, only 1 is.
+    """
+    psutil = pytest.importorskip("psutil")
+
+    opts = dict(master_opts)
+    opts["master_async_mworker"] = True
+
+    server = salt.transport.tcp.PublishServer(
+        opts,
+        pub_host="127.0.0.1",
+        pub_port=5151,
+        pull_host="127.0.0.1",
+        pull_port=5152,
+    )
+
+    # Shared gate: closed until the sidecar task has given all other
+    # tasks enough scheduler ticks to reach their first-yield point
+    # (either ``gate.wait()`` inside ``_fake_connect`` on HEAD, or
+    # ``creation_lock.acquire()`` with the fix).  50 ``sleep(0)``
+    # yields is plenty for 12 tasks on a single-threaded loop and
+    # avoids a timing-flake tightrope on a faster event release.
+    gate = asyncio.Event()
+    entered_connect = []
+    constructed_instances = []
+    fake_fds = []  # tracked so we can close() any that leak past test teardown
+
+    def _fake_publisher_factory(*args, **kwargs):
+        # Allocate a real FD so ``psutil.num_fds()`` sees actual
+        # resource pressure per construction.  Each pre-fix
+        # duplicate publisher holds its own FD open until the
+        # test's ``finally`` block reclaims it.
+        fd = os.open("/dev/null", os.O_RDONLY)
+        fake_fds.append(fd)
+
+        pub = MagicMock()
+        pub.stream = MagicMock()
+        pub.stream.closed.return_value = False
+        pub.send = AsyncMock()
+
+        state = {"closed": False}
+
+        def _fake_close():
+            if not state["closed"]:
+                state["closed"] = True
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        pub.close = _fake_close
+
+        async def _fake_connect(*_a, **_kw):
+            entered_connect.append(pub)
+            await gate.wait()
+
+        pub.connect = _fake_connect
+        constructed_instances.append(pub)
+        return pub
+
+    concurrency = 12
+
+    async def _driver():
+        async def _release():
+            # Give every gather'd task 50 scheduler ticks to reach
+            # its first yield point.  Under HEAD, all N land on
+            # ``gate.wait()`` inside ``_fake_connect`` (because
+            # construction already happened).  Under the fix, 1
+            # lands on ``gate.wait()`` and N-1 land on
+            # ``creation_lock.acquire()``.  Either way all tasks
+            # are parked by the end of the loop.
+            for _ in range(50):
+                await asyncio.sleep(0)
+            gate.set()
+
+        releaser = asyncio.create_task(_release())
+        try:
+            await asyncio.gather(
+                *(server.publish(b"payload") for _ in range(concurrency))
+            )
+        finally:
+            await releaser
+
+    baseline_fds = psutil.Process().num_fds()
+
+    try:
+        with patch(
+            "salt.transport.tcp._TCPPubServerPublisher",
+            side_effect=_fake_publisher_factory,
+        ):
+            await _driver()
+
+        # Single-flight invariant: only ONE publisher must have been
+        # constructed for the cache-miss burst.  Pre-fix this is
+        # ``concurrency`` (every gathered task constructs its own).
+        assert len(constructed_instances) == 1, (
+            f"PublishServer.publish constructed "
+            f"{len(constructed_instances)} _TCPPubServerPublisher "
+            f"instances for {concurrency} concurrent cache-miss "
+            f"tasks on the same loop.  Expected 1 (single-flight "
+            f"creation).  N-1 orphan publishers will emit "
+            f"'unclosed publisher client' ResourceWarnings at GC "
+            f"and leak IPC pull-side FDs under repeated state-sync "
+            f"bursts."
+        )
+
+        # Exactly one entry must be cached.
+        loop = asyncio.get_running_loop()
+        assert len(server._async_pub_by_loop) == 1
+        cached_pub, _cached_lock = server._async_pub_by_loop[loop]
+        assert cached_pub is constructed_instances[0]
+
+        # FD stability: the net FD delta must be ≤ 2.  Pre-fix the
+        # delta is at least N-1 (N open fds minus any coincidentally
+        # reclaimed by asyncio churn) -- the leaked publishers'
+        # real FDs stay open because ``constructed_instances``
+        # retains strong references.  Post-fix the delta is at
+        # most 1 (the single cached publisher's FD, still open
+        # because the test hasn't closed it yet).  Tolerance +1
+        # for pipe/epoll fds asyncio may transiently churn.
+        fd_delta = psutil.Process().num_fds() - baseline_fds
+        assert fd_delta <= 2, (
+            f"FD leak after concurrent cache-miss burst: "
+            f"num_fds delta={fd_delta} for {concurrency} concurrent "
+            f"publish() calls.  Expected ≤ 2 (one cached publisher "
+            f"FD + at most one asyncio-churn FD).  Pre-fix, every "
+            f"racing task constructs its own _TCPPubServerPublisher "
+            f"which holds a real FD until GC."
+        )
+    finally:
+        # Drop cache so ``server.close()`` doesn't try to real-close
+        # our mocks (``warn_until_close`` registration path).
+        server._async_pub_by_loop = None
+        server.close()
+        # Reclaim any FDs still open on leaked mock publishers so
+        # the test does not pollute the runner's FD table.
+        for fd in fake_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+async def test_publish_cache_miss_connect_failure_cleanup(master_opts):
+    """
+    When ``_TCPPubServerPublisher.connect()`` raises inside the
+    cache-miss branch of ``PublishServer.publish()``, the
+    half-constructed publisher must have ``close()`` called on it
+    exactly once before the exception propagates.
+
+    Pre-fix (3008.x HEAD), the bare ``await pub.connect()`` at
+    ``tcp.py:2590`` lets the exception propagate with ``pub``
+    orphaned (``_closing`` still False) -- ``__del__`` at GC emits
+    ``warn_until_close("unclosed publisher client ...")`` because
+    the local ``pub`` reference goes out of scope the moment the
+    coroutine unwinds past the ``if entry is None:`` block.
+
+    Fix: wrap the connect in ``try/except BaseException`` + nested
+    ``try/except Exception`` around ``pub.close()``, so the
+    original connect exception is the one that propagates (not a
+    shadowing ``OSError`` from a non-EBADF ``stream.close()``).
+    """
+    opts = dict(master_opts)
+    opts["master_async_mworker"] = True
+
+    server = salt.transport.tcp.PublishServer(
+        opts,
+        pub_host="127.0.0.1",
+        pub_port=5151,
+        pull_host="127.0.0.1",
+        pull_port=5152,
+    )
+
+    sentinel_exc = RuntimeError("connect boom")
+    close_calls = []
+    constructed_instances = []
+
+    def _fake_publisher_factory(*args, **kwargs):
+        pub = MagicMock()
+        constructed_instances.append(pub)
+
+        async def _fake_connect(*_a, **_kw):
+            raise sentinel_exc
+
+        def _fake_close():
+            close_calls.append(pub)
+
+        pub.connect = _fake_connect
+        pub.close = _fake_close
+        return pub
+
+    try:
+        with patch(
+            "salt.transport.tcp._TCPPubServerPublisher",
+            side_effect=_fake_publisher_factory,
+        ):
+            with pytest.raises(RuntimeError, match="connect boom"):
+                await server.publish(b"payload")
+
+        # One publisher was constructed, its connect raised, and
+        # close() was called exactly once on it before the
+        # exception propagated.
+        assert len(constructed_instances) == 1
+        assert close_calls == [constructed_instances[0]], (
+            f"connect-failure cleanup missing: close_calls={close_calls}, "
+            f"constructed={constructed_instances}.  Pre-fix path "
+            f"orphans the half-constructed publisher -- __del__ at "
+            f"GC emits 'unclosed publisher client' warning."
+        )
+        # Nothing cached on failure.
+        per_loop = getattr(server, "_async_pub_by_loop", None)
+        if per_loop:
+            assert len(per_loop) == 0
+    finally:
+        server._async_pub_by_loop = None
+        server.close()
+
+
+async def test_publish_cache_miss_connect_failure_close_exception_shadowed(
+    master_opts,
+):
+    """
+    If the connect-failure cleanup's ``pub.close()`` itself raises
+    (as ``_TCPPubServerPublisher.close()`` can on a non-EBADF
+    ``OSError`` from ``stream.close()`` at ``tcp.py:3107-3110``),
+    the ORIGINAL connect exception must still be the one that
+    propagates -- not the shadowing close error.
+
+    Team-lead belt-and-braces nit for the fix: the cleanup
+    ``pub.close()`` call is wrapped in ``try/except Exception:
+    pass`` so operators see the real failure.
+    """
+    opts = dict(master_opts)
+    opts["master_async_mworker"] = True
+
+    server = salt.transport.tcp.PublishServer(
+        opts,
+        pub_host="127.0.0.1",
+        pub_port=5151,
+        pull_host="127.0.0.1",
+        pull_port=5152,
+    )
+
+    connect_exc = RuntimeError("connect boom")
+    close_exc = OSError(13, "close boom (not EBADF)")
+
+    def _fake_publisher_factory(*args, **kwargs):
+        pub = MagicMock()
+
+        async def _fake_connect(*_a, **_kw):
+            raise connect_exc
+
+        def _fake_close():
+            raise close_exc
+
+        pub.connect = _fake_connect
+        pub.close = _fake_close
+        return pub
+
+    try:
+        with patch(
+            "salt.transport.tcp._TCPPubServerPublisher",
+            side_effect=_fake_publisher_factory,
+        ):
+            with pytest.raises(RuntimeError, match="connect boom") as excinfo:
+                await server.publish(b"payload")
+
+        # The connect exception must be the one the caller sees.
+        assert excinfo.value is connect_exc
+    finally:
+        server._async_pub_by_loop = None
+        server.close()
+
+
 async def test_publish_server_close_closes_cached_publishers(master_opts):
     """
     ``PublishServer.close()`` must call ``pub.close()`` on every publisher
