@@ -141,6 +141,17 @@ def timeout():
     return _timeout
 
 
+@pytest.mark.usefixtures("proc", "serializer")
+def test_start_does_not_listen_on_master(raw_event):
+    raw_event.side_effect = KeyboardInterrupt
+    with patch("salt.utils.event.get_master_event", autospec=True) as get_master:
+        with pytest.raises(KeyboardInterrupt):
+            script.start("cmd")
+    get_master.assert_called_once_with(
+        script.__opts__, script.__opts__["sock_dir"], listen=False
+    )
+
+
 @pytest.mark.usefixtures("proc", "serializer", "event_send", "raw_event", "timeout")
 class TestStart:
     def test_start(self, event, raw_event, event_send, timeout):
