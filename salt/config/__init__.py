@@ -1943,7 +1943,8 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "grain_trie_build_batch_size": 1024,
         "enforce_mine_cache": False,
         "ipc_mode": _DFLT_IPC_MODE,
-        "ipc_write_buffer": _DFLT_IPC_WBUFFER,
+        # Keep above salt.payload._DEFAULT_MAX_PAYLOAD_SIZE so one large message fits
+        "ipc_write_buffer": 128 << 20,
         # various subprocess niceness levels
         "req_server_niceness": None,
         "pub_server_niceness": None,
@@ -4930,8 +4931,6 @@ def apply_master_config(overrides=None, defaults=None):
 
     if overrides.get("ipc_write_buffer", "") == "dynamic":
         opts["ipc_write_buffer"] = _DFLT_IPC_WBUFFER
-    if "ipc_write_buffer" not in overrides:
-        opts["ipc_write_buffer"] = 0
     using_ip_for_id = False
     append_master = False
     if not opts.get("id"):

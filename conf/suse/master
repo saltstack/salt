@@ -273,7 +273,8 @@ syndic_user: salt
 # ipc_write_buffer to set a high-water mark for message
 # buffering.
 # Value: In bytes. Set to 'dynamic' to have Salt select
-# a value for you. Default is disabled.
+# a value for you, or to 0 for no limit. Default is
+# 134217728 (128 MiB).
 # ipc_write_buffer: 'dynamic'
 
 

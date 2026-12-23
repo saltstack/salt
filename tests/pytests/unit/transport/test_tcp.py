@@ -2156,9 +2156,8 @@ def test_pub_server_applies_ipc_write_buffer(master_opts, io_loop):
 
 def test_pub_server_no_cap_when_ipc_write_buffer_zero(master_opts, io_loop):
     """
-    ``ipc_write_buffer == 0`` (the default when the operator hasn't
-    opted in) must leave the stream's ``max_write_buffer_size``
-    untouched -- preserving Tornado's unlimited-write-buffer default.
+    ``ipc_write_buffer == 0`` (no limit) must leave the stream's
+    ``max_write_buffer_size`` untouched -- preserving Tornado's unlimited-write-buffer default.
     """
     master_opts["ipc_write_buffer"] = 0
     server = salt.transport.tcp.PubServer(master_opts, io_loop=io_loop)

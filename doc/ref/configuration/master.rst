@@ -1285,13 +1285,18 @@ is set to ``tcp`` by default on Windows.
 ``ipc_write_buffer``
 -----------------------
 
-Default: ``0``
+.. versionchanged:: 3008.8
+    The default is now ``134217728`` (128 MiB). It was ``0``.
 
-The maximum size of a message sent via the IPC transport module can be limited
-dynamically or by sharing an integer value lower than the total memory size. When
-the value ``dynamic`` is set, salt will use 2.5% of the total memory as
-``ipc_write_buffer`` value (rounded to an integer). A value of ``0`` disables
-this option.
+Default: ``134217728``
+
+The most data, in bytes, that the master will hold for one connection that is not
+reading fast enough, such as a slow event bus listener. A connection that goes
+over the limit is closed. Keep this above the largest message you expect to send.
+
+When the value ``dynamic`` is set, salt will use 2.5% of the total memory as
+``ipc_write_buffer`` value (rounded to an integer). A value of ``0`` removes the
+limit, so one slow listener can use all of the master's memory.
 
 .. code-block:: yaml
 
