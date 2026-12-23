@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import copy
+import datetime
 import inspect
 import logging
 import os
@@ -35,6 +36,7 @@ import salt.utils.json
 import salt.utils.path
 import salt.utils.platform
 import salt.utils.process
+import salt.utils.schedule
 import salt.utils.state
 import salt.utils.stringutils
 from salt._compat import ipaddress
@@ -5860,3 +5862,125 @@ class TestIPCWriteTokenGeneration:
             salt.minion._ensure_ipc_write_token(minion_opts)
 
         assert minion_opts.get("ipc_write_token")
+
+
+@contextlib.contextmanager
+def _reconnecting_minion(minion_opts, tmp_path, **opts):
+    """
+    A Minion with a real scheduler whose master always accepts a new connection
+    """
+    minion_opts.update({"transport": "zeromq", "schedule": {}, **opts})
+    minion_opts["conf_dir"] = str(tmp_path)
+    schedule = salt.utils.schedule.Schedule(
+        minion_opts,
+        {"status.master": MagicMock(), "status.ping_master": MagicMock()},
+        returners={},
+        cleanup=None,
+        new_instance=True,
+    )
+    with patch("salt.loader.grains", MagicMock(return_value={})):
+        minion = salt.minion.Minion(minion_opts, load_grains=False)
+    minion.opts = minion_opts
+    minion.schedule = schedule
+    minion.functions = schedule.functions
+    minion.ready = True
+
+    async def eval_master(*args, **kwargs):
+        minion.connected = True
+        return minion.opts["master"], MagicMock()
+
+    req_channel = MagicMock()
+    req_channel.connect = AsyncMock()
+    req_channel.close_async = AsyncMock()
+    with patch.object(minion, "eval_master", eval_master), patch.object(
+        minion, "_load_modules", return_value=(schedule.functions, {}, {}, {})
+    ), patch.object(minion, "_fire_master_minion_start", AsyncMock()), patch.object(
+        minion, "_register_resources_with_master", AsyncMock()
+    ), patch.object(
+        schedule, "persist"
+    ), patch.object(
+        schedule, "delete_job", lambda name, *a, **kw: _drop_job(schedule, name)
+    ), patch(
+        "salt.channel.client.AsyncReqChannel.factory", return_value=req_channel
+    ):
+        try:
+            yield minion
+        finally:
+            schedule.reset()
+            minion.destroy()
+
+
+def _drop_job(schedule, name):
+    # delete_job() without the event it fires on the minion event bus
+    schedule.opts["schedule"].pop(name, None)
+
+
+def _scheduled_runs(schedule, start, seconds):
+    """
+    Evaluate the schedule once per second and return the jobs that ran
+    """
+    runs = []
+    with patch.object(
+        schedule,
+        "_run_job",
+        lambda func, data, jid=None: runs.append((elapsed, data["name"])),
+    ), patch.object(schedule, "_check_max_running", lambda func, data, opts, now: data):
+        for elapsed in range(seconds):
+            schedule.eval(now=start + datetime.timedelta(seconds=elapsed))
+    return runs
+
+
+@pytest.mark.no_blocking(reason="evaluates the schedule synchronously")
+@pytest.mark.parametrize("event_type", ["connected", "disconnected"])
+async def test_master_alive_job_waits_for_interval_after_reconnect_71169(
+    minion_opts, tmp_path, event_type
+):
+    """
+    The master_alive job set up by a reconnect must first run after
+    master_alive_interval.  When it ran right away and the publish port was
+    unreachable, it reported the master as disconnected about once per second.
+    """
+    alive = salt.minion.master_event(type="alive", master="master1")
+    with _reconnecting_minion(
+        minion_opts, tmp_path, master="master1", master_alive_interval=60
+    ) as minion:
+        minion.connected = event_type == "disconnected"
+        await minion.handle_event(
+            salt.utils.event.SaltEvent.pack(
+                salt.minion.master_event(type=event_type), {"master": "master1"}
+            )
+        )
+        assert minion.connected
+        runs = _scheduled_runs(minion.schedule, datetime.datetime.now(), 125)
+    assert runs == [(60, alive), (120, alive)]
+
+
+@pytest.mark.no_blocking(reason="evaluates the schedule synchronously")
+async def test_master_failback_job_waits_for_interval_after_failover_71169(
+    minion_opts, tmp_path
+):
+    """
+    After a failover the first master must not be tried again before
+    master_failback_interval has passed.
+    """
+    alive = salt.minion.master_event(type="alive", master="master2")
+    failback = salt.minion.master_event(type="failback")
+    with _reconnecting_minion(
+        minion_opts,
+        tmp_path,
+        master="master2",
+        master_list=["master1", "master2"],
+        master_type="failover",
+        master_alive_interval=60,
+        master_failback=True,
+        master_failback_interval=90,
+    ) as minion:
+        minion.connected = True
+        await minion.handle_event(
+            salt.utils.event.SaltEvent.pack(
+                salt.minion.master_event(type="disconnected"), {"master": "master2"}
+            )
+        )
+        assert minion.connected
+        runs = _scheduled_runs(minion.schedule, datetime.datetime.now(), 125)
+    assert runs == [(60, alive), (90, failback), (120, alive)]
