@@ -17,7 +17,6 @@ import salt.utils.platform
 import salt.utils.sdb as sdb
 from salt.loader.context import LoaderContext
 
-
 if salt.utils.platform.is_windows():
     _HOSTS_FILE = os.path.join(
         os.environ["SystemRoot"], "System32", "drivers", "etc", "hosts"
