@@ -28,12 +28,9 @@ import salt.config
 import salt.defaults.exitcodes
 import salt.exceptions
 import salt.loader
-import salt.minion
 import salt.output
-import salt.pillar
 import salt.roster
 import salt.serializers.yaml
-import salt.state
 import salt.utils.args
 import salt.utils.atomicfile
 import salt.utils.event
@@ -43,7 +40,6 @@ import salt.utils.json
 import salt.utils.network
 import salt.utils.path
 import salt.utils.platform
-import salt.utils.relenv
 import salt.utils.stringutils
 import salt.utils.thin
 import salt.utils.timeutil
@@ -590,7 +586,11 @@ class SSH(MultiprocessingStateMixin):
         # the flag here so the FSClient instantiated for salt-ssh triggers an
         # initial refresh of the fileserver backends.
         self.opts.pop("__fs_update", None)
-        self.fsclient = salt.fileclient.FSClient(self.opts)
+
+        # Deferred import.
+        from salt import fileclient
+
+        self.fsclient = fileclient.FSClient(self.opts)
         if self.opts.get("relenv"):
             self.thin = None
         else:
@@ -1418,8 +1418,13 @@ class Single:
                 # and can cause hangs.
                 self.thin = thin
             else:
+                # Deferred import: pulls in requests and the tarball tooling;
+                # only relenv runs need it. From-import, so the name 'salt'
+                # stays the module global for the rest of __init__.
+                from salt.utils import relenv
+
                 kernel, os_arch = self.detect_os_arch()
-                self.thin = salt.utils.relenv.gen_relenv(
+                self.thin = relenv.gen_relenv(
                     opts["cachedir"], kernel=kernel, os_arch=os_arch
                 )
 
@@ -1698,6 +1703,11 @@ class Single:
 
         Returns tuple of (json_data, '')
         """
+        # Deferred import: pillar is only compiled on the wfunc path. First
+        # statement of the method, so 'salt' is bound for the salt.*
+        # references later in this method.
+        import salt.pillar
+
         # Ensure that opts/grains are up to date
         # Execute routine
 
