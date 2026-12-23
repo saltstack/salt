@@ -1,0 +1,1 @@
+Fixed a minion staying connected to the TCP publish server without receiving targeted jobs when the master could not read or verify its id message, for example after the AES key rotated between the minion's sign-in and that message. The master now closes the connection so the minion signs in again and resends its id

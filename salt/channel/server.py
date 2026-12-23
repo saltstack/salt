@@ -1837,16 +1837,33 @@ class PubServerChannel:
         if msg["enc"] != "aes":
             # We only accept 'aes' encoded messages for 'id'
             return
-        crypticle = _get_crypticle(self.opts, self.aes_key)
-        load = crypticle.loads(msg["load"])
-        load = salt.transport.frame.decode_embedded_strs(load)
-        # LTS default (``master_async_mworker`` off): ``verify_minion`` is a
-        # sync callable and returns ``bool`` directly. Async opt-in path:
-        # ``verify_minion`` is ``async def`` and returns a coroutine.
-        verified = self.aes_funcs.verify_minion(load["id"], load["tok"])
-        if asyncio.iscoroutine(verified):
-            verified = await verified
+        try:
+            crypticle = _get_crypticle(self.opts, self.aes_key)
+            load = crypticle.loads(msg["load"])
+            load = salt.transport.frame.decode_embedded_strs(load)
+            # LTS default (``master_async_mworker`` off): ``verify_minion`` is a
+            # sync callable and returns ``bool`` directly. Async opt-in path:
+            # ``verify_minion`` is ``async def`` and returns a coroutine.
+            verified = self.aes_funcs.verify_minion(load["id"], load["tok"])
+            if asyncio.iscoroutine(verified):
+                verified = await verified
+        except Exception:  # pylint: disable=broad-except
+            log.debug(
+                "Unable to read id message from %s",
+                subscriber.address,
+                exc_info=True,
+            )
+            verified = False
         if not verified:
+            # A subscriber without an id is never sent a targeted publish.
+            # This happens when the AES key rotates between the minion's
+            # sign-in and its id message. Close the connection so the minion
+            # reconnects, signs in again and resends its id.
+            log.warning(
+                "Closing publish connection from %s: id message not verified",
+                subscriber.address,
+            )
+            subscriber.close()
             return
         subscriber.id_ = load["id"]
         subscriber.deltaproxy = load.get("deltaproxy") is True
