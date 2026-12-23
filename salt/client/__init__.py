@@ -695,6 +695,13 @@ class LocalClient:
 
         :param batch: The batch identifier of systems to execute on
 
+        Minions that do not return are only reported as such if
+        ``expect_minions=True`` is passed, in which case each one is yielded
+        as ``{minion_id: {"failed": True}}``. A function which itself returns
+        that dictionary cannot be told apart from this. With ``raw=True`` the
+        entry is shaped like the other raw returns instead:
+        ``{"data": {"id": minion_id, "return": {}, "retcode": 0, "failed": True}}``.
+
         :returns: A generator of minion returns
 
         .. code-block:: python
@@ -724,6 +731,7 @@ class LocalClient:
             "batch": batch,
             "failhard": kwargs.get("failhard", self.opts.get("failhard", False)),
             "raw": kwargs.get("raw", False),
+            "expect_minions": kwargs.get("expect_minions", False),
         }
 
         if "timeout" in kwargs:
@@ -747,7 +755,14 @@ class LocalClient:
             if key not in opts:
                 opts[key] = val
         batch = salt.cli.batch.Batch(opts, eauth=eauth, quiet=True)
+        # ``saltutil`` needs the marker object itself, to tell it apart from an
+        # equal return value. Everyone else gets a copy they are free to modify.
+        keep_marker = kwargs.get("_keep_no_return_marker", False)
         for ret, _ in batch.run():
+            if opts["expect_minions"] and not keep_marker:
+                for key, value in ret.items():
+                    if value is salt.utils.batch_state.NO_RETURN:
+                        ret[key] = dict(value)
             yield ret
 
     def cmd(
@@ -1056,6 +1071,7 @@ class LocalClient:
         kwarg=None,
         show_jid=False,
         verbose=False,
+        found=None,
         **kwargs,
     ):
         """
@@ -1064,6 +1080,10 @@ class LocalClient:
 
         The function signature is the same as :py:meth:`cmd` with the
         following exceptions.
+
+        :param set found: IDs which have already returned for this job. Pass
+            the same set to every iterator that shares a ``jid``, see
+            :py:meth:`get_iter_returns`.
 
         :returns: A generator yielding the individual minion returns, or None
             when no returns are available. This allows for actions to be
@@ -1107,6 +1127,7 @@ class LocalClient:
                     tgt=tgt,
                     tgt_type=tgt_type,
                     block=False,
+                    found=found,
                     **iter_kwargs,
                 ):
                     if fn_ret and any([show_jid, verbose]):
@@ -1245,10 +1266,16 @@ class LocalClient:
         tgt_type="glob",
         expect_minions=False,
         block=True,
+        found=None,
         **kwargs,
     ):
         """
         Watch the event system and return job data as it comes in
+
+        :param set found: IDs which have already returned. It is updated in
+            place. Iterators which watch the same ``jid`` through one event
+            handle consume each other's return events, so they have to share
+            this set to know which of their minions are still outstanding.
 
         :returns: all of the information for the JID
         """
@@ -1272,7 +1299,8 @@ class LocalClient:
         # timeouts per minion, id_ -> timeout time
         minion_timeouts = {}
 
-        found = set()
+        if found is None:
+            found = set()
         missing = set()
         # Check to see if the jid is real, if not return the empty dict
         try:
