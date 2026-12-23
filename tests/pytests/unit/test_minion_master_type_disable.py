@@ -2,9 +2,8 @@
 Regression test for ``salt-call`` on a minion with ``master_type: disable``.
 """
 
-from unittest.mock import patch
-
 import salt.minion
+from tests.support.mock import patch
 
 
 def test_sminion_does_not_crash_when_master_type_is_disable(minion_opts):
