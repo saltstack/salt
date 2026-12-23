@@ -56,8 +56,98 @@ async def test_presence_identifies_authenticated_deltaproxy(verified, deltaproxy
     assert subscriber.deltaproxy is (verified and deltaproxy is True)
     if verified:
         channel._add_client_present.assert_called_once_with(subscriber)
+        subscriber.close.assert_not_called()
     else:
         channel._add_client_present.assert_not_called()
+        subscriber.close.assert_called_once_with()
+
+
+def _presence_channel(verified=True):
+    channel = MagicMock(spec=server.PubServerChannel)
+    channel.opts = {}
+    channel.aes_funcs = MagicMock()
+    channel.aes_funcs.verify_minion.return_value = verified
+    return channel
+
+
+async def test_presence_closes_subscriber_when_id_message_fails_to_decrypt():
+    """
+    An id message encrypted with an AES key the master no longer holds (the
+    key rotated between the minion's sign-in and its id message) closes the
+    connection, so the minion reconnects and signs in again instead of
+    staying connected without an id and missing every targeted publish.
+    """
+    channel = _presence_channel()
+    subscriber = MagicMock(id_=None, deltaproxy=False)
+    with patch("salt.channel.server._get_crypticle") as crypticle:
+        crypticle.return_value.loads.side_effect = salt.crypt.AuthenticationError(
+            "message authentication failed"
+        )
+        await server.PubServerChannel.presence_callback(
+            channel, subscriber, {"enc": "aes", "load": b"encrypted"}
+        )
+    subscriber.close.assert_called_once_with()
+    assert subscriber.id_ is None
+    channel.aes_funcs.verify_minion.assert_not_called()
+    channel._add_client_present.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "load", [{"id": "minion"}, {"tok": b"token"}, "not a dict"], ids=repr
+)
+async def test_presence_closes_subscriber_on_malformed_id_message(load):
+    channel = _presence_channel()
+    subscriber = MagicMock(id_=None, deltaproxy=False)
+    with patch("salt.channel.server._get_crypticle") as crypticle:
+        crypticle.return_value.loads.return_value = load
+        await server.PubServerChannel.presence_callback(
+            channel, subscriber, {"enc": "aes", "load": b"encrypted"}
+        )
+    subscriber.close.assert_called_once_with()
+    assert subscriber.id_ is None
+    channel._add_client_present.assert_not_called()
+
+
+async def test_presence_closes_subscriber_when_verify_raises():
+    channel = _presence_channel()
+    channel.aes_funcs.verify_minion.side_effect = OSError("cache unavailable")
+    subscriber = MagicMock(id_=None, deltaproxy=False)
+    with patch("salt.channel.server._get_crypticle") as crypticle:
+        crypticle.return_value.loads.return_value = {"id": "minion", "tok": b"t"}
+        await server.PubServerChannel.presence_callback(
+            channel, subscriber, {"enc": "aes", "load": b"encrypted"}
+        )
+    subscriber.close.assert_called_once_with()
+    channel._add_client_present.assert_not_called()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+async def test_presence_awaits_async_verify_minion(verified):
+    channel = _presence_channel()
+    channel.aes_funcs.verify_minion = AsyncMock(return_value=verified)
+    subscriber = MagicMock(id_=None, deltaproxy=False)
+    with patch("salt.channel.server._get_crypticle") as crypticle:
+        crypticle.return_value.loads.return_value = {"id": "minion", "tok": b"t"}
+        await server.PubServerChannel.presence_callback(
+            channel, subscriber, {"enc": "aes", "load": b"encrypted"}
+        )
+    if verified:
+        assert subscriber.id_ == "minion"
+        subscriber.close.assert_not_called()
+    else:
+        assert subscriber.id_ is None
+        subscriber.close.assert_called_once_with()
+
+
+async def test_presence_ignores_clear_message():
+    """A message that is not AES encrypted is ignored, as before."""
+    channel = _presence_channel()
+    subscriber = MagicMock(id_=None, deltaproxy=False)
+    await server.PubServerChannel.presence_callback(
+        channel, subscriber, {"enc": "clear", "load": {}}
+    )
+    subscriber.close.assert_not_called()
+    channel._add_client_present.assert_not_called()
 
 
 @pytest.mark.parametrize("linesep", ["\r\n", "\r", "\n"])
