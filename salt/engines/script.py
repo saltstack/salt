@@ -102,7 +102,7 @@ def start(cmd, output="json", interval=1, onchange=False):
 
     if __opts__.get("__role") == "master":
         fire_master = salt.utils.event.get_master_event(
-            __opts__, __opts__["sock_dir"]
+            __opts__, __opts__["sock_dir"], listen=False
         ).fire_event
     else:
         fire_master = __salt__["event.send"]
