@@ -13,7 +13,6 @@ import types
 import urllib.parse
 from copy import deepcopy
 
-import salt.crypt
 import salt.defaults.exitcodes
 import salt.exceptions
 import salt.features
@@ -4599,6 +4598,13 @@ def apply_minion_config(
     """
     Returns minion configurations dict.
     """
+    # Deferred import: salt.crypt pulls in the channel/transport stack and
+    # the crypto libraries; only the algorithm validation near the end of
+    # this function uses it. It must be the first statement: the import
+    # makes 'salt' local to the function, so the later salt.* references
+    # there resolve against this binding.
+    import salt.crypt
+
     if defaults is None:
         defaults = DEFAULT_MINION_OPTS.copy()
     if overrides is None:
@@ -4929,6 +4935,11 @@ def apply_master_config(overrides=None, defaults=None):
     """
     Returns master configurations dict.
     """
+    # Deferred import, as in apply_minion_config: salt.crypt is only needed
+    # by the algorithm validation below, and the import must be the first
+    # statement so 'salt' is bound for the rest of the function.
+    import salt.crypt
+
     if defaults is None:
         defaults = DEFAULT_MASTER_OPTS.copy()
     if overrides is None:

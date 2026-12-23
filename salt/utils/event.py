@@ -63,7 +63,6 @@ from collections.abc import Iterable, MutableMapping
 import tornado.ioloop
 import tornado.iostream
 
-import salt.channel.client
 import salt.config
 import salt.defaults.exitcodes
 import salt.payload
@@ -1511,6 +1510,11 @@ class StateFire:
 
             salt '*' event.fire_master 'stuff to be in the event' 'tag'
         """
+        # Deferred import: salt.channel.client pulls in the channel/transport
+        # stack and salt.crypt; only these two fire methods need it, and the
+        # module is imported on every salt-ssh and salt-call startup.
+        import salt.channel.client
+
         load = {}
         if preload:
             load.update(preload)
@@ -1542,6 +1546,9 @@ class StateFire:
         By default yellows and reds fire events on the master and minion, but
         this can be configured.
         """
+        # Deferred import, as in fire_master.
+        import salt.channel.client
+
         load = {"id": self.opts["id"], "events": [], "cmd": "_minion_event"}
         for stag in sorted(running, key=lambda k: running[k].get("__run_num__", 0)):
             if running[stag]["result"] and not running[stag]["changes"]:

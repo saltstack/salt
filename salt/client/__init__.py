@@ -25,7 +25,6 @@ import time
 from datetime import datetime
 
 import salt.cache
-import salt.channel.client
 import salt.config
 import salt.defaults.exitcodes
 import salt.loader
@@ -2263,7 +2262,13 @@ class LocalClient:
             salt.utils.network.ip_bracket(self.opts["interface"]),
             str(self.opts["ret_port"]),
         )
-        with salt.channel.client.ReqChannel.factory(
+        # Deferred import: pulls in the channel/transport stack and salt.crypt;
+        # only the channel-based client methods need it, and this module is
+        # imported on every salt-ssh startup. From-import, so 'salt' stays the
+        # module global for the references earlier in this method.
+        from salt.channel.client import ReqChannel
+
+        with ReqChannel.factory(
             self.opts, crypt="clear", master_uri=master_uri
         ) as channel:
             try:
@@ -2385,7 +2390,10 @@ class LocalClient:
             + str(self.opts["ret_port"])
         )
 
-        async with salt.channel.client.AsyncReqChannel.factory(
+        # Deferred import, as above.
+        from salt.channel.client import AsyncReqChannel
+
+        async with AsyncReqChannel.factory(
             self.opts, io_loop=io_loop, crypt="clear", master_uri=master_uri
         ) as channel:
             try:
@@ -2622,7 +2630,10 @@ class RemoteClient(LocalClient):
         # ``mk_token``/``get_token``) cmds whose authenticated sender id
         # is a known client over to :meth:`ClearFuncs.publish`, so eauth
         # authorization still runs there.
-        with salt.channel.client.ReqChannel.factory(
+        # Deferred import, as above.
+        from salt.channel.client import ReqChannel
+
+        with ReqChannel.factory(
             self.opts, crypt="aes", master_uri=master_uri
         ) as channel:
             try:
@@ -2758,7 +2769,10 @@ class RemoteClient(LocalClient):
             "state": state,
         }
         load.update(auth_kwargs)
-        with salt.channel.client.ReqChannel.factory(
+        # Deferred import, as above.
+        from salt.channel.client import ReqChannel
+
+        with ReqChannel.factory(
             self.opts, crypt="aes", master_uri=master_uri
         ) as channel:
             ret = channel.send(load)
