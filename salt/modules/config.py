@@ -17,14 +17,6 @@ import salt.utils.platform
 import salt.utils.sdb as sdb
 from salt.loader.context import LoaderContext
 
-try:
-    # Gated for salt-ssh (salt.utils.cloud imports msgpack)
-    import salt.utils.cloud
-
-    HAS_CLOUD = True
-except ImportError:
-    HAS_CLOUD = False
-
 
 if salt.utils.platform.is_windows():
     _HOSTS_FILE = os.path.join(
@@ -543,8 +535,17 @@ def gather_bootstrap_script(bootstrap=None):
 
         salt '*' config.gather_bootstrap_script
     """
-    if not HAS_CLOUD:
+    # Deferred import: salt.utils.cloud pulls in winrm and its
+    # dependency stack, and cmdmod's availability check loads this
+    # module through config.get on every cmd.run.  This costs every
+    # salt-ssh execution roughly 150 ms every time the minion shim
+    # on the remote end executes.
+    try:
+        # Gated for salt-ssh (salt.utils.cloud imports msgpack)
+        import salt.utils.cloud
+    except ImportError:
         return False, "config.gather_bootstrap_script is unavailable"
+
     ret = salt.utils.cloud.update_bootstrap(__opts__, url=bootstrap)
     if "Success" in ret and ret["Success"]["Files updated"]:
         return ret["Success"]["Files updated"][0]
