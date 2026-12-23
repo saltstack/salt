@@ -6,6 +6,7 @@ behavior.  The tag names are user-facing API; a change to any of them
 is a breaking change and should require a conscious test update.
 """
 
+import salt.utils.event
 from salt.utils import batch_output
 from tests.support.mock import MagicMock
 
@@ -99,6 +100,66 @@ class TestPayloads:
         assert payload["reason"] == "stale"
         assert payload["age_seconds"] == 120.5
         assert payload["driver"] == "master"
+
+    def test_state_payload_leaves_out_return_bodies(self):
+        state = _sample_state()
+        returned = {
+            "ret": {"some": "return"},
+            "retcode": 2,
+            "jid": "JID1",
+            "out": "nested",
+        }
+        state["done"] = {"m1": dict(returned)}
+
+        payload = batch_output.state_payload(state)
+
+        assert payload["state"]["done"] == {
+            "m1": {"retcode": 2, "jid": "JID1", "out": "nested"}
+        }
+        # The caller's state is not modified.
+        assert state["done"] == {"m1": returned}
+        for key in state:
+            if key != "done":
+                assert payload["state"][key] == state[key]
+
+    def test_state_payload_size_does_not_follow_the_returns(self):
+        """
+        300 minions which each returned a state run of 170 states.  With
+        the returns embedded this event was 14 MB: ``max_event_size``
+        does not cap it, because no single value is large.
+        """
+        state = _sample_state()
+        state["done"] = {
+            f"m{minion}": {
+                "ret": {
+                    f"file_|-/etc/example/{n}.conf_|-/etc/example/{n}.conf_|-managed": {
+                        "name": f"/etc/example/{n}.conf",
+                        "changes": {},
+                        "result": True,
+                        "comment": f"The file /etc/example/{n}.conf is in the correct state",
+                        "__sls__": "example.config",
+                        "__run_num__": n,
+                        "start_time": "18:31:52.123456",
+                        "duration": 12.345,
+                        "__id__": f"/etc/example/{n}.conf",
+                    }
+                    for n in range(170)
+                },
+                "retcode": 0,
+                "jid": "JID1",
+                "out": "highstate",
+            }
+            for minion in range(300)
+        }
+        max_event_size = 1048576
+
+        event = salt.utils.event.SaltEvent.pack(
+            batch_output.tag_progress("JID1"),
+            batch_output.state_payload(state),
+            max_size=max_event_size,
+        )
+
+        assert len(event) < max_event_size
 
 
 # ---------------------------------------------------------------------------

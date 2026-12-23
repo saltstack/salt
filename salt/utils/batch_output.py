@@ -97,7 +97,8 @@ def new_payload(state):
 
 def state_payload(state):
     """
-    Payload that embeds the full ``BatchState`` dict under ``state``.
+    Payload that embeds the ``BatchState`` dict, without the minion
+    returns, under ``state``.
 
     Used by the sync CLI driver to ship its in-memory state to the
     master-side ``BatchManager`` so the manager can persist
@@ -106,12 +107,25 @@ def state_payload(state):
     write under the master's ``cachedir`` directly (see issue
     #69418); shipping the state in the event keeps all FS writes on
     the master daemon's side of the trust boundary.
+
+    The return bodies in ``state["done"]`` are left out.  Nothing reads
+    them back from the persisted state, and with them every event grows
+    by the size of all returns received so far.  ``max_event_size`` does
+    not cap that: ``trim_dict`` only replaces single large values, and a
+    state run returns many small ones.  The sync driver is itself a
+    subscriber of the bus it fires on, so it has to read each of these
+    events back before it gets to the minion returns queued behind them.
     """
     payload = _base_payload(state)
+    shipped = dict(state)
+    shipped["done"] = {
+        minion_id: {key: value for key, value in data.items() if key != "ret"}
+        for minion_id, data in state.get("done", {}).items()
+    }
     payload.update(
         {
             "driver": state.get("driver"),
-            "state": dict(state),
+            "state": shipped,
         }
     )
     return payload
