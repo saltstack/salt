@@ -6,6 +6,7 @@ import tornado.ioloop
 import salt.fileserver.gitfs as gitfs
 import salt.utils.files
 import salt.utils.gitfs
+import salt.utils.path
 import salt.utils.platform
 import salt.utils.win_functions
 import salt.utils.yaml
@@ -159,3 +160,37 @@ def test_per_saltenv_config():
     assert git_fs.remotes[1].mountpoint("baz") == "abc"
     assert git_fs.remotes[1].ref("baz") == "baz_branch"
     assert git_fs.remotes[1].root("baz") == "baz_root"
+
+
+def test_instance_reuse_is_scoped_to_cachedir(tmp_path):
+    """
+    A GitFS instance is bound to the cache directories derived from
+    ``cachedir``, so it must only be re-used for the same cachedir.
+
+    Regression test: the masterless grains sync runs against a throwaway
+    cachedir that is deleted afterwards; re-using that instance for the
+    real cachedir left the fileserver pointing into the deleted directory
+    and crashed pillar compilation.
+    """
+    try:
+        del salt.utils.gitfs.GitFS.instance_map[tornado.ioloop.IOLoop.current()]
+    except KeyError:
+        pass
+    try:
+        throwaway_opts = dict(gitfs.__opts__, cachedir=str(tmp_path / "throwaway"))
+        real_opts = dict(gitfs.__opts__, cachedir=str(tmp_path / "real"))
+
+        throwaway = salt.utils.gitfs.GitFS(throwaway_opts, [])
+        # Same cachedir: the existing instance is re-used.
+        assert salt.utils.gitfs.GitFS(throwaway_opts, []) is throwaway
+
+        # A different cachedir must not inherit the throwaway instance.
+        real = salt.utils.gitfs.GitFS(real_opts, [])
+        assert real is not throwaway
+        assert real.cache_root == salt.utils.path.join(real_opts["cachedir"], "gitfs")
+        assert salt.utils.gitfs.GitFS(real_opts, []) is real
+    finally:
+        try:
+            del salt.utils.gitfs.GitFS.instance_map[tornado.ioloop.IOLoop.current()]
+        except KeyError:
+            pass

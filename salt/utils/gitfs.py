@@ -3956,10 +3956,22 @@ class GitFS(GitBase):
             )
         # No need to get the ioloop reference if we're not initializing remotes
         io_loop = tornado.ioloop.IOLoop.current() if init_remotes else None
-        if not init_remotes or io_loop not in cls.instance_map:
-            # We only evaluate the second condition in this if statement if
-            # we're initializing remotes, so we won't get here unless io_loop
-            # is something other than None.
+        # An instance is bound to the cache directories derived from
+        # ``cachedir`` (and to ``cache_root`` when given), so instances for
+        # different cache locations must not be re-used for one another.
+        # Keying only on the IOLoop let a throwaway cachedir (the temporary
+        # directory used to sync custom grains on a masterless minion, for
+        # example) poison later lookups: once that directory was deleted,
+        # the re-used instance still pointed into it and fileserver
+        # initialization crashed. Mirror the cache_root derivation in
+        # GitBase.__init__ so the key matches the paths the instance uses.
+        if cache_root is not None:
+            effective_cache_root = cache_root
+        else:
+            effective_cache_root = salt.utils.path.join(opts["cachedir"], cls.role)
+        instance_key = (effective_cache_root, opts.get("cachedir"))
+        instances = cls.instance_map.setdefault(io_loop, {}) if init_remotes else {}
+        if not init_remotes or instance_key not in instances:
             obj = object.__new__(cls)
             super(GitFS, obj).__init__(
                 opts,
@@ -3978,10 +3990,10 @@ class GitFS(GitBase):
             else:
                 log.debug("Created gitfs object for process %s", os.getpid())
                 # Add to the instance map so we can re-use later
-                cls.instance_map[io_loop] = obj
+                instances[instance_key] = obj
             return obj
         log.debug("Re-using gitfs object for process %s", os.getpid())
-        return cls.instance_map[io_loop]
+        return instances[instance_key]
 
     # pylint: disable=super-init-not-called
     def __init__(
