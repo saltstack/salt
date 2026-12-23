@@ -5766,6 +5766,9 @@ class Minion(MinionBase):
                     log.info("Minion is ready to receive requests!")
 
                     # update scheduled job to run with the new master addr
+                    # run_on_start defaults to True, which would check the new
+                    # connection right away and reconnect in a tight loop while
+                    # the publish port is unreachable
                     if (
                         self.opts["transport"] != "tcp"
                         and self.opts["master_alive_interval"] > 0
@@ -5773,6 +5776,7 @@ class Minion(MinionBase):
                         schedule = {
                             "function": "status.master",
                             "seconds": self.opts["master_alive_interval"],
+                            "run_on_start": False,
                             "jid_include": True,
                             "maxrunning": 1,
                             "return_job": False,
@@ -5791,6 +5795,7 @@ class Minion(MinionBase):
                                 schedule = {
                                     "function": "status.ping_master",
                                     "seconds": self.opts["master_failback_interval"],
+                                    "run_on_start": False,
                                     "jid_include": True,
                                     "maxrunning": 1,
                                     "return_job": False,
@@ -5825,6 +5830,7 @@ class Minion(MinionBase):
                     schedule = {
                         "function": "status.master",
                         "seconds": self.opts["master_alive_interval"],
+                        "run_on_start": False,
                         "jid_include": True,
                         "maxrunning": 1,
                         "return_job": False,
