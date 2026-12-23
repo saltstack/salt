@@ -9,7 +9,7 @@ import salt.exceptions
 import salt.payload
 import salt.utils.crypt
 from tests.conftest import FIPS_TESTRUN
-from tests.support.mock import mock_open, patch
+from tests.support.mock import AsyncMock, mock_open, patch
 
 
 def _fips_safe_sig_algorithm():
@@ -501,6 +501,38 @@ async def test_authenticate_caps_retry_loop_with_auth_retries_69442(
     assert "Failed to authenticate with the master after 3 attempts" in str(
         exc_info.value
     )
+
+
+async def test_authenticate_caller_pending_key_raises_70705(minion_root, io_loop):
+    """
+    With a pending key, salt-call must get the failure through the
+    ``authenticate()`` future. ``sys.exit()`` in the sign-in task stopped the
+    event loop and left an unretrieved ``SystemExit`` behind.
+    """
+    pki_dir = minion_root / "etc" / "salt" / "pki"
+    opts = {
+        "id": "minion",
+        "__role": "minion",
+        "pki_dir": str(pki_dir),
+        "master_uri": "tcp://127.0.0.1:4505",
+        "keysize": 4096,
+        "acceptance_wait_time": 0,
+        "acceptance_wait_time_max": 0,
+        "keys.cache_driver": "localfs_key",
+        "caller": True,
+    }
+    crypt.write_keys(str(pki_dir), "minion", opts["keysize"])
+    auth = crypt.AsyncAuth(opts, io_loop)
+
+    with patch.object(auth, "sign_in", AsyncMock(return_value="retry")) as sign_in:
+        with pytest.raises(
+            salt.exceptions.KeyNotAcceptedError,
+            match="has the minion key been accepted",
+        ):
+            await auth.authenticate()
+
+    sign_in.assert_awaited_once()
+    assert not auth.authenticated
 
 
 async def test_authenticate_default_does_not_cap_retry_loop_69442(minion_root, io_loop):

@@ -83,6 +83,7 @@ from salt.defaults import DEFAULT_TARGET_DELIM
 from salt.exceptions import (
     CommandExecutionError,
     CommandNotFoundError,
+    KeyNotAcceptedError,
     SaltClientError,
     SaltDaemonNotRunning,
     SaltException,
@@ -1598,6 +1599,10 @@ class MinionBase:
                     ret_pub_channel = pub_channel
                     pub_channel = None
                     return (opts["master"], ret_pub_channel)
+                except KeyNotAcceptedError:
+                    # salt-call reports a pending key instead of retrying.
+                    self.connected = False
+                    raise
                 except SaltClientError:
                     if attempts == tries:
                         # Exhausted all attempts. Return exception.

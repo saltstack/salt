@@ -624,6 +624,9 @@ class AsyncPubChannel:
         # TODO: better exception handling...
         except KeyboardInterrupt:  # pylint: disable=try-except-raise
             raise
+        except salt.exceptions.KeyNotAcceptedError:
+            self.close()
+            raise
         except Exception as exc:  # pylint: disable=broad-except
             self.close()
             # TODO: Basing re-try logic off exception messages is brittle and
