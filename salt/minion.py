@@ -6797,6 +6797,7 @@ class Syndic(Minion):
         # Events not yet sent to the higher level master, and the task sending
         self._events_to_fire = []
         self._fire_events_task = None
+        self._req_lock = asyncio.Lock()
 
     async def _handle_decoded_payload(self, data):
         """
@@ -6860,17 +6861,25 @@ class Syndic(Minion):
         )
 
     async def _send_req_async(self, load, timeout):
-        return await self.async_req_channel.send(
-            load, timeout=timeout, tries=self.opts["return_retry_tries"]
-        )
+        # Events reach the master before the returns handed over after them.
+        # The channel sends one request at a time as well, but lets another
+        # one in between two tries of the same request.
+        async with self._req_lock:
+            return await self.async_req_channel.send(
+                load, timeout=timeout, tries=self.opts["return_retry_tries"]
+            )
 
     def fire_master_events(self, events, pretag, timeout):
         """
         Forward events to the higher level master without blocking the loop,
         or drop them if unable to send.
 
-        One request is in flight at a time, so a slow master cannot pile up
-        requests. Events which arrive meanwhile go out together in the next one.
+        Events which arrive while a request waits for its turn go out with it,
+        so a slow master cannot pile up requests.
+
+        Events go out before the returns collected after them: the master
+        learns from them which minions a job has, and the salt CLI takes a job
+        for finished once all the minions it knows of have returned.
         """
         self._events_to_fire.extend(events)
         if self._fire_events_task is None or self._fire_events_task.done():
@@ -6879,12 +6888,18 @@ class Syndic(Minion):
             )
 
     async def _fire_master_events(self, pretag, timeout):
-        while self._events_to_fire:
+        async with self._req_lock:
+            # Events which arrive from now on get a request of their own. It
+            # queues behind the returns already waiting, which might never be
+            # sent if this request took the new events along as well.
+            self._fire_events_task = None
             events = self._events_to_fire
             self._events_to_fire = []
             load = self._fire_master_prepare(None, None, events, pretag)
             try:
-                await self._send_req_async(load, timeout)
+                await self.async_req_channel.send(
+                    load, timeout=timeout, tries=self.opts["return_retry_tries"]
+                )
             except Exception as exc:  # pylint: disable=broad-except
                 log.warning(
                     "Unable to forward %d events to the master: %s", len(events), exc
@@ -6984,11 +6999,6 @@ class SyndicManager(MinionBase):
     (since we are using zmq) that if a job was fired and the master disconnects
     between the publish and return, that the return will end up in a zmq buffer
     in this Syndic headed to that original master.
-
-    In addition, since these classes all seem to use a mix of blocking and non-blocking
-    calls (with varying timeouts along the way) this daemon does not handle failure well,
-    it will (under most circumstances) stall the daemon for ~15s trying to forward events
-    to the down master
     """
 
     # time to connect to upstream master

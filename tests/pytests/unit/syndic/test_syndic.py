@@ -370,9 +370,11 @@ def test_return_pub_syndic_exception_is_retried():
     )
 
 
-def _syndic_waiting_on_master(reply):
+def _syndic_waiting_on_master(reply=None):
     """
-    A Syndic whose requests to the higher level master wait for ``reply``.
+    A Syndic whose requests to the higher level master wait for ``reply``, or
+    each for a future of its own in ``syndic.replies``. Like the real channel,
+    the fake one sends one request at a time.
     """
     syndic = salt.minion.Syndic.__new__(salt.minion.Syndic)
     syndic.opts = {"id": "syndic", "return_retry_tries": 1, "cache_jobs": False}
@@ -382,11 +384,18 @@ def _syndic_waiting_on_master(reply):
     syndic.io_loop = asyncio.get_running_loop()
     syndic._events_to_fire = []
     syndic._fire_events_task = None
+    syndic._req_lock = asyncio.Lock()
     syndic.sent = []
+    syndic.replies = []
+    channel_lock = asyncio.Lock()
 
     async def send(load, **kwargs):
-        syndic.sent.append(load)
-        return await reply
+        async with channel_lock:
+            syndic.sent.append(load)
+            if reply is not None:
+                return await reply
+            syndic.replies.append(asyncio.get_running_loop().create_future())
+            return await syndic.replies[-1]
 
     syndic.async_req_channel = MagicMock(send=send)
     syndic.destroy = MagicMock()
@@ -408,6 +417,17 @@ def _syndic_manager_connected_to(**syndics):
 async def _let_tasks_run():
     for _ in range(5):
         await asyncio.sleep(0)
+
+
+def _requests_sent(syndic):
+    return [
+        (
+            [event["tag"] for event in load["events"]]
+            if load["cmd"] == "_minion_event"
+            else load["cmd"]
+        )
+        for load in syndic.sent
+    ]
 
 
 def _event_tags_sent(syndic):
@@ -433,10 +453,7 @@ async def test_forward_events_does_not_wait_for_the_master():
         syndic_manager._forward_events()
         await asyncio.sleep(0)
 
-    assert sorted(load["cmd"] for load in syndic.sent) == [
-        "_minion_event",
-        "_syndic_return",
-    ]
+    assert _requests_sent(syndic) == [["event0"]]
     assert syndic_manager.job_rets
 
     reply.set_result("ok")
@@ -447,6 +464,54 @@ async def test_forward_events_does_not_wait_for_the_master():
     assert not syndic_manager.job_rets
     assert _event_tags_sent(syndic) == [["event0"], ["event1", "event2"]]
     assert len(syndic.sent) == 4
+
+
+async def test_events_reach_a_master_before_the_returns_collected_after_them():
+    """
+    The master learns from an event which minions a job has, and the salt CLI
+    takes a job for finished once all the minions it knows of have returned.
+    """
+    syndic = _syndic_waiting_on_master()
+    syndic_manager = _syndic_manager_connected_to(master1=syndic)
+
+    syndic_manager.raw_events.append({"tag": "other", "data": {}})
+    syndic_manager._forward_events()
+    await _let_tasks_run()
+    syndic_manager.raw_events.append({"tag": "job", "data": {"minions": ["m"]}})
+    syndic_manager.job_rets = _job_rets("master1")
+    syndic_manager._forward_events()
+    await _let_tasks_run()
+    assert _requests_sent(syndic) == [["other"]]
+
+    syndic.replies[-1].set_result("ok")
+    await _let_tasks_run()
+    assert _requests_sent(syndic) == [["other"], ["job"]]
+
+    syndic.replies[-1].set_result("ok")
+    await _let_tasks_run()
+    assert _requests_sent(syndic) == [["other"], ["job"], "_syndic_return"]
+
+    syndic.replies[-1].set_result("ok")
+    await _let_tasks_run()
+
+
+async def test_events_which_keep_arriving_do_not_hold_back_a_return():
+    """
+    In sync mode nearly every event of the syndic's master is forwarded, so on
+    a busy syndic a new one arrives before the master has answered the last.
+    """
+    syndic = _syndic_waiting_on_master()
+    syndic_manager = _syndic_manager_connected_to(master1=syndic)
+    syndic_manager.job_rets = _job_rets("master1")
+
+    for number in range(4):
+        syndic_manager.raw_events.append({"tag": f"event{number}", "data": {}})
+        syndic_manager._forward_events()
+        await _let_tasks_run()
+        syndic.replies[-1].set_result("ok")
+
+    await _let_tasks_run()
+    assert _requests_sent(syndic)[:2] == [["event0"], "_syndic_return"]
 
 
 async def test_forward_events_to_one_master_do_not_wait_for_another():
