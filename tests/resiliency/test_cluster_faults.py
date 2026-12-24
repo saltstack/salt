@@ -44,6 +44,7 @@ import pytest
 from tests.resiliency.durations import (
     PACING_ROLLING_SEC,
     PING_TIMEOUT_SEC,
+    RECOVER_LONG_SEC,
     RECOVER_STANDARD_SEC,
     TIER_BACKOFF_SEC,
     TIER_DEEPREC_SEC,
@@ -252,7 +253,16 @@ def test_cluster_peer_unreachable(topology, workload, request):
         label,
         fault_sec=fault_sec,
         before=before,
-        window_sec=RECOVER_STANDARD_SEC,
+        # Fault is held for PEER_UNREACHABLE_SEC == TIER_BACKOFF_SEC
+        # (600s by default).  On cluster3/cluster5 a 180s recovery
+        # window (RECOVER_STANDARD_SEC) is shorter than the natural
+        # convergence time after a 10-minute master-level network
+        # partition: TCP keepalive detects the loss at ~60s on the
+        # minion side, then auth_timeout-gated reconnect cycles through
+        # the remaining masters (direct failover on cluster5, haproxy
+        # VIP on cluster3).  Widen to RECOVER_LONG_SEC (300s) so the
+        # window matches the fault tier's convergence budget.
+        window_sec=RECOVER_LONG_SEC,
         notes=f"disconnected_peer={peer}",
         item=request.node,
         # Docker network disconnect severs the minion's connection
@@ -487,7 +497,12 @@ def test_cluster_split_brain_simulate(topology, workload, request):
         label,
         fault_sec=fault_sec,
         before=before,
-        window_sec=RECOVER_STANDARD_SEC,
+        # SPLIT_BRAIN_SEC == TIER_DEEPREC_SEC (300s) hold.  Same
+        # rationale as cluster_peer_unreachable: minion-side
+        # convergence after a 5-minute primary-master partition needs
+        # more than RECOVER_STANDARD_SEC (180s).  Widen to
+        # RECOVER_LONG_SEC (300s).
+        window_sec=RECOVER_LONG_SEC,
         notes=f"isolated={primary}",
         item=request.node,
         allow_fault_rss=True,
@@ -548,6 +563,13 @@ def test_cluster_rolling_restart_with_traffic(
         label,
         fault_sec=fault_sec,
         before=before,
+        # When a prior scenario (cluster_peer_unreachable /
+        # cluster_split_brain_simulate) left the fleet in slow-converge
+        # state, a single master restart added on top can push recovery
+        # past RECOVER_STANDARD_SEC (180s).  Widen to RECOVER_LONG_SEC
+        # (300s) so a transient slow-converge during the rolling pass
+        # doesn't cascade a false failure across all master iterations.
+        window_sec=RECOVER_LONG_SEC,
         notes=f"rolling burst_from={burst_source}",
         item=request.node,
         allow_fault_rss=True,
