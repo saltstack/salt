@@ -1449,15 +1449,24 @@ class LocalClient:
             # re-do the ping
             if time.time() > timeout_at and minions_running:
                 # since this is a new ping, no one has responded yet
-                # Only send gather_job_info to IDs that are accepted minions.
+                # Only send gather_job_info to IDs which can be minions.
                 # Resource IDs (e.g. "dummy-01") are not PKI keys; sending
-                # saltutil.find_job to them as a list target would fail and
-                # print a misleading "No minions matched" message.
+                # saltutil.find_job to only them as a list target would fail
+                # and print a misleading "No minions matched" message.
                 pending = minions - found
-                accepted_minions = set(
-                    salt.utils.minions.CkMinions(self.opts)._pki_minions()
-                )
-                minion_pending = list(pending & accepted_minions)
+                ckminions = salt.utils.minions.CkMinions(self.opts)
+                accepted_minions = set(ckminions._pki_minions())
+                minion_pending = pending & accepted_minions
+                if self.opts["order_masters"]:
+                    # Minions behind a syndic have no key on this master. Ask
+                    # them too, or they are given up on while still running
+                    # the job.
+                    minion_pending |= {
+                        id_
+                        for id_ in pending - accepted_minions
+                        if not ckminions.registry.resolve_bare_resource_id(id_)
+                    }
+                minion_pending = list(minion_pending)
                 jinfo = (
                     self.gather_job_info(jid, minion_pending, "list", **kwargs)
                     if minion_pending
