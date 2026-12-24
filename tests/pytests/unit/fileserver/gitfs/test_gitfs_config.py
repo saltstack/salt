@@ -189,6 +189,22 @@ def test_instance_reuse_is_scoped_to_cachedir(tmp_path):
         assert real is not throwaway
         assert real.cache_root == salt.utils.path.join(real_opts["cachedir"], "gitfs")
         assert salt.utils.gitfs.GitFS(real_opts, []) is real
+
+        # An explicit cache_root equal to the default cache_root is still a
+        # different instance: GitBase clones remotes into cache_root itself
+        # instead of cache_root/remotes, so it must not re-use the default
+        # instance (nor the other way around).
+        explicit = salt.utils.gitfs.GitFS(
+            real_opts, [], cache_root=real.cache_root
+        )
+        assert explicit is not real
+        assert explicit.cache_root == real.cache_root
+        assert explicit.remote_root == explicit.cache_root
+        assert real.remote_root == salt.utils.path.join(real.cache_root, "remotes")
+        assert (
+            salt.utils.gitfs.GitFS(real_opts, [], cache_root=real.cache_root)
+            is explicit
+        )
     finally:
         try:
             del salt.utils.gitfs.GitFS.instance_map[tornado.ioloop.IOLoop.current()]
