@@ -337,3 +337,151 @@ def test_virtualname_sibling_failure_does_not_poison_real_module(tmp_path):
     # The real postgres.py must still load and provide postgres.user_create.
     fun = loader["postgres.user_create"]
     assert fun() == "real-postgres"
+
+def test_sync_on_demand_disabled_by_default(tmp_path):
+    """
+    When sync_on_missing_function is False (the default), _sync_on_demand
+    returns False and does not call salt.utils.extmods.sync.
+    """
+    opts = {
+        "optimization_order": [0, 1, 2],
+        "__role": "minion",
+        "local": False,
+        "sync_on_missing_function": False,
+    }
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], opts)
+    with patch("salt.utils.extmods.sync") as mock_sync:
+        assert loader._sync_on_demand("custom_mod") is False
+    mock_sync.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "role, local",
+    [
+        ("master", False),
+        ("minion", True),
+    ],
+)
+def test_sync_on_demand_skipped_on_master_or_local(tmp_path, role, local):
+    """
+    On-demand sync is only meaningful on a minion talking to a master; it must
+    be skipped when __role != 'minion' or local=True.
+    """
+    opts = {
+        "optimization_order": [0, 1, 2],
+        "__role": role,
+        "local": local,
+        "sync_on_missing_function": True,
+    }
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], opts)
+    with patch("salt.utils.extmods.sync") as mock_sync:
+        assert loader._sync_on_demand("custom_mod") is False
+    mock_sync.assert_not_called()
+
+
+def test_sync_on_demand_calls_extmods_sync_once_per_module(tmp_path):
+    """
+    _sync_on_demand calls salt.utils.extmods.sync with the scoped whitelist
+    and records the module name in self._sync_attempted so it is only tried
+    once per loader instance.
+    """
+    opts = {
+        "optimization_order": [0, 1, 2],
+        "__role": "minion",
+        "local": False,
+        "sync_on_missing_function": True,
+    }
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], opts, tag="module")
+    with patch("salt.utils.extmods.sync") as mock_sync:
+        assert loader._sync_on_demand("my_dyn_mod") is True
+        assert loader._sync_on_demand("my_dyn_mod") is False
+
+    mock_sync.assert_called_once_with(
+        loader.opts,
+        "modules",
+        extmod_whitelist={"modules": ["my_dyn_mod"]},
+    )
+
+
+@pytest.mark.parametrize(
+    "tag, expected_form",
+    [
+        ("module", "modules"),
+        ("render", "renderers"),
+        ("returner", "returners"),
+        ("executor", "executors"),
+        ("states", "states"),
+    ],
+)
+def test_sync_on_demand_uses_tag_mapping(tmp_path, tag, expected_form):
+    """
+    Verify LOADER_TAG_TO_SYNC_FORM maps LazyLoader tags to the form argument
+    expected by salt.utils.extmods.sync.
+    """
+    opts = {
+        "optimization_order": [0, 1, 2],
+        "__role": "minion",
+        "local": False,
+        "sync_on_missing_function": True,
+    }
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], opts, tag=tag)
+    with patch("salt.utils.extmods.sync") as mock_sync:
+        assert loader._sync_on_demand("mod_x") is True
+
+    mock_sync.assert_called_once_with(
+        loader.opts,
+        expected_form,
+        extmod_whitelist={expected_form: ["mod_x"]},
+    )
+
+
+def test_sync_on_demand_handles_sync_exception(tmp_path):
+    """
+    If salt.utils.extmods.sync raises an exception, _sync_on_demand catches it
+    and returns False without propagating the error.
+    """
+    opts = {
+        "optimization_order": [0, 1, 2],
+        "__role": "minion",
+        "local": False,
+        "sync_on_missing_function": True,
+    }
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], opts)
+    with patch("salt.utils.extmods.sync", side_effect=RuntimeError("boom")):
+        assert loader._sync_on_demand("broken_mod") is False
+
+
+def test_load_triggers_on_demand_sync_and_retries(tmp_path):
+    """
+    When a requested module is missing locally and sync_on_missing_function is
+    enabled, LazyLoader._load triggers _sync_on_demand once, re-scans the
+    filesystem, and loads the newly synced module.
+    """
+    opts = {
+        "optimization_order": [0, 1, 2],
+        "__role": "minion",
+        "local": False,
+        "sync_on_missing_function": True,
+    }
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], opts, tag="module")
+    mod_file = tmp_path / "dyn_mod.py"
+
+    def fake_sync(opts, form, extmod_whitelist=None):
+        mod_file.write_text(
+            textwrap.dedent(
+                """
+                def hello():
+                    return "synced"
+                """
+            )
+        )
+
+    with patch("salt.utils.extmods.sync", side_effect=fake_sync) as mock_sync:
+        fun = loader["dyn_mod.hello"]
+        assert fun() == "synced"
+
+    mock_sync.assert_called_once_with(
+        loader.opts,
+        "modules",
+        extmod_whitelist={"modules": ["dyn_mod"]},
+    )
