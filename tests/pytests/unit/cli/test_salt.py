@@ -41,6 +41,7 @@ def test_run_batch_no_minions_exits_nonzero():
     fake_batch = MagicMock()
     fake_batch.run.return_value = iter([])
     fake_batch.minions = []
+    fake_batch.late_retcode = 0
     assert _run_batch_exit_code(fake_batch) == 2
 
 
@@ -52,6 +53,7 @@ def test_run_batch_matched_minions_uses_highest_job_retcode():
     fake_batch = MagicMock()
     fake_batch.run.return_value = iter([({"m1": {}}, 0), ({"m2": {}}, 3)])
     fake_batch.minions = ["m1", "m2"]
+    fake_batch.late_retcode = 0
     assert _run_batch_exit_code(fake_batch) == 3
 
 
@@ -63,4 +65,33 @@ def test_run_batch_matched_minions_success_exits_zero():
     fake_batch = MagicMock()
     fake_batch.run.return_value = iter([({"m1": {}}, 0)])
     fake_batch.minions = ["m1"]
+    fake_batch.late_retcode = 0
     assert _run_batch_exit_code(fake_batch) == 0
+
+
+def test_run_batch_counts_retcode_of_return_which_arrived_late():
+    """
+    A return which arrives after its minion was yielded as not returned is
+    not yielded, so its retcode comes from ``late_retcode``.
+    """
+    fake_batch = MagicMock()
+    fake_batch.run.return_value = iter([({"m1": {}}, 0), ({"m2": True}, 1)])
+    fake_batch.minions = ["m1", "m2"]
+    fake_batch.late_retcode = 2
+    assert _run_batch_exit_code(fake_batch) == 2
+
+
+def test_run_batch_static_shows_return_which_arrived_late():
+    """
+    With ``--static`` the returns are shown together at the end. One which
+    arrived after its minion was yielded as not returned replaces the empty
+    return.
+    """
+    fake = _fake_saltcmd()
+    fake.options.static = True
+    fake_batch = MagicMock()
+    fake_batch.run.return_value = iter([({"m1": {}}, 0), ({"m2": True}, 0)])
+    fake_batch.late_returns = {"m1": "late"}
+    with patch("salt.cli.batch.Batch", return_value=fake_batch):
+        SaltCMD._run_batch(fake)
+    fake._output_ret.assert_called_once_with({"m1": "late", "m2": True}, "")
