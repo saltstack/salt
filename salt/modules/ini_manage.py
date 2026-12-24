@@ -365,6 +365,7 @@ def remove_section(file_name, section, separator="=", encoding=None, no_spaces=F
             if key[0] != "#":
                 ret.update({key: value})
         return ret
+    return None
 
 
 def get_ini(file_name, separator="=", encoding=None):
