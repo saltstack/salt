@@ -80,20 +80,16 @@ def test_get_metadata_imdsv2():
 def test_assumed_creds_not_updating_dictionary_while_iterating():
     mock_cache = {
         "expired": {
-            "Expiration": time.mktime(salt.utils.timeutil.utcnow().timetuple()),
+            "Expiration": time.time(),
         },
         "not_expired_1": {
-            "Expiration": time.mktime(
-                (salt.utils.timeutil.utcnow() + timedelta(days=1)).timetuple()
-            ),
+            "Expiration": time.time() + timedelta(days=1).total_seconds(),
             "AccessKeyId": "mock_AccessKeyId",
             "SecretAccessKey": "mock_SecretAccessKey",
             "SessionToken": "mock_SessionToken",
         },
         "not_expired_2": {
-            "Expiration": time.mktime(
-                (salt.utils.timeutil.utcnow() + timedelta(seconds=300)).timetuple()
-            ),
+            "Expiration": time.time() + 300,
         },
     }
     with patch.dict(aws.__AssumeCache__, mock_cache):
@@ -105,20 +101,16 @@ def test_assumed_creds_not_updating_dictionary_while_iterating():
 def test_assumed_creds_deletes_expired_key():
     mock_cache = {
         "expired": {
-            "Expiration": time.mktime(salt.utils.timeutil.utcnow().timetuple()),
+            "Expiration": time.time(),
         },
         "not_expired_1": {
-            "Expiration": time.mktime(
-                (salt.utils.timeutil.utcnow() + timedelta(days=1)).timetuple()
-            ),
+            "Expiration": time.time() + timedelta(days=1).total_seconds(),
             "AccessKeyId": "mock_AccessKeyId",
             "SecretAccessKey": "mock_SecretAccessKey",
             "SessionToken": "mock_SessionToken",
         },
         "not_expired_2": {
-            "Expiration": time.mktime(
-                (salt.utils.timeutil.utcnow() + timedelta(seconds=300)).timetuple()
-            ),
+            "Expiration": time.time() + 300,
         },
     }
     creds_dict = {
@@ -146,6 +138,58 @@ def test_assumed_creds_deletes_expired_key():
                     "mock_SecretAccessKey",
                     "mock_SessionToken",
                 )
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset() is not available")
+@pytest.mark.parametrize(
+    "tz,expires_in,expect_cached",
+    [
+        # East of UTC: credentials that expired a minute ago must not be reused.
+        ("Etc/GMT-9", -60, False),
+        # West of UTC: credentials valid for 50 more minutes must be reused.
+        ("Etc/GMT+9", 3000, True),
+    ],
+)
+def test_assumed_creds_expiration_ignores_local_timezone(tz, expires_in, expect_cached):
+    """
+    ``Expiration`` is in epoch seconds, so the cache check must not depend on
+    the host's time zone.
+    """
+    cached = {
+        "Expiration": time.time() + expires_in,
+        "AccessKeyId": "cached_AccessKeyId",
+        "SecretAccessKey": "cached_SecretAccessKey",
+        "SessionToken": "cached_SessionToken",
+    }
+    fresh = {
+        "AccessKeyId": "fresh_AccessKeyId",
+        "SecretAccessKey": "fresh_SecretAccessKey",
+        "SessionToken": "fresh_SessionToken",
+        "Expiration": time.time() + 3600,
+    }
+    response_mock = MagicMock()
+    response_mock.status_code = 200
+    response_mock.json.return_value = {
+        "AssumeRoleResponse": {"AssumeRoleResult": {"Credentials": fresh}}
+    }
+    try:
+        with patched_environ(TZ=tz):
+            time.tzset()
+            with patch.dict(aws.__AssumeCache__, {"role": cached}):
+                with patch.object(aws, "sig4", return_value=({}, "fakeurl.com")):
+                    with patch(
+                        "requests.request", return_value=response_mock
+                    ) as request:
+                        ret = aws.assumed_creds({}, "role")
+    finally:
+        time.tzset()
+
+    if expect_cached:
+        request.assert_not_called()
+        assert ret[0] == "cached_AccessKeyId"
+    else:
+        request.assert_called_once()
+        assert ret[0] == "fresh_AccessKeyId"
 
 
 def test_creds_with_role_arn_should_always_call_assumed_creds():
