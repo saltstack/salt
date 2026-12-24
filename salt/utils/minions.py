@@ -693,15 +693,24 @@ class CkMinions:
 
         acc = set(matched)
         extra = []
+        # Filled on first use: this reads the cached grains of every minion.
+        # A list may name many IDs unknown to this master, such as the
+        # minions of other masters behind a master of masters.
+        cached_ids = None
         try:
             for token in expr:
                 if token in acc:
                     continue
-                if self.registry.resolve_bare_resource_id(
-                    token
-                ) or salt.utils.resources.bare_resource_id_in_minion_data_cache(
-                    self.opts, token, cache=self.cache
-                ):
+                known = self.registry.resolve_bare_resource_id(token)
+                if not known:
+                    if cached_ids is None:
+                        cached_ids = (
+                            salt.utils.resources.bare_resource_ids_in_minion_data_cache(
+                                self.opts, cache=self.cache
+                            )
+                        )
+                    known = token in cached_ids
+                if known:
                     extra.append(token)
                     acc.add(token)
                     if not ignore_missing and token in missing:

@@ -112,7 +112,8 @@ def bare_resource_ids_from_decl(decl):
     Supports ``{rtype: [id, ...]}`` (post-discovery) and
     ``{rtype: {"resource_ids": [...]}}`` (legacy-shaped) layouts.
     Used by the grains-cache fallback in
-    :func:`bare_resource_id_in_minion_data_cache`.
+    :func:`bare_resource_id_in_minion_data_cache` and
+    :func:`bare_resource_ids_in_minion_data_cache`.
     """
     if not isinstance(decl, dict):
         return []
@@ -125,6 +126,50 @@ def bare_resource_ids_from_decl(decl):
             if isinstance(ids, list):
                 out.extend(ids)
     return out
+
+
+def _cached_resource_ids(opts, cache=None):
+    """
+    Yield the list of bare resource IDs in the cached grains of each minion.
+
+    Minions whose grains cannot be read are skipped.
+    """
+    if not opts.get("minion_data_cache"):
+        return
+    try:
+        import salt.cache  # noqa: PLC0415
+
+        grains_cache = cache if cache is not None else salt.cache.factory(opts)
+        g_keys = grains_cache.list("grains")
+    except Exception as exc:  # pylint: disable=broad-except
+        log.debug("Listing the cached grains failed: %s", exc, exc_info=True)
+        return
+    for mid in g_keys:
+        try:
+            data = grains_cache.fetch("grains", mid) or {}
+        except Exception:  # pylint: disable=broad-except
+            continue
+        if isinstance(data, dict):
+            yield bare_resource_ids_from_decl(data.get("salt_resources"))
+
+
+def bare_resource_ids_in_minion_data_cache(opts, cache=None):
+    """
+    Return the set of bare resource IDs in the cached grains of all minions.
+
+    This reads the grains of every minion. To look up several IDs, use it
+    once instead of :func:`bare_resource_id_in_minion_data_cache` per ID.
+    IDs which are not strings are left out.
+
+    :rtype: set[str]
+    """
+    # Grains hold what the minion sent. An unhashable ID must not raise here.
+    return {
+        rid
+        for ids in _cached_resource_ids(opts, cache)
+        for rid in ids
+        if isinstance(rid, str)
+    }
 
 
 def bare_resource_id_in_minion_data_cache(opts, resource_id, cache=None):
@@ -146,31 +191,6 @@ def bare_resource_id_in_minion_data_cache(opts, resource_id, cache=None):
         :class:`salt.utils.minions.CkMinions` already constructs one).
         A new default cache is created when ``cache`` is omitted.
     """
-    if not opts.get("minion_data_cache") or not resource_id:
+    if not resource_id:
         return False
-    try:
-        import salt.cache  # noqa: PLC0415
-
-        grains_cache = cache if cache is not None else salt.cache.factory(opts)
-        try:
-            g_keys = grains_cache.list("grains")
-        except Exception:  # pylint: disable=broad-except
-            g_keys = []
-        for mid in g_keys:
-            try:
-                data = grains_cache.fetch("grains", mid) or {}
-            except Exception:  # pylint: disable=broad-except
-                continue
-            if not isinstance(data, dict):
-                continue
-            ids = bare_resource_ids_from_decl(data.get("salt_resources"))
-            if resource_id in ids:
-                return True
-    except Exception as exc:  # pylint: disable=broad-except
-        log.debug(
-            "bare_resource_id_in_minion_data_cache(%r) failed: %s",
-            resource_id,
-            exc,
-            exc_info=True,
-        )
-    return False
+    return any(resource_id in ids for ids in _cached_resource_ids(opts, cache))
