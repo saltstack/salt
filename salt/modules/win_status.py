@@ -242,7 +242,7 @@ def vmstats():
     """
     # Setup the SPI Structure
     spi = SYSTEM_PERFORMANCE_INFORMATION()
-    retlen = ctypes.c_ulong()
+    retlen = ctypes.c_ulong()  # pylint: disable=no-value-for-parameter
 
     # 2 means to query System Performance Information and return it in a
     # SYSTEM_PERFORMANCE_INFORMATION Structure
