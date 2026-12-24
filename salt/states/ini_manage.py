@@ -150,6 +150,7 @@ def options_present(
                             option=opt_to_remove,
                             separator=separator,
                             encoding=encoding,
+                            no_spaces=no_spaces,
                         )
                         changes.update(
                             {
@@ -176,6 +177,7 @@ def options_present(
                             section=section_to_remove,
                             separator=separator,
                             encoding=encoding,
+                            no_spaces=no_spaces,
                         )
                         changes.update(
                             {
@@ -214,6 +216,7 @@ def options_present(
                                 option=key_to_remove,
                                 separator=separator,
                                 encoding=encoding,
+                                no_spaces=no_spaces,
                             )
                             changes[section_name].update({key_to_remove: ""})
                             changes[section_name].update(
