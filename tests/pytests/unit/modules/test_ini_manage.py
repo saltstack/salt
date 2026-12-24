@@ -168,6 +168,38 @@ def test_remove_section(encoding, linesep, ini_file, ini_content):
     assert ini.get_section(str(ini_file), "SectionB", encoding=encoding) == {}
 
 
+@pytest.mark.parametrize("no_spaces", [True, False])
+def test_remove_option_no_spaces(no_spaces, ini_file):
+    """
+    Test that remove_option writes the remaining options with the separator
+    style selected by no_spaces, like set_option does.
+    """
+    ini_file.write_bytes(b"option1=main1\n[main]\ntest1=1\ntest2=2\n")
+
+    assert ini.remove_option(str(ini_file), "main", "test2", no_spaces=no_spaces) == "2"
+
+    sep = "=" if no_spaces else " = "
+    expected = os.linesep.join([f"option1{sep}main1", "", "[main]", f"test1{sep}1", ""])
+    with salt.utils.files.fopen(str(ini_file), "r") as fp_:
+        assert fp_.read() == expected
+
+
+@pytest.mark.parametrize("no_spaces", [True, False])
+def test_remove_section_no_spaces(no_spaces, ini_file):
+    """
+    Test that remove_section writes the remaining options with the separator
+    style selected by no_spaces, like set_option does.
+    """
+    ini_file.write_bytes(b"option1=main1\n[main]\ntest1=1\n[old]\nx=1\n")
+
+    assert ini.remove_section(str(ini_file), "old", no_spaces=no_spaces) == {"x": "1"}
+
+    sep = "=" if no_spaces else " = "
+    expected = os.linesep.join([f"option1{sep}main1", "", "[main]", f"test1{sep}1", ""])
+    with salt.utils.files.fopen(str(ini_file), "r") as fp_:
+        assert fp_.read() == expected
+
+
 @pytest.mark.parametrize("linesep", ["\r", "\n", "\r\n"])
 @pytest.mark.parametrize(
     "encoding", [None, "cp1252" if sys.platform == "win32" else "ISO-2022-JP"]

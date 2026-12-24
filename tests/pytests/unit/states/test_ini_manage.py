@@ -10,6 +10,7 @@ import pytest
 
 import salt.modules.ini_manage as mod_ini_manage
 import salt.states.ini_manage as ini_manage
+import salt.utils.files
 from tests.support.mock import MagicMock, patch
 
 
@@ -173,6 +174,28 @@ def test_options_present_strict_removes_extra_sections_test_mode(tmp_path, secti
     assert "Removed section extra" in ret["comment"]
     # File contents must be unchanged in test mode.
     assert "extra" in mod_ini_manage.get_ini(name)
+
+
+def test_options_present_strict_no_spaces(tmp_path):
+    """
+    Test that options_present with strict=True and no_spaces=True keeps the
+    separator without spaces when it removes undeclared options and sections,
+    also when no declared option changes.
+    """
+    name = tmp_path / "test_strict_no_spaces.ini"
+    name.write_bytes(
+        b"top=1\n[general]\nhostname=myserver.com\nport=1234\n[extra]\na=b\n"
+    )
+
+    sections = OrderedDict()
+    sections["general"] = OrderedDict()
+    sections["general"]["hostname"] = "myserver.com"
+    ret = ini_manage.options_present(str(name), sections, strict=True, no_spaces=True)
+
+    assert ret["result"] is True
+    assert set(ret["changes"]) == {"top", "extra", "general"}
+    with salt.utils.files.fopen(str(name), "r") as fp_:
+        assert fp_.read() == os.linesep.join(["[general]", "hostname=myserver.com", ""])
 
 
 def test_options_absent():
