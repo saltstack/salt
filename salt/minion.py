@@ -5409,10 +5409,9 @@ class Minion(MinionBase):
         elif tag.startswith(master_event(type="disconnected")) or tag.startswith(
             master_event(type="failback")
         ):
-            if (
-                tag.startswith(master_event(type="disconnected"))
-                and not self._matches_master_event(data)
-            ):
+            if tag.startswith(
+                master_event(type="disconnected")
+            ) and not self._matches_master_event(data):
                 return
             if tag.startswith(master_event(type="failback")):
                 # if the master failback event is not for the top master, raise an exception

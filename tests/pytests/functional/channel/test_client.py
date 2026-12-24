@@ -36,8 +36,29 @@ async def test_async_pub_channel_connect_cb(minion_opts):
             # ``async def`` method on the concrete subclass.
             await channel.connect_callback(None)
             event_factory.return_value.fire_event.assert_called_once_with(
-                {"master": minion_opts["master"]}, "__master_connected"
+                {
+                    "master": minion_opts["master"],
+                    "master_port": int(minion_opts["master_port"]),
+                },
+                "__master_connected",
             )
             event_factory.return_value.fire_event_async.assert_not_awaited()
             mock.send.assert_called_once()
             mock.__aexit__.assert_called_once()
+
+
+async def test_async_pub_channel_disconnect_cb(minion_opts):
+    """
+    Validate disconnect_callback includes the master port in the event payload.
+    """
+    with patch("salt.utils.event.get_event") as event_factory:
+        channel = salt.channel.client.AsyncPubChannel.factory(minion_opts)
+
+    channel.disconnect_callback()
+    event_factory.return_value.fire_event.assert_called_once_with(
+        {
+            "master": minion_opts["master"],
+            "master_port": int(minion_opts["master_port"]),
+        },
+        "__master_disconnected",
+    )

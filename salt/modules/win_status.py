@@ -594,13 +594,17 @@ def master(master=None, connected=True):
         with salt.utils.event.get_event(
             "minion", opts=__opts__, listen=False
         ) as event_bus:
+            event_data = {
+                "master": master,
+                "master_port": int(__opts__.get("master_port", 4506)),
+            }
             if master_connection_status:
                 event_bus.fire_event(
-                    {"master": master}, salt.minion.master_event(type="connected")
+                    event_data, salt.minion.master_event(type="connected")
                 )
             else:
                 event_bus.fire_event(
-                    {"master": master}, salt.minion.master_event(type="disconnected")
+                    event_data, salt.minion.master_event(type="disconnected")
                 )
 
     return master_connection_status
