@@ -11,7 +11,9 @@ import pytest
 
 import salt.utils.files
 import salt.utils.verify
-from tests.support.mock import patch
+import errno
+from salt.exceptions import SaltSystemExit
+from tests.support.mock import MagicMock, patch
 
 log = logging.getLogger(__name__)
 
@@ -203,3 +205,97 @@ def test_max_open_files(caplog):
         assert "This salt-master instance has accepted 100 minion keys" in caplog.text
         # Should NOT see CRITICAL (FD usage is < 80%)
         assert "CRITICAL" not in caplog.text
+
+@pytest.mark.skip_on_windows(reason="Not applicable for Windows.")
+def test_verify_env_pki_dir_unwritable_raises_system_exit(tmp_path):
+    """
+    Regression test for #67062.
+
+    When pki_dir does not have 0700/0750 permissions and is not writable by the
+    current non-root user, verify_env must raise SaltSystemExit(code=EACCES)
+    immediately with the current owner, configured user, and a chown command
+    instead of logging and continuing into key generation.
+    """
+    pki_dir = str(tmp_path / "pki")
+    fake_stat = os.stat_result([0o40755, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    fake_pw_owner = MagicMock(pw_name="root")
+
+    with patch("os.path.isdir", return_value=True), patch(
+        "os.stat", return_value=fake_stat
+    ), patch("os.getuid", return_value=1000), patch(
+        "os.access", return_value=False
+    ), patch(
+        "salt.utils.verify._get_pwnam", return_value=(None, None, 1000, 1000)
+    ), patch(
+        "salt.utils.user.get_gid_list", return_value=[]
+    ), patch(
+        "pwd.getpwuid", return_value=fake_pw_owner
+    ):
+        with pytest.raises(SaltSystemExit) as exc_info:
+            salt.utils.verify.verify_env(
+                [pki_dir], "saltuser", pki_dir=pki_dir, skip_extra=True
+            )
+
+    err = exc_info.value
+    assert err.code == errno.EACCES
+    msg = str(err)
+    assert pki_dir in msg
+    assert 'owned by "root"' in msg
+    assert 'running as "saltuser" (1000)' in msg
+    assert f"chown -R saltuser: {pki_dir}" in msg
+
+
+@pytest.mark.skip_on_windows(reason="Not applicable for Windows.")
+def test_verify_env_pki_dir_unwritable_unknown_uid_fallback(tmp_path):
+    """
+    When pwd.getpwuid raises KeyError for the pki_dir owner UID, the
+    SaltSystemExit message should fall back to showing the numeric UID.
+    """
+    pki_dir = str(tmp_path / "pki")
+    fake_stat = os.stat_result([0o40755, 0, 0, 1, 9999, 0, 0, 0, 0, 0])
+
+    with patch("os.path.isdir", return_value=True), patch(
+        "os.stat", return_value=fake_stat
+    ), patch("os.getuid", return_value=1000), patch(
+        "os.access", return_value=False
+    ), patch(
+        "salt.utils.verify._get_pwnam", return_value=(None, None, 1000, 1000)
+    ), patch(
+        "salt.utils.user.get_gid_list", return_value=[]
+    ), patch(
+        "pwd.getpwuid", side_effect=KeyError(9999)
+    ):
+        with pytest.raises(SaltSystemExit) as exc_info:
+            salt.utils.verify.verify_env(
+                [pki_dir], "saltuser", pki_dir=[pki_dir], skip_extra=True
+            )
+
+    assert exc_info.value.code == errno.EACCES
+    assert 'owned by "9999"' in str(exc_info.value)
+
+
+@pytest.mark.skip_on_windows(reason="Not applicable for Windows.")
+def test_verify_env_pki_dir_writable_chmods_instead_of_raising(tmp_path):
+    """
+    When pki_dir has insecure permissions but is writable, verify_env should
+    chmod it to 0o700 (448) rather than raising SaltSystemExit.
+    """
+    pki_dir = str(tmp_path / "pki")
+    fake_stat = os.stat_result([0o40755, 0, 0, 1, 1000, 1000, 0, 0, 0, 0])
+
+    with patch("os.path.isdir", return_value=True), patch(
+        "os.stat", return_value=fake_stat
+    ), patch("os.getuid", return_value=1000), patch(
+        "os.access", return_value=True
+    ), patch(
+        "os.chmod"
+    ) as mock_chmod, patch(
+        "salt.utils.verify._get_pwnam", return_value=(None, None, 1000, 1000)
+    ), patch(
+        "salt.utils.user.get_gid_list", return_value=[]
+    ):
+        salt.utils.verify.verify_env(
+            [pki_dir], "saltuser", pki_dir=pki_dir, skip_extra=True
+        )
+
+    mock_chmod.assert_called_once_with(pki_dir, 448)

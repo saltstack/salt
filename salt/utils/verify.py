@@ -235,7 +235,14 @@ def verify_env(
 ):
     """
     Verify that the named directories are in place and that the environment
-    can shake the salt
+    has secure permissions for the configured user.
+
+    On POSIX systems, creates missing directories (chowning them to ``user``
+    when running as root) and ensures ``pki_dir`` has mode ``0700`` or ``0750``.
+    If directory creation fails, writes the error to stderr and exits with the
+    corresponding ``errno``. If ``pki_dir`` has insecure permissions and cannot
+    be chmod'd by the current process, raises :exc:`SaltSystemExit` with an
+    actionable ownership message.
     """
     if salt.utils.platform.is_windows():
         return win_verify_env(
@@ -328,8 +335,7 @@ def verify_env(
                         owner = pwd.getpwuid(mode.st_uid).pw_name
                     except KeyError:
                         owner = mode.st_uid
-                    raise OSError(
-                        errno.EACCES,
+                    msg = (
                         'Unable to securely set the permissions of "{}". It is '
                         'owned by "{}", but Salt is running as "{}" ({}). '
                         "Remove the directory (if it's safe to do so) or chown "
@@ -341,7 +347,11 @@ def verify_env(
                             os.getuid(),
                             user,
                             dir_,
-                        ),
+                        )
+                    )
+                    raise SaltSystemExit(
+                        code=errno.EACCES,
+                        msg=msg,
                     )
 
     if skip_extra is False:
