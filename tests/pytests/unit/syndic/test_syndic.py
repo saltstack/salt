@@ -114,8 +114,13 @@ def test_forward_events_return_pub_syndic_with_exception_once(caplog):
 
     mock_multi = MagicMock()
     mock_multi.done.return_value = True
+    mock_multi.cancelled.return_value = False
     mock_multi.exception.return_value = False
     syndic_manager._mark_master_dead = MagicMock()
+    for _master in [master1, master2]:
+        syndic_manager._syndics[
+            _master
+        ].result.return_value._return_pub_multi.return_value = mock_multi
     while tries < 10:
         if tries >= 1:
             syndic_manager.pub_futures[master1] = (
@@ -250,18 +255,26 @@ def _job_rets(master):
     }
 
 
+def _done_future(result=None, exception=None):
+    future = asyncio.Future(loop=MagicMock())
+    if exception is not None:
+        future.set_exception(exception)
+    else:
+        future.set_result(result)
+    return future
+
+
 @pytest.mark.parametrize("reply", ["ok", {"ret": True}, None])
 def test_return_pub_syndic_stores_future_on_success(reply):
     """
-    _return_pub_multi(sync=True) returns the reply, not a Future. Repeated
-    _forward_events calls must not raise (issue #70588).
+    Repeated _forward_events calls must not raise (issue #70588).
     """
     syndic_manager = _syndic_manager()
     syndic_manager._syndics.pop("master2")
     syndic = syndic_manager._syndics["master1"]
     syndic.done.return_value = True
     syndic.exception.return_value = False
-    syndic.result.return_value._return_pub_multi.return_value = reply
+    syndic.result.return_value._return_pub_multi.return_value = _done_future(reply)
 
     for _ in range(3):
         syndic_manager.job_rets = _job_rets("master1")
@@ -277,15 +290,16 @@ def test_return_pub_syndic_stores_future_on_success(reply):
 
 def test_return_pub_syndic_timeout_is_retried(caplog):
     """
-    A timeout ("" from _return_pub_multi) must go through the retry path
-    instead of leaving a str in pub_futures (issue #70588).
+    A timed out return must go through the retry path (issue #70588).
     """
     syndic_manager = _syndic_manager()
     syndic_manager._syndics.pop("master2")
     syndic = syndic_manager._syndics["master1"]
     syndic.done.return_value = True
     syndic.exception.return_value = False
-    syndic.result.return_value._return_pub_multi.return_value = ""
+    syndic.result.return_value._return_pub_multi.return_value = _done_future(
+        exception=salt.exceptions.SaltReqTimeoutError("timed out")
+    )
     syndic_manager._mark_master_dead = MagicMock()
 
     syndic_manager.job_rets = _job_rets("master1")
@@ -300,6 +314,37 @@ def test_return_pub_syndic_timeout_is_retried(caplog):
     assert "Unable to call" in caplog.text
     syndic_manager._mark_master_dead.assert_called_once_with("master1")
     assert syndic_manager.tries["master1"] == 1
+
+
+def test_return_pub_syndic_cancelled_send_is_retried():
+    """
+    A cancelled send has no exception to look at. It must go through the retry
+    path too, instead of raising out of _forward_events on every call.
+    """
+    syndic_manager = _syndic_manager()
+    syndic_manager._syndics.pop("master2")
+    syndic = syndic_manager._syndics["master1"]
+    syndic.done.return_value = True
+    syndic.exception.return_value = False
+    cancelled = asyncio.Future(loop=MagicMock())
+    cancelled.cancel()
+    send = syndic.result.return_value._return_pub_multi
+    send.side_effect = [cancelled, _done_future("ok"), _done_future("ok")]
+    syndic_manager._mark_master_dead = MagicMock()
+
+    syndic_manager.job_rets = _job_rets("master1")
+    returns = list(syndic_manager.job_rets["master1"].values())
+    syndic_manager._forward_events()
+    syndic_manager._forward_events()
+    assert syndic_manager.pub_futures["master1"][0] is cancelled
+
+    syndic_manager.job_rets = _job_rets("master1")
+    syndic_manager._forward_events()
+    syndic_manager._mark_master_dead.assert_called_once_with("master1")
+    syndic_manager._forward_events()
+    assert [sent.args[0] for sent in send.call_args_list] == [returns] * 3
+    assert not syndic_manager.delayed
+    assert not syndic_manager.job_rets
 
 
 def test_return_pub_syndic_exception_is_retried():
@@ -323,6 +368,136 @@ def test_return_pub_syndic_exception_is_retried():
         syndic_manager.pub_futures["master1"][0].exception(),
         salt.exceptions.SaltClientError,
     )
+
+
+def _syndic_waiting_on_master(reply):
+    """
+    A Syndic whose requests to the higher level master wait for ``reply``.
+    """
+    syndic = salt.minion.Syndic.__new__(salt.minion.Syndic)
+    syndic.opts = {"id": "syndic", "return_retry_tries": 1, "cache_jobs": False}
+    syndic.proc_dir = "/nonexistent"
+    syndic.functions = {}
+    syndic.tok = b""
+    syndic.io_loop = asyncio.get_running_loop()
+    syndic._events_to_fire = []
+    syndic._fire_events_task = None
+    syndic.sent = []
+
+    async def send(load, **kwargs):
+        syndic.sent.append(load)
+        return await reply
+
+    syndic.async_req_channel = MagicMock(send=send)
+    syndic.destroy = MagicMock()
+    return syndic
+
+
+def _syndic_manager_connected_to(**syndics):
+    syndic_manager = _syndic_manager()
+    syndic_manager.opts["id"] = "syndic"
+    syndic_manager._return_retry_timer = MagicMock(return_value=5)
+    syndic_manager._syndics = {}
+    for master, syndic in syndics.items():
+        connected = asyncio.get_running_loop().create_future()
+        connected.set_result(syndic)
+        syndic_manager._syndics[master] = connected
+    return syndic_manager
+
+
+async def _let_tasks_run():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def _event_tags_sent(syndic):
+    return [
+        [event["tag"] for event in load["events"]]
+        for load in syndic.sent
+        if load["cmd"] == "_minion_event"
+    ]
+
+
+async def test_forward_events_does_not_wait_for_the_master():
+    """
+    The loop that forwards returns also relays publishes, so a master that does
+    not answer must not hold it. What arrives meanwhile is sent afterwards.
+    """
+    reply = asyncio.get_running_loop().create_future()
+    syndic = _syndic_waiting_on_master(reply)
+    syndic_manager = _syndic_manager_connected_to(master1=syndic)
+
+    for number in range(3):
+        syndic_manager.job_rets = _job_rets("master1")
+        syndic_manager.raw_events.append({"tag": f"event{number}", "data": {}})
+        syndic_manager._forward_events()
+        await asyncio.sleep(0)
+
+    assert sorted(load["cmd"] for load in syndic.sent) == [
+        "_minion_event",
+        "_syndic_return",
+    ]
+    assert syndic_manager.job_rets
+
+    reply.set_result("ok")
+    await _let_tasks_run()
+    syndic_manager._forward_events()
+    await _let_tasks_run()
+
+    assert not syndic_manager.job_rets
+    assert _event_tags_sent(syndic) == [["event0"], ["event1", "event2"]]
+    assert len(syndic.sent) == 4
+
+
+async def test_forward_events_to_one_master_do_not_wait_for_another():
+    """
+    Events go to every higher level master. One that does not answer must not
+    hold back the events for the others.
+    """
+    loop = asyncio.get_running_loop()
+    reply = loop.create_future()
+    answered = loop.create_future()
+    answered.set_result("ok")
+    silent = _syndic_waiting_on_master(reply)
+    healthy = _syndic_waiting_on_master(answered)
+    syndic_manager = _syndic_manager_connected_to(master1=silent, master2=healthy)
+
+    for number in range(3):
+        syndic_manager.raw_events.append({"tag": f"event{number}", "data": {}})
+        syndic_manager._forward_events()
+        await _let_tasks_run()
+
+    assert _event_tags_sent(healthy) == [["event0"], ["event1"], ["event2"]]
+    assert _event_tags_sent(silent) == [["event0"]]
+
+    reply.set_result("ok")
+    await _let_tasks_run()
+    assert _event_tags_sent(silent) == [["event0"], ["event1", "event2"]]
+
+
+def test_forward_events_retries_a_failed_return_without_new_returns():
+    """
+    The last returns of a job must be retried even if nothing else comes in,
+    and must survive more timeouts than syndic_retries.
+    """
+    syndic_manager = _syndic_manager()
+    syndic_manager._syndics.pop("master2")
+    syndic_manager._mark_master_dead = MagicMock()
+    syndic = syndic_manager._syndics["master1"]
+    syndic.exception.return_value = False
+    send = syndic.result.return_value._return_pub_multi
+    send.side_effect = [
+        _done_future(exception=salt.exceptions.SaltReqTimeoutError("timed out"))
+        for _ in range(5)
+    ] + [_done_future("ok")]
+    syndic_manager.job_rets = _job_rets("master1")
+    returns = list(syndic_manager.job_rets["master1"].values())
+
+    for _ in range(8):
+        syndic_manager._forward_events()
+
+    assert [sent.args[0] for sent in send.call_args_list] == [returns] * 6
+    assert not syndic_manager.delayed
 
 
 def test_cluster_not_ready_detector_matches_deadline_message():

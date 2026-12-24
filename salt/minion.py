@@ -4686,22 +4686,7 @@ class Minion(MinionBase):
                 timeout_handler()
                 return ""
         else:
-            # pylint: disable=unexpected-keyword-arg
-            future = asyncio.Future()
-
-            async def callback(future, load, timeout):
-                try:
-                    ret_val = await self._send_req_async(
-                        load,
-                        timeout=timeout,
-                    )
-                    log.trace("ret_val = %s", ret_val)  # pylint: disable=no-member
-                    future.set_result(ret_val)
-                except Exception as exc:  # pylint: disable=broad-except
-                    future.set_exception(exc)
-
-            # pylint: enable=unexpected-keyword-arg
-            return future
+            return self._spawn_background(self._send_req_async(load, timeout=timeout))
 
     def _state_run(self):
         """
@@ -6809,6 +6794,9 @@ class Syndic(Minion):
         self.raw_events = []
         self.pub_future = None
         self.async_req_channel = None
+        # Events not yet sent to the higher level master, and the task sending
+        self._events_to_fire = []
+        self._fire_events_task = None
 
     async def _handle_decoded_payload(self, data):
         """
@@ -6875,6 +6863,32 @@ class Syndic(Minion):
         return await self.async_req_channel.send(
             load, timeout=timeout, tries=self.opts["return_retry_tries"]
         )
+
+    def fire_master_events(self, events, pretag, timeout):
+        """
+        Forward events to the higher level master without blocking the loop,
+        or drop them if unable to send.
+
+        One request is in flight at a time, so a slow master cannot pile up
+        requests. Events which arrive meanwhile go out together in the next one.
+        """
+        self._events_to_fire.extend(events)
+        if self._fire_events_task is None or self._fire_events_task.done():
+            self._fire_events_task = self._spawn_background(
+                self._fire_master_events(pretag, timeout)
+            )
+
+    async def _fire_master_events(self, pretag, timeout):
+        while self._events_to_fire:
+            events = self._events_to_fire
+            self._events_to_fire = []
+            load = self._fire_master_prepare(None, None, events, pretag)
+            try:
+                await self._send_req_async(load, timeout)
+            except Exception as exc:  # pylint: disable=broad-except
+                log.warning(
+                    "Unable to forward %d events to the master: %s", len(events), exc
+                )
 
     def fire_master_syndic_start(self):
         # Send an event to the master that the minion is live
@@ -7201,7 +7215,7 @@ class SyndicManager(MinionBase):
                     else:
                         # Fallback master is busy, try the next one
                         continue
-                elif future.exception():
+                elif future.cancelled() or future.exception():
                     # Previous execution on this master returned an error
                     log.error(
                         "Unable to call %s on %s, trying another...", func, master
@@ -7218,26 +7232,19 @@ class SyndicManager(MinionBase):
                     continue
                 else:
                     self.tries = collections.defaultdict(int)
-            # _return_pub_multi(sync=True) blocks and returns the reply (or ""
-            # on timeout), not a Future. Wrap the outcome in a completed Future
-            # so the retry handling above can inspect it on the next call.
-            future = asyncio.Future()
+            # Must not block: this loop also relays new publishes to the
+            # minions. The retry handling above looks at the outcome on the
+            # next call.
             try:
-                ret = getattr(syndic_future.result(), func)(
+                future = getattr(syndic_future.result(), func)(
                     values,
                     "_syndic_return",
                     timeout=self._return_retry_timer(),
-                    sync=True,
+                    sync=False,
                 )
             except Exception as exc:  # pylint: disable=broad-except
+                future = asyncio.Future()
                 future.set_exception(exc)
-            else:
-                if isinstance(ret, str) and not ret:
-                    future.set_exception(
-                        SaltReqTimeoutError(f"Timed out returning data to {master}")
-                    )
-                else:
-                    future.set_result(ret)
             self.pub_futures[master] = (future, values)
             return True
         # Loop done and didn't exit: wasn't sent, try again later
@@ -7402,13 +7409,28 @@ class SyndicManager(MinionBase):
             events = self.raw_events
             self.raw_events = []
             self._call_syndic(
-                "_fire_master",
+                "fire_master_events",
                 kwargs={
                     "events": events,
                     "pretag": tagify(self.opts["id"], base="syndic"),
                     "timeout": self._return_retry_timer(),
                 },
             )
+        if not self.delayed and not self.job_rets:
+            # A failed send is otherwise only noticed when the next return for
+            # that master comes in, and the last returns of a job have none
+            # after them. Not counted in syndic_retries: that limits what
+            # piles up, and nothing does while no new return arrives.
+            for master, (future, data) in list(self.pub_futures.items()):
+                if (
+                    future.done()
+                    and not future.cancelled()
+                    and isinstance(future.exception(), SaltReqTimeoutError)
+                ):
+                    log.error("Returning data to %s timed out, retrying", master)
+                    self._mark_master_dead(master)
+                    del self.pub_futures[master]
+                    self.delayed.extend(data)
         if self.delayed:
             res = self._return_pub_syndic(self.delayed)
             if res:
