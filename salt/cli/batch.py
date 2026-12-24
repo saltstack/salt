@@ -55,6 +55,10 @@ class Batch:
         self.pub_kwargs = eauth if eauth else {}
         self.quiet = quiet
         self.options = _parser
+        # What arrived after its minion had been yielded as not returned: the
+        # returns by minion ID, and the highest retcode among them.
+        self.late_returns = {}
+        self.late_retcode = 0
         # Passing listen True to local client will prevent it from purging
         # cached events while iterating over the batches.
         self.local = salt.client.get_local_client(opts["conf_file"], listen=True)
@@ -150,6 +154,11 @@ class Batch:
         when ``raw=True``).  Minion returns carrying ``failed: True``
         (and ``failhard`` halt events) are recorded internally but not
         yielded, preserving the pre-Phase-2 yield shape.
+
+        A minion is yielded once. One which has not returned when the
+        iterator of its sub-batch ends is yielded with an empty return. If
+        its return arrives later it is displayed and kept in
+        ``late_returns`` and ``late_retcode``, not yielded.
         """
         self.minions, self.ping_gen, self.down_minions = self.gather_minions()
 
@@ -209,6 +218,8 @@ class Batch:
         found = set()
         # IDs already yielded, with their return or as not returned.
         reported = set()
+        # The ones yielded as not returned, whose return may still arrive.
+        not_returned = set()
         # We retain the raw return objects (event envelopes in raw mode,
         # minion-return dicts otherwise) separately from the normalized
         # data fed to the state machine so display_output and the yield
@@ -280,9 +291,20 @@ class Batch:
 
                 halted_mid_yield = False
                 for minion_id, data in new_returns.items():
-                    # A return arriving after the minion was reported as not
-                    # returned is dropped.
                     if minion_id in reported:
+                        # A return arriving after the minion was reported as
+                        # not returned is not yielded, as callers count what
+                        # is yielded.
+                        if minion_id in not_returned and data.get("failed") is not True:
+                            not_returned.discard(minion_id)
+                            self.late_returns[minion_id] = data.get("ret")
+                            self.late_retcode = max(
+                                self.late_retcode,
+                                salt.utils.batch_state._collapse_retcode(data),
+                            )
+                            output.on_minion_return(
+                                minion_id, raw_by_minion.get(minion_id, data)
+                            )
                         continue
                     if data.get("failed") is True:
                         output.on_minion_failed(minion_id)
@@ -311,6 +333,7 @@ class Batch:
                     if minion_id in reported:
                         continue
                     reported.add(minion_id)
+                    not_returned.add(minion_id)
                     if raw_mode:
                         yield {"data": {"id": minion_id, "return": {}, "retcode": 0}}, 0
                     else:

@@ -242,7 +242,10 @@ class CLIOutput:
         )
 
     def on_minion_timeout(self, minion_id, **kwargs):
-        """No-op in CLI mode: timeouts surface through empty returns."""
+        """Show a minion which did not return as an empty return."""
+        if self.quiet:
+            return
+        salt.output.display_output({minion_id: {}}, None, self.opts)
 
     def on_batch_done(self, state, **kwargs):
         """No-op in CLI mode: the caller prints summaries at top level."""

@@ -253,6 +253,111 @@ def test_late_return_after_timeout_is_not_reported_again(run_batch, raw):
     assert reported == [("m1", {}), ("m2", True), ("m3", True), ("m4", True)]
 
 
+def _displayed(run_batch, master, batch, iterators=None):
+    """
+    Run a batch as the salt CLI does, with the return iterators scripted if
+    ``iterators`` is given. Return the sorted ``(minion, value)`` pairs it
+    yielded, the pairs it displayed in that order, and the ``Batch``.
+    """
+    shown = []
+    batches = []
+
+    def _display(data, out=None, opts=None, **kwargs):
+        shown.extend(item for item in data.items() if item[0] in master.minions)
+
+    def _collect(client):
+        batch_class = salt.cli.batch.Batch
+
+        def _not_quiet(opts, eauth=None, **kwargs):
+            batches.append(batch_class(opts, eauth=eauth, quiet=False))
+            return batches[-1]
+
+        if iterators is not None:
+            client.cmd_iter_no_block = lambda *args, **kwargs: iter(iterators.pop(0))
+        yielded = []
+        with patch("salt.cli.batch.Batch", _not_quiet), patch(
+            "salt.output.display_output", _display
+        ), patch("salt.utils.stringutils.print_cli"):
+            for ret in client.cmd_batch(
+                "*", "test.ping", batch=batch, gather_job_timeout=10
+            ):
+                yielded.extend(ret.items())
+        return sorted(yielded, key=repr)
+
+    return run_batch(master, _collect), shown, batches[0]
+
+
+def test_cli_shows_minion_which_did_not_return(run_batch):
+    master = Master(Clock(), {"m1": 0, "m2": None})
+
+    yielded, shown, batch = _displayed(run_batch, master, "2")
+
+    assert yielded == [("m1", True), ("m2", {})]
+    assert shown == [("m1", True), ("m2", {})]
+    assert batch.late_returns == {}
+
+
+def test_api_caller_gets_no_output_for_minion_which_did_not_return(run_batch):
+    master = Master(Clock(), {"m1": 0, "m2": None})
+
+    with patch("salt.output.display_output") as display:
+        reported = _reported(run_batch, master, "2", False)
+
+    assert reported == [("m1", True), ("m2", {})]
+    display.assert_not_called()
+
+
+def test_cli_shows_return_which_arrives_after_timeout(run_batch):
+    """
+    m1 has already been shown as not returned when the iterator of another
+    sub-batch reads its return. It is shown once more, with the return, and
+    yielded only the first time.
+    """
+    master = Master(
+        Clock(),
+        {"m1": None, "m2": 0, "m3": 8 * TIMEOUT, "m4": 1},
+        on_dispatch={"m4": ["m1"]},
+    )
+
+    yielded, shown, batch = _displayed(run_batch, master, "2")
+
+    assert yielded == [("m1", {}), ("m2", True), ("m3", True), ("m4", True)]
+    assert [value for minion, value in shown if minion == "m1"] == [{}, True]
+    assert sorted(shown, key=repr) == sorted(yielded + [("m1", True)], key=repr)
+    assert batch.late_returns == {"m1": True}
+
+
+def test_cli_shows_late_return_once(run_batch):
+    """
+    m1 is shown as not returned when the iterator of its sub-batch ends. The
+    iterator of m3 then reads a "failed" marker for m1, its return twice, and
+    the return of m2 again.
+    """
+    end_of_poll = [None] * 6
+    iterators = [
+        [{"m2": {"ret": True}}, *end_of_poll],
+        [
+            *end_of_poll,
+            {"m1": {"failed": True}},
+            *end_of_poll,
+            {"m1": {"ret": "late", "retcode": 2}},
+            *end_of_poll,
+            {"m1": {"ret": "again", "retcode": 3}},
+            {"m2": {"ret": "again"}},
+            *end_of_poll,
+            {"m3": {"ret": True}},
+        ],
+    ]
+    master = Master(Clock(), {"m1": 0, "m2": 0, "m3": 0})
+
+    yielded, shown, batch = _displayed(run_batch, master, "2", iterators)
+
+    assert yielded == [("m1", {}), ("m2", True), ("m3", True)]
+    assert shown == [("m2", True), ("m1", {}), ("m1", "late"), ("m3", True)]
+    assert batch.late_returns == {"m1": "late"}
+    assert batch.late_retcode == 2
+
+
 def test_return_read_in_the_pass_its_iterator_gives_up_is_reported_once(run_batch):
     """
     The iterator of m2 ends, and in the same poll pass the iterator of m3's
