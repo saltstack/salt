@@ -6862,12 +6862,25 @@ class Syndic(Minion):
 
     async def _send_req_async(self, load, timeout):
         # Events reach the master before the returns handed over after them.
-        # The channel sends one request at a time as well, but lets another
-        # one in between two tries of the same request.
         async with self._req_lock:
-            return await self.async_req_channel.send(
-                load, timeout=timeout, tries=self.opts["return_retry_tries"]
-            )
+            # The reply to a try which timed out is dropped. A master which
+            # answers more slowly than one try allows would never be heard,
+            # however often it is asked, so the request waits for its reply
+            # as long as all tries together would. It is sent again only when
+            # it failed for another reason, such as a connection which broke.
+            tries = max(1, self.opts["return_retry_tries"])
+            deadline = time.monotonic() + timeout * tries
+            while True:
+                tries -= 1
+                try:
+                    return await self.async_req_channel.send(
+                        load, timeout=deadline - time.monotonic(), tries=1
+                    )
+                except SaltReqTimeoutError:
+                    raise
+                except Exception:  # pylint: disable=broad-except
+                    if not tries or time.monotonic() >= deadline:
+                        raise
 
     def fire_master_events(self, events, pretag, timeout):
         """

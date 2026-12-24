@@ -377,7 +377,7 @@ def _syndic_waiting_on_master(reply=None):
     the fake one sends one request at a time.
     """
     syndic = salt.minion.Syndic.__new__(salt.minion.Syndic)
-    syndic.opts = {"id": "syndic", "return_retry_tries": 1, "cache_jobs": False}
+    syndic.opts = {"id": "syndic", "return_retry_tries": 3, "cache_jobs": False}
     syndic.proc_dir = "/nonexistent"
     syndic.functions = {}
     syndic.tok = b""
@@ -386,12 +386,14 @@ def _syndic_waiting_on_master(reply=None):
     syndic._fire_events_task = None
     syndic._req_lock = asyncio.Lock()
     syndic.sent = []
+    syndic.sent_with = []
     syndic.replies = []
     channel_lock = asyncio.Lock()
 
     async def send(load, **kwargs):
         async with channel_lock:
             syndic.sent.append(load)
+            syndic.sent_with.append(kwargs)
             if reply is not None:
                 return await reply
             syndic.replies.append(asyncio.get_running_loop().create_future())
@@ -464,6 +466,91 @@ async def test_forward_events_does_not_wait_for_the_master():
     assert not syndic_manager.job_rets
     assert _event_tags_sent(syndic) == [["event0"], ["event1", "event2"]]
     assert len(syndic.sent) == 4
+
+
+async def test_a_return_waits_for_its_reply_as_long_as_all_tries_would():
+    """
+    The reply to a try which timed out is dropped. A master which answers
+    more slowly than one try allows would never be heard, however often it is
+    asked. Events keep their tries, as nothing sends them again once the
+    request failed.
+    """
+    reply = asyncio.get_running_loop().create_future()
+    reply.set_result("ok")
+    syndic = _syndic_waiting_on_master(reply)
+    syndic_manager = _syndic_manager_connected_to(master1=syndic)
+    syndic_manager.job_rets = _job_rets("master1")
+    syndic_manager.raw_events.append({"tag": "event", "data": {}})
+
+    syndic_manager._forward_events()
+    await _let_tasks_run()
+
+    assert _requests_sent(syndic) == [["event"], "_syndic_return"]
+    events, returns = syndic.sent_with
+    assert events == {"timeout": 5, "tries": 3}
+    assert returns["tries"] == 1
+    assert returns["timeout"] == pytest.approx(15, abs=1)
+
+
+def _syndic_whose_requests_fail_with(*failures):
+    """
+    A Syndic whose requests to the higher level master raise ``failures`` one
+    after the other and are answered after that.
+    """
+    syndic = _syndic_waiting_on_master()
+    failures = list(failures)
+
+    async def send(load, **kwargs):
+        syndic.sent.append(load)
+        syndic.sent_with.append(kwargs)
+        if failures:
+            raise failures.pop(0)
+        return "ok"
+
+    syndic.async_req_channel = MagicMock(send=send)
+    return syndic
+
+
+async def test_a_return_which_timed_out_is_not_sent_again_within_the_request():
+    """
+    It already waited as long as all tries would. SyndicManager keeps the
+    return and decides when it goes out again.
+    """
+    syndic = _syndic_whose_requests_fail_with(
+        salt.exceptions.SaltReqTimeoutError("no reply")
+    )
+
+    with pytest.raises(salt.exceptions.SaltReqTimeoutError):
+        await syndic._send_req_async({"cmd": "_syndic_return"}, 5)
+
+    assert len(syndic.sent) == 1
+
+
+async def test_a_return_whose_connection_broke_is_sent_again():
+    """
+    A request which failed at once, and not for want of a reply, is tried as
+    often as before.
+    """
+    syndic = _syndic_whose_requests_fail_with(ConnectionError(), ConnectionError())
+
+    assert await syndic._send_req_async({"cmd": "_syndic_return"}, 5) == "ok"
+    assert len(syndic.sent) == 3
+
+    syndic = _syndic_whose_requests_fail_with(*[ConnectionError()] * 3)
+    with pytest.raises(ConnectionError):
+        await syndic._send_req_async({"cmd": "_syndic_return"}, 5)
+    assert len(syndic.sent) == 3
+
+
+async def test_a_return_is_sent_once_when_no_tries_are_configured():
+    syndic = _syndic_whose_requests_fail_with(ConnectionError())
+    syndic.opts["return_retry_tries"] = 0
+
+    with pytest.raises(ConnectionError):
+        await syndic._send_req_async({"cmd": "_syndic_return"}, 5)
+
+    assert len(syndic.sent) == 1
+    assert syndic.sent_with[0]["timeout"] == pytest.approx(5, abs=1)
 
 
 async def test_events_reach_a_master_before_the_returns_collected_after_them():
