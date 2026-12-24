@@ -203,12 +203,10 @@ class Batch:
         # Every sub-batch is published under ``batch_jid``, so all iterators
         # read the same events and any of them may consume the return another
         # one is waiting for. Sharing ``found`` lets the dispatching iterator
-        # see that the minion is finished. With ``order_masters`` it cannot
-        # be shared: the lists naming the minions behind a syndic get mixed
-        # up the same way, and an iterator which has not learned of all of its
-        # minions would take the ones it knows as the whole sub-batch and
-        # give up on the others early.
-        found = None if self.opts.get("order_masters") else set()
+        # see that the minion is finished. The lists naming the minions a
+        # master or a syndic expects are mixed up the same way, so each
+        # iterator is told its sub-batch instead of learning it from them.
+        found = set()
         # IDs already yielded, with their return or as not returned.
         reported = set()
         # We retain the raw return objects (event envelopes in raw mode,
@@ -271,6 +269,7 @@ class Batch:
                         gather_job_timeout=self.opts["gather_job_timeout"],
                         jid=batch_jid,
                         found=found,
+                        sent_to=list(action.publish),
                         **self.eauth,
                     )
                     iters.append(new_iter)
@@ -429,20 +428,6 @@ class Batch:
                                     "Skipping non-string key in batch return: %s",
                                     part,
                                 )
-                                continue
-                            # Only the iterator which dispatched a minion may
-                            # give up on it. A sibling can have read the
-                            # "missing" list meant for that iterator while the
-                            # minion is still running. Nor may a marker replace
-                            # a return read earlier in this pass.
-                            if mret.get("failed") is True and (
-                                minion_id in new_returns
-                                or any(
-                                    minion_id in tracker["minions"]
-                                    for other, tracker in minion_tracker.items()
-                                    if other is not queue
-                                )
-                            ):
                                 continue
                             raw_by_minion[minion_id] = copy.copy(mret)
                             new_returns[minion_id] = mret

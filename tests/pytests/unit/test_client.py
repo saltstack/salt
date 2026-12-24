@@ -270,6 +270,42 @@ def test_get_iter_returns_dedupes_replayed_resource_return(master_opts):
     assert out == [{"m1-dummy1": {"ret": True, "jid": jid}}]
 
 
+def test_get_iter_returns_exact_ignores_lists_of_expected_minions(master_opts):
+    """
+    With ``exact``, the IDs which a master or a syndic lists as expected or as
+    missing for the ``jid`` are not this iterator's: it neither waits for
+    them nor reports them as not returned.
+    """
+    master_opts["order_masters"] = True
+    jid = "20260101000000000011"
+
+    def returns_iter():
+        yield {
+            "tag": f"salt/job/{jid}/new",
+            "data": {"jid": jid, "minions": ["other"], "missing": ["behind-syndic"]},
+        }
+        yield {
+            "tag": f"syndic/syndic-1/salt/job/{jid}/new",
+            "data": {"jid": jid, "minions": ["behind-syndic"], "missing": ["other"]},
+        }
+        yield {
+            "tag": f"salt/job/{jid}/ret/mine",
+            "data": {"return": True, "id": "mine", "jid": jid},
+        }
+        yield None
+        pytest.fail("still waiting although its only minion has returned")
+
+    with client.LocalClient(mopts=master_opts) as local_client:
+        local_client.returns_for_job = MagicMock(return_value=True)
+        local_client.get_returns_no_block = MagicMock(return_value=returns_iter())
+        out = list(
+            local_client.get_iter_returns(
+                jid, {"mine"}, timeout=1, gather_job_timeout=1, exact=True
+            )
+        )
+    assert out == [{"mine": {"ret": True, "jid": jid}}]
+
+
 def test_job_result_return_failure(master_opts):
     """
     We are _not_ getting a job return, because the jid is different. Instead we should

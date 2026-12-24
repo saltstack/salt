@@ -1057,6 +1057,7 @@ class LocalClient:
         show_jid=False,
         verbose=False,
         found=None,
+        sent_to=None,
         **kwargs,
     ):
         """
@@ -1069,6 +1070,13 @@ class LocalClient:
         :param set found: IDs which have already returned for this job. Pass
             the same set to every iterator that shares a ``jid``, see
             :py:meth:`get_iter_returns`.
+
+        :param list sent_to: The IDs the job is sent to, if the caller knows
+            them. The iterator then waits for exactly these, see ``exact`` in
+            :py:meth:`get_iter_returns`. An ID which the master does not name
+            in its reply to the publish is not waited for and yielded as
+            ``{id: {"failed": True}}`` at the end, unless ``order_masters``
+            is set.
 
         :returns: A generator yielding the individual minion returns, or None
             when no returns are available. This allows for actions to be
@@ -1103,22 +1111,34 @@ class LocalClient:
             if not pub_data:
                 yield pub_data
             else:
+                not_sent = []
+                if sent_to is not None and not self.opts["order_masters"]:
+                    # The master did not send the job to the IDs it does not
+                    # name in its reply, so there is nothing to wait for. On a
+                    # master of masters they may be behind a syndic.
+                    not_sent = [
+                        id_ for id_ in sent_to if id_ not in pub_data["minions"]
+                    ]
+                    sent_to = pub_data["minions"]
                 # Filter out 'jid' to avoid conflict with the positional arg
                 iter_kwargs = {k: v for k, v in kwargs.items() if k != "jid"}
                 for fn_ret in self.get_iter_returns(
                     pub_data["jid"],
-                    pub_data["minions"],
+                    pub_data["minions"] if sent_to is None else sent_to,
                     timeout=timeout,
                     tgt=tgt,
                     tgt_type=tgt_type,
                     block=False,
                     found=found,
+                    exact=sent_to is not None,
                     **iter_kwargs,
                 ):
                     if fn_ret and any([show_jid, verbose]):
                         for minion in fn_ret:
                             fn_ret[minion]["jid"] = pub_data["jid"]
                     yield fn_ret
+                for id_ in not_sent:
+                    yield {id_: {"failed": True}}
 
                 self._clean_up_subscriptions(pub_data["jid"])
         finally:
@@ -1252,10 +1272,17 @@ class LocalClient:
         expect_minions=False,
         block=True,
         found=None,
+        exact=False,
         **kwargs,
     ):
         """
         Watch the event system and return job data as it comes in
+
+        :param bool exact: ``minions`` is the complete set of IDs to wait for.
+            IDs which job events list as expected or as missing are ignored,
+            and with ``order_masters`` the iterator does not wait for syndics
+            to send their lists. Iterators which share a ``jid`` need this:
+            those lists do not say which iterator they are meant for.
 
         :param set found: IDs which have already returned. It is updated in
             place. Iterators which watch the same ``jid`` through one event
@@ -1335,9 +1362,10 @@ class LocalClient:
                         }
                     }
                 if "minions" in raw.get("data", {}):
-                    minions.update(raw["data"]["minions"])
-                    if "missing" in raw.get("data", {}):
-                        missing.update(raw["data"]["missing"])
+                    if not exact:
+                        minions.update(raw["data"]["minions"])
+                        if "missing" in raw.get("data", {}):
+                            missing.update(raw["data"]["missing"])
                     continue
 
                 # Anything below this point is expected to be a job return event.
@@ -1386,9 +1414,8 @@ class LocalClient:
                     yield ret
 
             # if we have all of the returns (and we aren't a syndic), no need for anything fancy
-            if (
-                len(found.intersection(minions)) >= len(minions)
-                and not self.opts["order_masters"]
+            if len(found.intersection(minions)) >= len(minions) and (
+                exact or not self.opts["order_masters"]
             ):
                 # All minions have returned, break out of the loop
                 log.debug("jid %s found all minions %s", jid, found)
@@ -1480,10 +1507,12 @@ class LocalClient:
 
                 # TODO: move to a library??
                 if "minions" in raw.get("data", {}):
-                    minions.update(raw["data"]["minions"])
+                    if not exact:
+                        minions.update(raw["data"]["minions"])
                     continue
                 if "syndic" in raw.get("data", {}):
-                    minions.update(raw["syndic"])
+                    if not exact:
+                        minions.update(raw["syndic"])
                     continue
                 if "return" not in raw.get("data", {}):
                     continue

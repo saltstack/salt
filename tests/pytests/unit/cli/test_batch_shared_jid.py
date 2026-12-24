@@ -45,13 +45,24 @@ class Master:
     older one.
     """
 
-    def __init__(self, clock, minions, on_dispatch=None, missing_on_dispatch=None):
+    def __init__(
+        self,
+        clock,
+        minions,
+        on_dispatch=None,
+        missing_on_dispatch=None,
+        announce_delay=0.1,
+    ):
         self.clock = clock
         self.minions = minions
         self.on_dispatch = on_dispatch or {}
         # Like ``on_dispatch``, for the list of "missing" minions which a
         # syndic sends when it does not know some of the targets.
         self.missing_on_dispatch = missing_on_dispatch or {}
+        # A master announces every publish with the minions it expects. With
+        # a delay the oldest iterator reads the announcement, without one the
+        # iterator of the new sub-batch does.
+        self.announce_delay = announce_delay
         # Minions whose keys this master has. Only those are probed, and
         # named in the reply to a publish; the others are behind a syndic.
         self.keys = set(minions)
@@ -59,6 +70,8 @@ class Master:
         self.order = itertools.count()
         self.running_until = {}
         self.probed = []
+        # The targets of each ``saltutil.find_job``.
+        self.probes = []
 
     def put(self, tag, data, delay=0):
         raw = salt.utils.event.SaltEvent.pack(tag, data)
@@ -87,10 +100,20 @@ class Master:
                 self.send(jid, minion, True)
         elif fun == "saltutil.find_job":
             self.probed.extend(targets)
+            self.probes.append(sorted(targets))
             for minion in targets:
                 if self.running_until.get(minion, 0) > self.clock.now:
                     self.send(jid, minion, {"jid": arg[0]})
         else:
+            self.put(
+                f"salt/job/{jid}/new",
+                {
+                    "jid": jid,
+                    "minions": [m for m in targets if m in self.keys],
+                    "missing": [m for m in targets if m not in self.keys],
+                },
+                delay=self.announce_delay,
+            )
             for minion in targets:
                 duration = self.minions[minion]
                 if duration is not None:
@@ -256,8 +279,8 @@ def test_sibling_iterator_does_not_give_up_on_running_minion(
 ):
     """
     With ``order_masters``, the iterator of m3's sub-batch reads a list which
-    names m2 as missing, and reports m2 as failed once m3 has returned. m2 is
-    still being waited for by the iterator which dispatched it.
+    names m2 as missing. It must not report m2 as failed once m3 has returned:
+    m2 is still being waited for by the iterator which dispatched it.
     """
     master_opts.update(order_masters=True, syndic_wait=1)
     master = Master(
@@ -271,32 +294,82 @@ def test_sibling_iterator_does_not_give_up_on_running_minion(
     assert reported == [("m1", True), ("m2", value), ("m3", True)]
 
 
-def test_return_after_dispatching_iterator_gave_up_is_reported(run_batch, master_opts):
+def test_iterator_probes_only_its_own_sub_batch(run_batch):
     """
-    With ``order_masters``, m2 is behind a syndic, so it is not probed and its
-    own iterator gives up on it as missing while it is still running. That was
-    not reported, so the return read by the iterator of m3 has to be.
+    The iterator of m1 and m2 reads the announcement of the sub-batch of m3.
+    It must not take m3 for one of its own minions and probe it as well.
     """
-    master_opts.update(order_masters=True, syndic_wait=1)
-    master = Master(
-        Clock(),
-        {"m1": 0, "m2": 4 * TIMEOUT, "m3": 6 * TIMEOUT},
-        missing_on_dispatch={"m2": ["m2"]},
-    )
-    master.keys.remove("m2")
+    master = Master(Clock(), {"m1": 0, "m2": 3 * TIMEOUT, "m3": 3 * TIMEOUT})
 
     reported = _reported(run_batch, master, "2", False)
 
     assert reported == [("m1", True), ("m2", True), ("m3", True)]
+    assert master.probes
+    assert all(probe in (["m2"], ["m3"]) for probe in master.probes)
+
+
+@pytest.mark.parametrize("order_masters", [False, True])
+def test_return_read_by_sibling_iterator_ends_the_wait(
+    run_batch, master_opts, order_masters
+):
+    """
+    The return of m2 is read by the iterator of m3's sub-batch. The iterator
+    which dispatched m2 must see that, also on a master of masters: m2 is
+    neither probed nor reported a second time.
+    """
+    master_opts.update(order_masters=order_masters, syndic_wait=1)
+    master = Master(
+        Clock(), {"m1": 0, "m2": None, "m3": 3 * TIMEOUT}, on_dispatch={"m3": ["m2"]}
+    )
+
+    reported = _reported(run_batch, master, "2", False)
+
+    assert reported == [("m1", True), ("m2", True), ("m3", True)]
+    assert set(master.probed) == {"m3"}
+
+
+@pytest.mark.parametrize("failhard", [False, True])
+def test_minion_whose_key_is_gone_does_not_hold_its_slot(run_batch, failhard):
+    """
+    The key of m2 is deleted after the ping, so the master does not send the
+    job to it. Its slot is free as soon as m1 has returned, and it counts as
+    failed for ``failhard``.
+    """
+    clock = Clock()
+    start = clock.now
+    master = Master(clock, {"m1": 1, "m2": 1, "m3": 1, "m4": 1})
+    publish = master.publish
+
+    def _publish(tgt, fun, *args, **kwargs):
+        if fun != "test.ping":
+            master.keys.discard("m2")
+        return publish(tgt, fun, *args, **kwargs)
+
+    master.publish = _publish
+
+    def _collect(client):
+        return sorted(
+            item
+            for ret in client.cmd_batch("*", "test.sleep", batch="2", failhard=failhard)
+            for item in ret.items()
+        )
+
+    reported = run_batch(master, _collect)
+
+    if failhard:
+        assert reported == [("m1", True)]
+    else:
+        assert reported == [("m1", True), ("m3", True), ("m4", True)]
+        assert clock.now - start < TIMEOUT
 
 
 def test_iterator_which_does_not_know_its_minion_is_not_cut_short(
     run_batch, master_opts
 ):
     """
-    With ``order_masters`` the list naming a minion behind a syndic may be read
-    by another iterator, so m2's own iterator only knows of m0 and m1. It must
-    not finish just because a sibling has read the return of m1.
+    With ``order_masters`` the master does not name m2, which is behind a
+    syndic, in its reply to the publish. The iterator of its sub-batch must
+    still wait for it, and not finish because m0 and m1 have returned.
     """
     master_opts.update(order_masters=True, syndic_wait=1)
     master = Master(
@@ -311,36 +384,6 @@ def test_iterator_which_does_not_know_its_minion_is_not_cut_short(
     assert reported == [("m0", True), ("m1", True), ("m2", True), ("m3", True)]
 
 
-def test_missing_marker_does_not_replace_a_return_of_the_same_pass(
-    run_batch, master_opts
-):
-    """
-    With ``order_masters``, the iterator of m3's sub-batch may report it as
-    missing in the poll pass in which an older iterator has just read its
-    return.
-    """
-    master_opts.update(order_masters=True, syndic_wait=1)
-    end_of_poll = [None] * 6
-    iterators = [
-        [
-            {"m1": {"ret": True}},
-            *end_of_poll,
-            {"m3": {"ret": True}},
-            *end_of_poll,
-            {"m2": {"ret": True}},
-        ],
-        [{"m3": {"failed": True}}],
-    ]
-
-    def _collect(client):
-        client.cmd_iter_no_block = lambda *args, **kwargs: iter(iterators.pop(0))
-        return list(client.cmd_batch("*", "test.ping", batch="2"))
-
-    reported = run_batch(Master(Clock(), {"m1": 0, "m2": 0, "m3": 0}), _collect)
-
-    assert reported == [{"m1": True}, {"m3": True}, {"m2": True}]
-
-
 def test_saltutil_cmd_batch_does_not_stop_early(run_batch):
     """
     ``saltutil.cmd`` stops reading once it has as many returns as there are
@@ -348,7 +391,10 @@ def test_saltutil_cmd_batch_does_not_stop_early(run_batch):
     result.
     """
     master = Master(
-        Clock(), {"m1": 0, "m2": None, "m3": 4 * TIMEOUT}, on_dispatch={"m3": ["m2"]}
+        Clock(),
+        {"m1": 0, "m2": None, "m3": 4 * TIMEOUT},
+        on_dispatch={"m3": ["m2"]},
+        announce_delay=0,
     )
 
     result = run_batch(
