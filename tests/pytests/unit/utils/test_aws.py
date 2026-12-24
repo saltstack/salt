@@ -140,9 +140,7 @@ def test_assumed_creds_deletes_expired_key():
                 )
 
 
-@pytest.mark.skipif(
-    not hasattr(time, "tzset"), reason="time.tzset() is not available"
-)
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset() is not available")
 @pytest.mark.parametrize(
     "tz,expires_in,expect_cached",
     [
@@ -152,9 +150,7 @@ def test_assumed_creds_deletes_expired_key():
         ("Etc/GMT+9", 3000, True),
     ],
 )
-def test_assumed_creds_expiration_ignores_local_timezone(
-    tz, expires_in, expect_cached
-):
+def test_assumed_creds_expiration_ignores_local_timezone(tz, expires_in, expect_cached):
     """
     ``Expiration`` is in epoch seconds, so the cache check must not depend on
     the host's time zone.
