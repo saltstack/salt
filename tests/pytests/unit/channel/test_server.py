@@ -799,6 +799,11 @@ async def test_handle_pool_publish_clustered_master_id_68462(
     fake_master_key.decrypt.return_value = aes_bytes
     fake_peer_key = MagicMock()
     fake_peer_key.decrypt.return_value = digest
+    # Sender-dispatch mirror: the receiver checks ``key.key_type`` to
+    # decide between RSA-decrypt-of-digest and non-RSA verify-of-aes.
+    # These legacy tests are the RSA path; pin the attribute so the
+    # MagicMock does not accidentally fall into the non-RSA branch.
+    fake_peer_key.key_type = salt.crypt.KEY_TYPE_RSA
     # 3008.x's handle_pool_publish reads the peer pubkey via
     # ``self.master_key.fetch("peers/<bare>.pub")`` (the refactored
     # MasterKeys API) rather than the 3006.x/3007.x ``salt.crypt.PublicKey``
@@ -1715,8 +1720,14 @@ async def test_cluster_join_handler_skips_joiner_in_notify_broadcast(tmp_path):
     channel._discover_candidates = {joiner_id: (joiner_pub_pem, token)}
 
     # ---- Master key ---------------------------------------------------
+    # ``_cluster_decrypt`` reuses the already-loaded identity key via
+    # ``self.master_key.master_key.decrypt(...)``; mock it to return
+    # ``token.encode() + ""`` so the ``secret``/``key`` payloads decode
+    # to the expected value (secret == opts["cluster_secret"] == "").
+    token_bytes = token.encode() + b""
     fake_master_key = MagicMock()
     fake_master_key.master_rsa_path = str(tmp_path / "master.pem")
+    fake_master_key.master_key.decrypt.return_value = token_bytes
     channel.master_key = fake_master_key
 
     # ---- Pushers -----------------------------------------------------
@@ -1891,6 +1902,11 @@ async def test_auth_errors_replayed_under_their_own_tag(cluster_master_opts):
 
     fake_peer_key = MagicMock()
     fake_peer_key.decrypt.return_value = digest
+    # Sender-dispatch mirror: the receiver checks ``key.key_type`` to
+    # decide between RSA-decrypt-of-digest and non-RSA verify-of-aes.
+    # These legacy tests are the RSA path; pin the attribute so the
+    # MagicMock does not accidentally fall into the non-RSA branch.
+    fake_peer_key.key_type = salt.crypt.KEY_TYPE_RSA
 
     # 3008.x fetches peer public keys through ``MasterKeys`` (cache-backed),
     # not via ``salt.crypt.PublicKey(path)`` as earlier branches did.  Stub
@@ -1955,3 +1971,52 @@ def test_request_peer_key_is_throttled(cluster_master_opts):
     ):
         channel._request_peer_key("salt-master-2")
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "with_session_key,expected_pool", [(True, "peer"), (False, "default")]
+)
+async def test_pool_routing_channel_routes_v3_request_with_session_key(
+    tmp_path, with_session_key, expected_pool
+):
+    """
+    ``PoolRoutingChannel`` decrypts version 3 minion requests with the
+    minion's session key to find their pool, and falls back to the
+    catchall pool when there is no session key.
+    """
+    (tmp_path / "pki").mkdir()
+    opts = {
+        "cachedir": str(tmp_path),
+        "pki_dir": str(tmp_path / "pki"),
+        "cluster_id": None,
+        "sock_dir": str(tmp_path),
+        "keys.cache_driver": "localfs_key",
+        "con_cache": False,
+    }
+    worker_pools = {
+        "default": {"worker_count": 1, "commands": ["*"]},
+        "peer": {"worker_count": 1, "commands": ["minion_pub"]},
+    }
+    ch = server.PoolRoutingChannel(opts, MagicMock(), worker_pools)
+    ch.pool_clients = {
+        name: [MagicMock(send=AsyncMock(return_value=name))] for name in worker_pools
+    }
+    ch.pool_client_next = dict.fromkeys(worker_pools, 0)
+
+    if with_session_key:
+        path = tmp_path / "sessions" / "minion-1"
+        salt.crypt.Crypticle.write_key(path)
+        key = salt.crypt.Crypticle.read_key(path)
+    else:
+        key = salt.crypt.Crypticle.generate_key_string()
+    payload = {
+        "enc": "aes",
+        "version": 3,
+        "id": "minion-1",
+        "load": salt.crypt.Crypticle(opts, key).dumps(
+            {"cmd": "minion_pub", "id": "minion-1"}
+        ),
+    }
+    master_aes = MagicMock(value=salt.crypt.Crypticle.generate_key_string())
+    with patch.object(SMaster, "secrets", {"aes": {"secret": master_aes}}):
+        assert await ch.handle_and_route_message(payload) == expected_pool

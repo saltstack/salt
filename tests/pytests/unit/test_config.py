@@ -88,3 +88,12 @@ def test_discovery_master_role_does_not_require_master_finger():
     discovery = opts["discovery"]
     assert isinstance(discovery, dict)
     assert "attempts" not in discovery  # pylint: disable=unsupported-membership-test
+
+
+def test_event_publish_timeout_default_registered_in_master_opts():
+    # The publish timeout is a master-side event-bus option (#69824).
+    assert salt.config.DEFAULT_MASTER_OPTS["event_publish_timeout"] == 60
+
+
+def test_event_publish_timeout_not_registered_in_minion_opts():
+    assert "event_publish_timeout" not in salt.config.DEFAULT_MINION_OPTS

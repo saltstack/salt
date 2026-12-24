@@ -299,7 +299,16 @@ class AsyncReqChannel:
                 "Master did not return a session key for pillar request"
                 + (CLUSTER_NOT_READY_SUFFIX if _cluster_retry(ret) else "")
             )
-        aes = key.decrypt(ret["key"], self.opts["encryption_algorithm"])
+        # KEX-mode master wraps the one-off pillar key under the per-
+        # minion ``session_crypticle`` (derived from cluster.pem + this
+        # minion's id) rather than the shared AES session. Decrypting
+        # with the per-minion key means another minion that also has
+        # ``self.auth._crypticle`` cannot recover this payload. See
+        # ``_encrypt_private`` in salt/channel/server.py (F1).
+        if self.opts["encryption_algorithm"] in salt.crypt.KEX_ALGORITHMS:
+            aes = self.auth.session_crypticle.decrypt(ret["key"])
+        else:
+            aes = key.decrypt(ret["key"], self.opts["encryption_algorithm"])
 
         # Decrypt using the public key.
         pcrypt = salt.crypt.Crypticle(self.opts, aes)

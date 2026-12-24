@@ -5948,6 +5948,7 @@ def check_managed_changes(
     ignore_whitespace=False,
     ignore_comment_characters=None,
     new_file_diff=False,
+    show_changes=True,
     **kwargs,
 ):
     """
@@ -6007,6 +6008,13 @@ def check_managed_changes(
         changes return.
 
         .. versionadded:: 3008.0
+
+    show_changes: True
+        When ``False`` and the checksum differs, report
+        ``<show_changes=False>`` without calling :func:`get_diff`.
+        Defaults to ``True``, which keeps the previous behavior.
+
+        .. versionadded:: 3008.7
 
     CLI Example:
 
@@ -6081,6 +6089,7 @@ def check_managed_changes(
         ignore_whitespace=ignore_whitespace,
         ignore_comment_characters=ignore_comment_characters,
         new_file_diff=new_file_diff,
+        show_changes=show_changes,
     )
     __clean_tmp(sfn)
     return changes
@@ -6107,6 +6116,7 @@ def check_file_meta(
     ignore_whitespace=False,
     ignore_comment_characters=None,
     new_file_diff=False,
+    show_changes=True,
 ):
     """
     Check for the changes in the file metadata.
@@ -6228,6 +6238,15 @@ def check_file_meta(
         changes return.
 
         .. versionadded:: 3008.0
+
+    show_changes: True
+        When ``False`` and the checksum differs, report
+        ``<show_changes=False>`` without calling :func:`get_diff`.
+        ``get_diff`` reads both files before honoring its own
+        ``show_changes`` flag, so skipping the call here is what avoids
+        the work. Defaults to ``True``, which keeps the previous behavior.
+
+        .. versionadded:: 3008.7
     """
     changes = {}
     has_changes = False
@@ -6251,45 +6270,56 @@ def check_file_meta(
 
     if "hsum" in source_sum:
         if source_sum["hsum"] != lstats["sum"]:
-            if not sfn and source:
-                sfn = __salt__["cp.cache_file"](
-                    source,
-                    saltenv,
-                    source_hash=source_sum["hsum"],
-                    verify_ssl=verify_ssl,
-                )
-            if sfn:
-                try:
-                    if any(
-                        [ignore_ordering, ignore_whitespace, ignore_comment_characters]
-                    ):
-                        has_changes, changes["diff"] = get_diff(
-                            name,
-                            sfn,
-                            template=True,
-                            show_filenames=False,
-                            ignore_ordering=ignore_ordering,
-                            ignore_whitespace=ignore_whitespace,
-                            ignore_comment_characters=ignore_comment_characters,
-                        )
-                    elif lstats:
-                        changes["diff"] = get_diff(
-                            name, sfn, template=True, show_filenames=False
-                        )
-                    else:
-                        # Since the target file doesn't exist, create an empty one to
-                        # compare against
-                        tmp_empty = salt.utils.files.mkstemp(
-                            prefix=salt.utils.files.TEMPFILE_PREFIX, text=False
-                        )
-                        with salt.utils.files.fopen(tmp_empty, "wb") as tmp_:
-                            tmp_.write(b"")
-                        changes["diff"] = get_diff(tmp_empty, sfn, show_filenames=False)
-
-                except CommandExecutionError as exc:
-                    changes["diff"] = exc.strerror
+            # Checksums already differ. get_diff reads both files before it
+            # returns "<show_changes=False>", so skip the call entirely.
+            if not show_changes:
+                changes["diff"] = "<show_changes=False>"
             else:
-                changes["sum"] = "Checksum differs"
+                if not sfn and source:
+                    sfn = __salt__["cp.cache_file"](
+                        source,
+                        saltenv,
+                        source_hash=source_sum["hsum"],
+                        verify_ssl=verify_ssl,
+                    )
+                if sfn:
+                    try:
+                        if any(
+                            [
+                                ignore_ordering,
+                                ignore_whitespace,
+                                ignore_comment_characters,
+                            ]
+                        ):
+                            has_changes, changes["diff"] = get_diff(
+                                name,
+                                sfn,
+                                template=True,
+                                show_filenames=False,
+                                ignore_ordering=ignore_ordering,
+                                ignore_whitespace=ignore_whitespace,
+                                ignore_comment_characters=ignore_comment_characters,
+                            )
+                        elif lstats:
+                            changes["diff"] = get_diff(
+                                name, sfn, template=True, show_filenames=False
+                            )
+                        else:
+                            # Since the target file doesn't exist, create an empty one to
+                            # compare against
+                            tmp_empty = salt.utils.files.mkstemp(
+                                prefix=salt.utils.files.TEMPFILE_PREFIX, text=False
+                            )
+                            with salt.utils.files.fopen(tmp_empty, "wb") as tmp_:
+                                tmp_.write(b"")
+                            changes["diff"] = get_diff(
+                                tmp_empty, sfn, show_filenames=False
+                            )
+
+                    except CommandExecutionError as exc:
+                        changes["diff"] = exc.strerror
+                else:
+                    changes["sum"] = "Checksum differs"
 
     if contents is not None:
         # Write a tempfile with the static contents

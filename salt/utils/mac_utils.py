@@ -362,6 +362,11 @@ def _read_plist_file(root, file_name):
         )
         return {}
 
+    except OSError as err:
+        # Any sort of issue opening or reading the file
+        log.warning("Caught OSError: '%s', while trying to parse '%s'.", err, file_path)
+        return {}
+
     except xml.parsers.expat.ExpatError:
         # Raised by py3 if the file is XML, but with errors.
         log.warning(

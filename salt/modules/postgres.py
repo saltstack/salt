@@ -2201,8 +2201,9 @@ def owner_to(
     dbname, ownername, user=None, host=None, port=None, password=None, runas=None
 ):
     """
-    Set the owner of all schemas, functions, tables, views and sequences to
-    the given username.
+    Set the owner of all schemas, functions, procedures, tables, views and
+    sequences to the given username. Procedures are only reassigned on
+    PostgreSQL 11 and newer.
 
     CLI Example:
 
@@ -2211,15 +2212,50 @@ def owner_to(
         salt '*' postgres.owner_to 'dbname' 'username'
     """
 
-    sqlfile = tempfile.NamedTemporaryFile()
+    # Text mode: NamedTemporaryFile defaults to binary, and write() is given str.
+    sqlfile = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8")
     sqlfile.write("begin;\n")
     sqlfile.write(f'alter database "{dbname}" owner to "{ownername}";\n')
 
-    queries = (
-        # schemas
+    # pg_proc.proisagg was removed in PostgreSQL 11 and replaced by prokind.
+    ver = _parsed_version(
+        user=user,
+        host=host,
+        port=port,
+        maintenance_db=dbname,
+        password=password,
+        runas=runas,
+    )
+    # ``prokind <> 'a'`` also matches procedures, and ALTER FUNCTION
+    # aborts on those. Functions and window functions stay on ALTER
+    # FUNCTION. Procedures get their own statement, and only exist on
+    # PostgreSQL 11 and newer.
+    if ver and ver >= LooseVersion("11"):
+        func_pred = "p.prokind in ('f', 'w')"
+        agg_pred = "p.prokind = 'a'"
+        proc_pred = "p.prokind = 'p'"
+    else:
+        func_pred = "not p.proisagg"
+        agg_pred = "p.proisagg"
+        proc_pred = None
+
+    routine_query = (
+        "select p.oid::regprocedure::text as n from pg_catalog.pg_proc p "
+        "join pg_catalog.pg_namespace ns on p.pronamespace=ns.oid where "
+        "ns.nspname not in ('pg_catalog', 'information_schema') "
+        " and {};"
+    )
+
+    queries = [
+        # schemas. System schemas are not user objects; altering them fails
+        # for non-superusers and is the wrong thing to do anyway.
         (
             "alter schema {n} owner to {owner};",
-            "select quote_ident(schema_name) as n from information_schema.schemata;",
+            "select quote_ident(schema_name) as n from information_schema.schemata "
+            "where schema_name not in "
+            "('pg_catalog', 'information_schema', 'pg_toast') "
+            "and schema_name not like 'pg_temp_%' "
+            "and schema_name not like 'pg_toast_temp_%';",
         ),
         # tables and views
         (
@@ -2228,28 +2264,34 @@ def owner_to(
             "n from information_schema.tables where table_schema not in "
             "('pg_catalog', 'information_schema');",
         ),
-        # functions
+        # functions (and window functions on PostgreSQL 11+)
         (
             "alter function {n} owner to {owner};",
-            "select p.oid::regprocedure::text as n from pg_catalog.pg_proc p "
-            "join pg_catalog.pg_namespace ns on p.pronamespace=ns.oid where "
-            "ns.nspname not in ('pg_catalog', 'information_schema') "
-            " and not p.proisagg;",
+            routine_query.format(func_pred),
         ),
-        # aggregate functions
-        (
-            "alter aggregate {n} owner to {owner};",
-            "select p.oid::regprocedure::text as n from pg_catalog.pg_proc p "
-            "join pg_catalog.pg_namespace ns on p.pronamespace=ns.oid where "
-            "ns.nspname not in ('pg_catalog', 'information_schema') "
-            "and p.proisagg;",
-        ),
-        # sequences
-        (
-            "alter sequence {n} owner to {owner};",
-            "select quote_ident(sequence_schema)||'.'||"
-            "quote_ident(sequence_name) as n from information_schema.sequences;",
-        ),
+    ]
+    if proc_pred:
+        # procedures were added in PostgreSQL 11
+        queries.append(
+            (
+                "alter procedure {n} owner to {owner};",
+                routine_query.format(proc_pred),
+            )
+        )
+    queries.extend(
+        [
+            # aggregate functions
+            (
+                "alter aggregate {n} owner to {owner};",
+                routine_query.format(agg_pred),
+            ),
+            # sequences
+            (
+                "alter sequence {n} owner to {owner};",
+                "select quote_ident(sequence_schema)||'.'||"
+                "quote_ident(sequence_name) as n from information_schema.sequences;",
+            ),
+        ]
     )
 
     for fmt, query in queries:

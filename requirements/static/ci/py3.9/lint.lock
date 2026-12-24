@@ -397,7 +397,7 @@ mdurl==0.1.2
     #   -c requirements/static/ci/py3.9/linux.lock
     #   -c requirements/static/pkg/py3.9/linux.lock
     #   markdown-it-py
-mercurial==7.2.2
+mercurial==7.2.6
     # via
     #   -c requirements/static/ci/py3.9/linux.lock
     #   -r requirements/static/ci/linux.txt

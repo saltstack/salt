@@ -337,6 +337,79 @@ async def test_send_req_async_regression_62453(minion_opts):
                 rtn = await minion._send_req_async(load, timeout)
 
 
+async def test_send_req_async_raises_when_return_has_error(minion_opts):
+    """
+    ``_send_req_async`` must mirror ``_send_req_sync``: when the return
+    event on ``__master_req_channel_return/{request_id}`` carries an
+    ``error`` field (e.g. the ``channel_unavailable`` response fired by
+    the ``__master_req_channel_payload`` branch when ``req_channel`` is
+    nulled mid-flight) the caller must see a raised ``SaltReqTimeoutError``,
+    not a silently unwrapped ``ret["ret"]`` of ``None`` which would be
+    indistinguishable from the master actually replying ``None``.
+    """
+
+    class _MockEvent:
+        def __init__(self):
+            self.returned = False
+
+        async def fire_event_async(self, *args, **kwargs):
+            return
+
+        def get_event(self, *args, **kwargs):
+            if self.returned:
+                return None
+            self.returned = True
+            return {"ret": None, "error": "channel_unavailable"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return
+
+    mock_event = _MockEvent()
+
+    minion_opts["random_startup_delay"] = 0
+    minion_opts["return_retry_tries"] = 5
+    minion_opts["grains"] = {}
+    minion_opts["ipc_mode"] = "tcp"
+    with patch("salt.loader.grains"):
+        minion = salt.minion.Minion(minion_opts)
+        try:
+            with patch("salt.utils.event.get_event", return_value=mock_event):
+                with pytest.raises(SaltReqTimeoutError, match="channel_unavailable"):
+                    await minion._send_req_async({"load": "value"}, timeout=1)
+        finally:
+            minion.destroy()
+
+
+async def test_send_req_async_main_raises_when_req_channel_none(minion_opts):
+    """
+    ``_send_req_async_main`` is the main-process send path used by
+    ``_fire_master_main``, ``_return_pub_main`` (scheduled-job returns)
+    and resource-chunk registration.  If a master-disconnect nulls
+    ``self.req_channel`` while one of those sends is in flight, the
+    ``.send`` attribute lookup raises ``AttributeError``.  The method
+    must convert that into ``SaltReqTimeoutError`` -- which every caller
+    already handles -- rather than let the ``AttributeError`` propagate
+    up to ``MinionManager.handle_event`` and be silently swallowed as
+    ``'NoneType' object has no attribute 'send'``.
+    """
+    minion_opts["random_startup_delay"] = 0
+    minion_opts["return_retry_tries"] = 1
+    minion_opts["grains"] = {}
+    with patch("salt.loader.grains"):
+        minion = salt.minion.Minion(minion_opts)
+        try:
+            minion.req_channel = None
+            with pytest.raises(
+                SaltReqTimeoutError, match="master reconnect in progress"
+            ):
+                await minion._send_req_async_main({"load": "value"}, timeout=1)
+        finally:
+            minion.destroy()
+
+
 async def test_mine_send_tries(minion_opts):
     channel_enter = MagicMock()
     channel_enter.send = AsyncMock(side_effect=lambda load, timeout, tries: tries)
@@ -5224,6 +5297,60 @@ async def test_master_failover_reinit_respects_master_alive_interval(
         assert calls[0].kwargs["schedule"]["seconds"] == master_alive_interval
     else:
         assert not calls
+
+
+async def test_master_req_channel_payload_fires_error_when_channel_none(minion_opts):
+    """
+    If a ``__master_req_channel_payload`` event is dispatched while
+    ``req_channel`` is ``None`` -- the window ``_handle_tag_master_disconnected``
+    opens between nulling the old channel and rebuilding the new one -- the
+    branch must snapshot the channel into a local, detect the ``None`` once,
+    and fire an explicit ``channel_unavailable`` error on the matching
+    ``__master_req_channel_return/{request_id}`` tag.
+
+    Prior behavior: ``_minion.req_channel.send(...)`` NPE'd on the ``None``
+    attribute lookup, ``MinionManager.handle_event`` swallowed the exception
+    with the log line ``Error dispatching event. 'NoneType' object has no
+    attribute 'send'``, and the originating request hung until its own
+    timeout -- which operators saw as a hard failure on a job whose
+    underlying state had actually succeeded.
+    """
+    minion_opts["master"] = "master1"
+    minion = salt.minion.Minion(
+        minion_opts, io_loop=MagicMock(spec=asyncio.AbstractEventLoop)
+    )
+    minion.ready = True
+    minion.req_channel = None
+
+    fired = []
+
+    class _CapturingEvent:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        async def fire_event_async(self, data, tag):
+            fired.append((tag, data))
+
+    request_id = "req-abc-123"
+    tag = f"__master_req_channel_payload/{request_id}/master1"
+    package = salt.utils.event.SaltEvent.pack(
+        tag, {"cmd": "_return", "ret": "irrelevant"}
+    )
+
+    try:
+        with patch("salt.utils.event.get_event", return_value=_CapturingEvent()):
+            await minion.handle_event(package)
+    finally:
+        minion.destroy()
+
+    assert fired, "Expected __master_req_channel_return event to be fired"
+    event_tag, event_data = fired[0]
+    assert event_tag == f"__master_req_channel_return/{request_id}"
+    assert event_data["ret"] is None
+    assert event_data["error"] == "channel_unavailable"
 
 
 async def test_pillar_refresh_marks_request_as_regular_fetch():
