@@ -294,6 +294,22 @@ def test_sibling_iterator_does_not_give_up_on_running_minion(
     assert reported == [("m1", True), ("m2", value), ("m3", True)]
 
 
+def test_running_minion_behind_syndic_is_waited_for(run_batch, master_opts):
+    """
+    With ``order_masters``, m2 is behind a syndic and its job runs longer
+    than the timeout. Its iterator has to probe it and wait for its return,
+    although the master did not name it in the reply to the publish.
+    """
+    master_opts.update(order_masters=True, syndic_wait=1)
+    master = Master(Clock(), {"m1": 0, "m2": 4 * TIMEOUT, "m3": 6 * TIMEOUT})
+    master.keys.remove("m2")
+
+    reported = _reported(run_batch, master, "2", False)
+
+    assert reported == [("m1", True), ("m2", True), ("m3", True)]
+    assert "m2" in master.probed
+
+
 def test_iterator_probes_only_its_own_sub_batch(run_batch):
     """
     The iterator of m1 and m2 reads the announcement of the sub-batch of m3.
