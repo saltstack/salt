@@ -26,6 +26,7 @@ from salt._logging import LOG_LEVELS
 from salt.exceptions import (
     CommandExecutionError,
     CommandNotFoundError,
+    KeyNotAcceptedError,
     SaltClientError,
     SaltInvocationError,
 )
@@ -74,8 +75,18 @@ class BaseCaller:
                 self.minion = salt.minion.SProxyMinion(opts)
             else:
                 self.minion = salt.minion.SMinion(opts)
+        except KeyNotAcceptedError as exc:
+            self._exit_key_not_accepted(exc)
         except SaltClientError as exc:
             raise SystemExit(str(exc))
+
+    @staticmethod
+    def _exit_key_not_accepted(exc):
+        """
+        Report that the minion key is still pending and exit with code 2
+        """
+        print(exc)
+        sys.exit(2)
 
     def print_docs(self):
         """
@@ -131,6 +142,8 @@ class BaseCaller:
                 sys.exit(salt.defaults.exitcodes.EX_GENERIC)
         except SaltInvocationError as err:
             raise SystemExit(err)
+        except KeyNotAcceptedError as exc:
+            self._exit_key_not_accepted(exc)
 
     def call(self):
         """

@@ -58,6 +58,12 @@ class SaltClientError(SaltException):
     """
 
 
+class KeyNotAcceptedError(SaltClientError):
+    """
+    Raised to salt-call when the master has not accepted the minion key
+    """
+
+
 class SaltMasterError(SaltException):
     """
     Problem reading the master root key

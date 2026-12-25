@@ -46,6 +46,7 @@ import salt.version
 from salt.exceptions import (
     AuthenticationError,
     InvalidKeyError,
+    KeyNotAcceptedError,
     MasterExit,
     SaltClientError,
     SaltReqTimeoutError,
@@ -2796,11 +2797,14 @@ class AsyncAuth:
                             )
                             break
                         else:
-                            print(
+                            # Never call ``sys.exit`` here: this runs in the
+                            # shared sign-in task, where ``SystemExit`` stops
+                            # the loop before the waiters get a result.
+                            error = KeyNotAcceptedError(
                                 "Minion failed to authenticate with the master, "
                                 "has the minion key been accepted?"
                             )
-                            sys.exit(2)
+                            break
                     if acceptance_wait_time:
                         log.info(
                             "Waiting %s seconds before retry.", acceptance_wait_time
