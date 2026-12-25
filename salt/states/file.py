@@ -5787,6 +5787,10 @@ def keyvalue(
                         # reflected in the diff (this is the original line from
                         # the file being read)
                         diff.append(f"- {line}")
+                        if not line.endswith(("\n", "\r")):
+                            # the last line of the file has no line break, but
+                            # the next entry of the diff goes on its own line
+                            diff.append(os.linesep)
                         line = line[:0]
 
                         # any non-zero value means something needs to go back in
@@ -5833,6 +5837,10 @@ def keyvalue(
         tmpdiff = []
         for key, value in key_values.items():
             if diff_count[key] > 0:
+                # the last line of the file may have no line break, without one
+                # the first appended pair would become part of that line
+                if content and content[-1] and not content[-1].endswith(("\n", "\r")):
+                    content[-1] += os.linesep
                 line = tmpl.format(key=key, sep=separator, value=value)
                 tmpdiff.append(f"+ {line}")
                 content.append(line)
