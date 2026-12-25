@@ -1056,6 +1056,8 @@ class LocalClient:
         kwarg=None,
         show_jid=False,
         verbose=False,
+        found=None,
+        sent_to=None,
         **kwargs,
     ):
         """
@@ -1064,6 +1066,17 @@ class LocalClient:
 
         The function signature is the same as :py:meth:`cmd` with the
         following exceptions.
+
+        :param set found: IDs which have already returned for this job. Pass
+            the same set to every iterator that shares a ``jid``, see
+            :py:meth:`get_iter_returns`.
+
+        :param list sent_to: The IDs the job is sent to, if the caller knows
+            them. The iterator then waits for exactly these, see ``exact`` in
+            :py:meth:`get_iter_returns`. An ID which the master does not name
+            in its reply to the publish is not waited for and yielded as
+            ``{id: {"failed": True}}`` at the end, unless ``order_masters``
+            is set.
 
         :returns: A generator yielding the individual minion returns, or None
             when no returns are available. This allows for actions to be
@@ -1098,21 +1111,34 @@ class LocalClient:
             if not pub_data:
                 yield pub_data
             else:
+                not_sent = []
+                if sent_to is not None and not self.opts["order_masters"]:
+                    # The master did not send the job to the IDs it does not
+                    # name in its reply, so there is nothing to wait for. On a
+                    # master of masters they may be behind a syndic.
+                    not_sent = [
+                        id_ for id_ in sent_to if id_ not in pub_data["minions"]
+                    ]
+                    sent_to = pub_data["minions"]
                 # Filter out 'jid' to avoid conflict with the positional arg
                 iter_kwargs = {k: v for k, v in kwargs.items() if k != "jid"}
                 for fn_ret in self.get_iter_returns(
                     pub_data["jid"],
-                    pub_data["minions"],
+                    pub_data["minions"] if sent_to is None else sent_to,
                     timeout=timeout,
                     tgt=tgt,
                     tgt_type=tgt_type,
                     block=False,
+                    found=found,
+                    exact=sent_to is not None,
                     **iter_kwargs,
                 ):
                     if fn_ret and any([show_jid, verbose]):
                         for minion in fn_ret:
                             fn_ret[minion]["jid"] = pub_data["jid"]
                     yield fn_ret
+                for id_ in not_sent:
+                    yield {id_: {"failed": True}}
 
                 self._clean_up_subscriptions(pub_data["jid"])
         finally:
@@ -1245,10 +1271,23 @@ class LocalClient:
         tgt_type="glob",
         expect_minions=False,
         block=True,
+        found=None,
+        exact=False,
         **kwargs,
     ):
         """
         Watch the event system and return job data as it comes in
+
+        :param bool exact: ``minions`` is the complete set of IDs to wait for.
+            IDs which job events list as expected or as missing are ignored,
+            and with ``order_masters`` the iterator does not wait for syndics
+            to send their lists. Iterators which share a ``jid`` need this:
+            those lists do not say which iterator they are meant for.
+
+        :param set found: IDs which have already returned. It is updated in
+            place. Iterators which watch the same ``jid`` through one event
+            handle consume each other's return events, so they have to share
+            this set to know which of their minions are still outstanding.
 
         :returns: all of the information for the JID
         """
@@ -1272,7 +1311,8 @@ class LocalClient:
         # timeouts per minion, id_ -> timeout time
         minion_timeouts = {}
 
-        found = set()
+        if found is None:
+            found = set()
         missing = set()
         # Check to see if the jid is real, if not return the empty dict
         try:
@@ -1322,9 +1362,10 @@ class LocalClient:
                         }
                     }
                 if "minions" in raw.get("data", {}):
-                    minions.update(raw["data"]["minions"])
-                    if "missing" in raw.get("data", {}):
-                        missing.update(raw["data"]["missing"])
+                    if not exact:
+                        minions.update(raw["data"]["minions"])
+                        if "missing" in raw.get("data", {}):
+                            missing.update(raw["data"]["missing"])
                     continue
 
                 # Anything below this point is expected to be a job return event.
@@ -1373,9 +1414,8 @@ class LocalClient:
                     yield ret
 
             # if we have all of the returns (and we aren't a syndic), no need for anything fancy
-            if (
-                len(found.intersection(minions)) >= len(minions)
-                and not self.opts["order_masters"]
+            if len(found.intersection(minions)) >= len(minions) and (
+                exact or not self.opts["order_masters"]
             ):
                 # All minions have returned, break out of the loop
                 log.debug("jid %s found all minions %s", jid, found)
@@ -1409,15 +1449,24 @@ class LocalClient:
             # re-do the ping
             if time.time() > timeout_at and minions_running:
                 # since this is a new ping, no one has responded yet
-                # Only send gather_job_info to IDs that are accepted minions.
+                # Only send gather_job_info to IDs which can be minions.
                 # Resource IDs (e.g. "dummy-01") are not PKI keys; sending
-                # saltutil.find_job to them as a list target would fail and
-                # print a misleading "No minions matched" message.
+                # saltutil.find_job to only them as a list target would fail
+                # and print a misleading "No minions matched" message.
                 pending = minions - found
-                accepted_minions = set(
-                    salt.utils.minions.CkMinions(self.opts)._pki_minions()
-                )
-                minion_pending = list(pending & accepted_minions)
+                ckminions = salt.utils.minions.CkMinions(self.opts)
+                accepted_minions = set(ckminions._pki_minions())
+                minion_pending = pending & accepted_minions
+                if self.opts["order_masters"]:
+                    # Minions behind a syndic have no key on this master. Ask
+                    # them too, or they are given up on while still running
+                    # the job.
+                    minion_pending |= {
+                        id_
+                        for id_ in pending - accepted_minions
+                        if not ckminions.registry.resolve_bare_resource_id(id_)
+                    }
+                minion_pending = list(minion_pending)
                 jinfo = (
                     self.gather_job_info(jid, minion_pending, "list", **kwargs)
                     if minion_pending
@@ -1467,10 +1516,12 @@ class LocalClient:
 
                 # TODO: move to a library??
                 if "minions" in raw.get("data", {}):
-                    minions.update(raw["data"]["minions"])
+                    if not exact:
+                        minions.update(raw["data"]["minions"])
                     continue
                 if "syndic" in raw.get("data", {}):
-                    minions.update(raw["syndic"])
+                    if not exact:
+                        minions.update(raw["syndic"])
                     continue
                 if "return" not in raw.get("data", {}):
                     continue

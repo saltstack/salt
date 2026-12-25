@@ -270,6 +270,189 @@ def test_get_iter_returns_dedupes_replayed_resource_return(master_opts):
     assert out == [{"m1-dummy1": {"ret": True, "jid": jid}}]
 
 
+def test_get_iter_returns_exact_ignores_lists_of_expected_minions(master_opts):
+    """
+    With ``exact``, the IDs which a master or a syndic lists as expected or as
+    missing for the ``jid`` are not this iterator's: it neither waits for
+    them nor reports them as not returned.
+    """
+    master_opts["order_masters"] = True
+    jid = "20260101000000000011"
+
+    def returns_iter():
+        yield {
+            "tag": f"salt/job/{jid}/new",
+            "data": {"jid": jid, "minions": ["other"], "missing": ["behind-syndic"]},
+        }
+        yield {
+            "tag": f"syndic/syndic-1/salt/job/{jid}/new",
+            "data": {"jid": jid, "minions": ["behind-syndic"], "missing": ["other"]},
+        }
+        yield {
+            "tag": f"salt/job/{jid}/ret/mine",
+            "data": {"return": True, "id": "mine", "jid": jid},
+        }
+        yield None
+        pytest.fail("still waiting although its only minion has returned")
+
+    with client.LocalClient(mopts=master_opts) as local_client:
+        local_client.returns_for_job = MagicMock(return_value=True)
+        local_client.get_returns_no_block = MagicMock(return_value=returns_iter())
+        out = list(
+            local_client.get_iter_returns(
+                jid, {"mine"}, timeout=1, gather_job_timeout=1, exact=True
+            )
+        )
+    assert out == [{"mine": {"ret": True, "jid": jid}}]
+
+
+def _find_job_client(master_opts, jid, find_jid, asked, dead=()):
+    """
+    A LocalClient whose job returns arrive only after ``saltutil.find_job``
+    was published, and where every minion asked answers that the job is
+    still running. ``asked`` collects the targets of each find_job. The
+    minions in ``dead`` answer nothing.
+    """
+    local_client = client.LocalClient(mopts=master_opts)
+
+    def job_returns():
+        while not asked:
+            yield None
+        for minion_id in sorted(set().union(*asked).difference(dead)):
+            yield {
+                "tag": f"salt/job/{jid}/ret/{minion_id}",
+                "data": {"return": True, "id": minion_id, "jid": jid},
+            }
+        while True:
+            yield None
+
+    def find_job_returns():
+        for minion_id in sorted(set(asked[-1]).difference(dead)):
+            yield {
+                "tag": f"salt/job/{find_jid}/ret/{minion_id}",
+                "data": {
+                    "return": {"jid": jid, "fun": "test.sleep"},
+                    "id": minion_id,
+                    "retcode": 0,
+                },
+            }
+        while True:
+            yield None
+
+    def gather_job_info(jid, tgt, tgt_type, **kwargs):
+        asked.append(list(tgt))
+        return {"jid": find_jid, "minions": []}
+
+    def get_returns_no_block(tag, match_type=None):
+        if find_jid in tag:
+            return find_job_returns()
+        return job_returns()
+
+    local_client.returns_for_job = MagicMock(return_value=True)
+    local_client.get_returns_no_block = get_returns_no_block
+    local_client.gather_job_info = gather_job_info
+    local_client.event = MagicMock()
+    return local_client
+
+
+def test_get_iter_returns_waits_for_running_minion_behind_syndic(master_opts):
+    """
+    A minion behind a syndic has no key on the master of masters. It still has
+    to be asked whether the job is running once the timeout is reached, or its
+    return is given up on while the job runs.
+    """
+    master_opts["order_masters"] = True
+    master_opts["syndic_wait"] = 0
+    jid = "20260101000000000003"
+    asked = []
+    with _find_job_client(
+        master_opts, jid, "20260101000000000004", asked
+    ) as local_client:
+        out = list(
+            local_client.get_iter_returns(
+                jid, {"behind-syndic"}, timeout=0, gather_job_timeout=0
+            )
+        )
+    assert asked == [["behind-syndic"]]
+    assert out == [{"behind-syndic": {"ret": True, "jid": jid}}]
+
+
+def test_get_iter_returns_gives_up_on_dead_minion_behind_syndic(master_opts):
+    """
+    A minion behind a syndic which does not answer is asked while another
+    minion still runs the job and then reported as not returned, as a minion
+    of this master is.
+    """
+    master_opts["order_masters"] = True
+    master_opts["syndic_wait"] = 0
+    jid = "20260101000000000009"
+    asked = []
+    with _find_job_client(
+        master_opts, jid, "20260101000000000010", asked, dead=("dead",)
+    ) as local_client:
+        out = list(
+            local_client.get_iter_returns(
+                jid,
+                {"behind-syndic", "dead"},
+                timeout=0,
+                gather_job_timeout=0,
+                expect_minions=True,
+            )
+        )
+    assert [sorted(tgt) for tgt in asked] == [["behind-syndic", "dead"], ["dead"]]
+    assert out == [
+        {"behind-syndic": {"ret": True, "jid": jid}},
+        {"dead": {"failed": True}},
+    ]
+
+
+def test_get_iter_returns_find_job_skips_resources_with_order_masters(master_opts):
+    """
+    A resource id is not a minion, also on a master of masters.
+    """
+    master_opts["order_masters"] = True
+    master_opts["syndic_wait"] = 0
+    jid = "20260101000000000005"
+    asked = []
+    registry = MagicMock()
+    registry.resolve_bare_resource_id = lambda rid: (
+        [("dummy", rid)] if rid == "m1-dummy1" else []
+    )
+    with patch("salt.utils.resource_registry.get_registry", return_value=registry):
+        with _find_job_client(
+            master_opts, jid, "20260101000000000006", asked
+        ) as local_client:
+            list(
+                local_client.get_iter_returns(
+                    jid,
+                    {"behind-syndic", "m1-dummy1"},
+                    timeout=0,
+                    gather_job_timeout=0,
+                )
+            )
+    assert asked == [["behind-syndic"]]
+
+
+def test_get_iter_returns_find_job_only_for_accepted_without_order_masters(
+    master_opts,
+):
+    """
+    Without ``order_masters`` an id which has no key cannot be a minion.
+    """
+    jid = "20260101000000000007"
+    asked = []
+    with _find_job_client(
+        master_opts, jid, "20260101000000000008", asked
+    ) as local_client:
+        out = list(
+            local_client.get_iter_returns(
+                jid, {"no-key"}, timeout=0, gather_job_timeout=0
+            )
+        )
+    assert asked == []
+    assert out == []
+
+
 def test_job_result_return_failure(master_opts):
     """
     We are _not_ getting a job return, because the jid is different. Instead we should

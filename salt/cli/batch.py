@@ -55,6 +55,10 @@ class Batch:
         self.pub_kwargs = eauth if eauth else {}
         self.quiet = quiet
         self.options = _parser
+        # What arrived after its minion had been yielded as not returned: the
+        # returns by minion ID, and the highest retcode among them.
+        self.late_returns = {}
+        self.late_retcode = 0
         # Passing listen True to local client will prevent it from purging
         # cached events while iterating over the batches.
         self.local = salt.client.get_local_client(opts["conf_file"], listen=True)
@@ -150,6 +154,11 @@ class Batch:
         when ``raw=True``).  Minion returns carrying ``failed: True``
         (and ``failhard`` halt events) are recorded internally but not
         yielded, preserving the pre-Phase-2 yield shape.
+
+        A minion is yielded once. One which has not returned when the
+        iterator of its sub-batch ends is yielded with an empty return. If
+        its return arrives later it is displayed and kept in
+        ``late_returns`` and ``late_retcode``, not yielded.
         """
         self.minions, self.ping_gen, self.down_minions = self.gather_minions()
 
@@ -200,6 +209,17 @@ class Batch:
 
         iters = []
         minion_tracker = {}  # iter -> {"minions": [...], "active": bool}
+        # Every sub-batch is published under ``batch_jid``, so all iterators
+        # read the same events and any of them may consume the return another
+        # one is waiting for. Sharing ``found`` lets the dispatching iterator
+        # see that the minion is finished. The lists naming the minions a
+        # master or a syndic expects are mixed up the same way, so each
+        # iterator is told its sub-batch instead of learning it from them.
+        found = set()
+        # IDs already yielded, with their return or as not returned.
+        reported = set()
+        # The ones yielded as not returned, whose return may still arrive.
+        not_returned = set()
         # We retain the raw return objects (event envelopes in raw mode,
         # minion-return dicts otherwise) separately from the normalized
         # data fed to the state machine so display_output and the yield
@@ -259,6 +279,8 @@ class Batch:
                         verbose=show_verbose,
                         gather_job_timeout=self.opts["gather_job_timeout"],
                         jid=batch_jid,
+                        found=found,
+                        sent_to=list(action.publish),
                         **self.eauth,
                     )
                     iters.append(new_iter)
@@ -269,9 +291,25 @@ class Batch:
 
                 halted_mid_yield = False
                 for minion_id, data in new_returns.items():
+                    if minion_id in reported:
+                        # A return arriving after the minion was reported as
+                        # not returned is not yielded, as callers count what
+                        # is yielded.
+                        if minion_id in not_returned and data.get("failed") is not True:
+                            not_returned.discard(minion_id)
+                            self.late_returns[minion_id] = data.get("ret")
+                            self.late_retcode = max(
+                                self.late_retcode,
+                                salt.utils.batch_state._collapse_retcode(data),
+                            )
+                            output.on_minion_return(
+                                minion_id, raw_by_minion.get(minion_id, data)
+                            )
+                        continue
                     if data.get("failed") is True:
                         output.on_minion_failed(minion_id)
                     else:
+                        reported.add(minion_id)
                         retcode = salt.utils.batch_state._collapse_retcode(data)
                         if raw_mode:
                             yield raw_by_minion.get(minion_id, data), retcode
@@ -291,10 +329,12 @@ class Batch:
                     break
 
                 for minion_id in timed_out:
-                    envelope = raw_by_minion.get(minion_id)
-                    if raw_mode and envelope is not None:
-                        yield envelope, 0
-                    elif raw_mode:
+                    # A later iterator may have read the return in this pass.
+                    if minion_id in reported:
+                        continue
+                    reported.add(minion_id)
+                    not_returned.add(minion_id)
+                    if raw_mode:
                         yield {"data": {"id": minion_id, "return": {}, "retcode": 0}}, 0
                     else:
                         yield {minion_id: {}}, 0
@@ -397,14 +437,7 @@ class Batch:
                             "retcode": part["data"].get("retcode", 0),
                             "failed": part["data"].get("failed", False),
                         }
-                        if minion_id in minion_tracker[queue]["minions"]:
-                            minion_tracker[queue]["minions"].remove(minion_id)
-                        else:
-                            if not self.quiet:
-                                salt.utils.stringutils.print_cli(
-                                    "minion {} was already deleted from tracker,"
-                                    " probably a duplicate key".format(minion_id)
-                                )
+                        self._untrack(minion_id, minion_tracker)
                     else:
                         if "error" in part:
                             log.debug(
@@ -421,21 +454,27 @@ class Batch:
                                 continue
                             raw_by_minion[minion_id] = copy.copy(mret)
                             new_returns[minion_id] = mret
-                            if minion_id in minion_tracker[queue]["minions"]:
-                                minion_tracker[queue]["minions"].remove(minion_id)
-                            else:
-                                if not self.quiet:
-                                    salt.utils.stringutils.print_cli(
-                                        "minion {} was already deleted from tracker,"
-                                        " probably a duplicate key".format(minion_id)
-                                    )
+                            self._untrack(minion_id, minion_tracker)
             except StopIteration:
                 if queue in minion_tracker:
                     minion_tracker[queue]["active"] = False
-                    for minion_id in minion_tracker[queue]["minions"]:
-                        if minion_id not in new_returns:
-                            timed_out.append(minion_id)
+                    timed_out.extend(minion_tracker[queue]["minions"])
         return new_returns, timed_out
+
+    def _untrack(self, minion_id, minion_tracker):
+        """
+        Stop tracking a returned minion. The sub-batch which dispatched it is
+        not necessarily the one whose iterator delivered the return.
+        """
+        for tracker in minion_tracker.values():
+            if minion_id in tracker["minions"]:
+                tracker["minions"].remove(minion_id)
+                return
+        if not self.quiet:
+            salt.utils.stringutils.print_cli(
+                "minion {} was already deleted from tracker,"
+                " probably a duplicate key".format(minion_id)
+            )
 
     def _discover_late_minions(self, state):
         """
