@@ -583,3 +583,32 @@ class TestStatusMaster:
             config_publish_port=None,
         )
         assert port == 4505
+
+    def test_master_event_includes_master_port(self):
+        """
+        Master connection events include the port so that same-host
+        multi-port masters can be told apart.
+        """
+        event = MagicMock()
+        event.__enter__ = MagicMock(return_value=event)
+        event.__exit__ = MagicMock(return_value=False)
+        with patch.dict(
+            status.__opts__,
+            {"master_port": 4516, "_auth_publish_port": 4505},
+            clear=True,
+        ), patch.dict(
+            status.__salt__, {"config.get": MagicMock(return_value=4505)}
+        ), patch(
+            "salt.utils.network.host_to_ips", MagicMock(return_value=["10.0.0.1"])
+        ), patch(
+            "salt.utils.network.remote_port_tcp",
+            MagicMock(return_value=["10.0.0.99"]),
+        ), patch(
+            "salt.utils.event.get_event", return_value=event
+        ):
+            status.master(master="10.0.0.1", connected=True)
+
+        event.fire_event.assert_called_once_with(
+            {"master": "10.0.0.1", "master_port": 4516},
+            "__master_disconnected",
+        )

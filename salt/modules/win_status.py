@@ -242,7 +242,7 @@ def vmstats():
     """
     # Setup the SPI Structure
     spi = SYSTEM_PERFORMANCE_INFORMATION()
-    retlen = ctypes.c_ulong()
+    retlen = ctypes.c_ulong()  # pylint: disable=no-value-for-parameter
 
     # 2 means to query System Performance Information and return it in a
     # SYSTEM_PERFORMANCE_INFORMATION Structure
@@ -594,13 +594,17 @@ def master(master=None, connected=True):
         with salt.utils.event.get_event(
             "minion", opts=__opts__, listen=False
         ) as event_bus:
+            event_data = {
+                "master": master,
+                "master_port": int(__opts__.get("master_port", 4506)),
+            }
             if master_connection_status:
                 event_bus.fire_event(
-                    {"master": master}, salt.minion.master_event(type="connected")
+                    event_data, salt.minion.master_event(type="connected")
                 )
             else:
                 event_bus.fire_event(
-                    {"master": master}, salt.minion.master_event(type="disconnected")
+                    event_data, salt.minion.master_event(type="disconnected")
                 )
 
     return master_connection_status

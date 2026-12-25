@@ -1437,6 +1437,83 @@ async def test_spawn_minions_schedule_leader(minion_opts):
     assert created_opts[1]["schedule_leader"] is False
 
 
+@pytest.mark.parametrize(
+    "masters,expected",
+    [
+        (["10.0.0.1:4506", "10.0.0.1:4516"], {"10.0.0.1"}),
+        (["10.0.0.1:4506", "10.0.0.1:4506"], set()),
+        (["10.0.0.1:4506", "10.0.0.2:4506"], set()),
+    ],
+)
+async def test_spawn_minions_ambiguous_master_hosts(minion_opts, masters, expected):
+    """
+    Tests that _spawn_minions only flags hosts that appear with multiple ports.
+    """
+    minion_opts["master"] = masters
+    created_minions = []
+
+    def _create_minion_object(opts, *args, **kwargs):
+        minion = MagicMock(name="minion")
+        minion.opts = opts
+        created_minions.append(minion)
+        return minion
+
+    async def _connect_minion(minion):
+        return None
+
+    mm = salt.minion.MinionManager(minion_opts)
+    try:
+        with patch.object(
+            mm, "_create_minion_object", _create_minion_object
+        ), patch.object(mm, "_connect_minion", _connect_minion):
+            mm._spawn_minions()
+            await asyncio.sleep(0)
+    finally:
+        mm.io_loop = MagicMock()
+        mm.destroy()
+
+    assert len(created_minions) == len(masters)
+    for minion in created_minions:
+        assert minion._ambiguous_master_hosts == frozenset(expected)
+
+
+class TestMatchesMasterEvent:
+    """
+    Tests for ``Minion._matches_master_event``.
+    """
+
+    @staticmethod
+    def _minion(master="10.0.0.1", master_port=4506, ambiguous=()):
+        minion = salt.minion.Minion.__new__(salt.minion.Minion)
+        minion.opts = {"master": master, "master_port": master_port}
+        minion._ambiguous_master_hosts = frozenset(ambiguous)
+        return minion
+
+    def test_matches_host_and_port(self):
+        minion = self._minion(ambiguous={"10.0.0.1"})
+        assert minion._matches_master_event({"master": "10.0.0.1", "master_port": 4506})
+
+    def test_ignores_other_port_on_same_host(self):
+        minion = self._minion(ambiguous={"10.0.0.1"})
+        assert not minion._matches_master_event(
+            {"master": "10.0.0.1", "master_port": 4516}
+        )
+
+    def test_ignores_other_host(self):
+        minion = self._minion(ambiguous={"10.0.0.1"})
+        assert not minion._matches_master_event(
+            {"master": "10.0.0.2", "master_port": 4506}
+        )
+
+    def test_ignores_legacy_event_for_ambiguous_host(self):
+        minion = self._minion(ambiguous={"10.0.0.1"})
+        assert not minion._matches_master_event({"master": "10.0.0.1"})
+
+    def test_accepts_legacy_event_for_unambiguous_host(self):
+        minion = self._minion()
+        assert minion._matches_master_event({"master": "10.0.0.1"})
+
+
 def test_minion_module_refresh(minion_opts):
     """
     Tests that the 'module_refresh' just return in case there is no 'schedule'

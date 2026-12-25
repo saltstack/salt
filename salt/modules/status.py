@@ -1731,13 +1731,15 @@ def master(master=None, connected=True):
     # Connection to master is not as expected
     if master_connection_status is not connected:
         with salt.utils.event.get_event("minion", opts=__opts__, listen=False) as event:
+            event_data = {
+                "master": master,
+                "master_port": int(__opts__.get("master_port", 4506)),
+            }
             if master_connection_status:
-                event.fire_event(
-                    {"master": master}, salt.minion.master_event(type="connected")
-                )
+                event.fire_event(event_data, salt.minion.master_event(type="connected"))
             else:
                 event.fire_event(
-                    {"master": master}, salt.minion.master_event(type="disconnected")
+                    event_data, salt.minion.master_event(type="disconnected")
                 )
 
     return master_connection_status
