@@ -78,10 +78,17 @@ def test_yamlordereddictloader_loader_inheritance():
     """
     Verify the inheritance chain showing why Loader is unsafe.
     """
-    # yamlordereddictloader.Loader extends yaml.Loader (UNSAFE)
+    # Compare with the constructor instead of yaml.Loader.
+    # salt/utils/yamlloader_old.py, which the YAML renderer imports, rebinds
+    # yaml.Loader to yaml.CLoader, so yaml.Loader may not be the class
+    # yamlordereddictloader.Loader was derived from. The pure Python Loader and
+    # CLoader both use the unsafe constructor.
     assert issubclass(
-        yamlordereddictloader.Loader, yaml.Loader
-    ), "yamlordereddictloader.Loader should extend yaml.Loader (unsafe)"
+        yamlordereddictloader.Loader, yaml.constructor.UnsafeConstructor
+    ), "yamlordereddictloader.Loader should use the unsafe constructor"
+    assert not issubclass(
+        yamlordereddictloader.SafeLoader, yaml.constructor.UnsafeConstructor
+    ), "yamlordereddictloader.SafeLoader should not use the unsafe constructor"
 
     # yamlordereddictloader.SafeLoader extends yaml.SafeLoader (SAFE)
     assert issubclass(
@@ -119,10 +126,15 @@ TableTest:
     )
 
 
-def test_compare_unsafe_vs_safe_loader():
+def test_compare_unsafe_vs_safe_loader(monkeypatch):
     """
     Direct comparison showing the difference between unsafe and safe loaders.
     """
+    # yamlordereddictloader.Loader.__init__ calls yaml.Loader.__init__, which
+    # fails when yaml.Loader was rebound to yaml.CLoader (see above) after
+    # yamlordereddictloader was imported.
+    monkeypatch.setattr(yaml, "Loader", yamlordereddictloader.Loader.__base__)
+
     # Safe YAML that should work with both loaders
     safe_yaml = """
 config:
