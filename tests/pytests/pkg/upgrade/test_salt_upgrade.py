@@ -271,12 +271,15 @@ def _get_installed_salt_packages():
 
 def test_salt_sysv_service_files(install_salt):
     """
-    Test that init.d service scripts are present in Debian and RPM packages.
+    Assert the per-packaging-family invariant for init.d service scripts.
 
-    Both Debian and RPM packages now ship init.d scripts under /etc/init.d/
-    in addition to their systemd units. This test inspects the package
-    payload (via dpkg -c or rpm -ql -p) to confirm the expected scripts
-    are present.
+    - Debian/Ubuntu packages ship init.d scripts under ``/etc/init.d/`` as
+      added by #67765 (non-systemd Devuan support).
+    - RPM packages do NOT ship init.d scripts: they were briefly included
+      by #67908 but caused a cpio directory-vs-symlink collision against
+      the distro's ``/etc/init.d`` owner (``initscripts`` on Photon,
+      ``chkconfig`` on the RHEL family) in fresh-rootfs image builds, so
+      they were dropped (see #71193).
     """
     if not install_salt.upgrade:
         pytest.skip("Not testing an upgrade, do not run")
@@ -287,6 +290,7 @@ def test_salt_sysv_service_files(install_salt):
     if not (salt.utils.path.which("dpkg") or salt.utils.path.which("rpm")):
         pytest.skip("Not testing on a Debian or RedHat family platform, do not run")
 
+    is_deb = bool(salt.utils.path.which("dpkg"))
     test_pkgs = install_salt.pkgs
     for test_pkg_name in test_pkgs:
         test_pkg_basename = os.path.basename(test_pkg_name)
@@ -294,33 +298,37 @@ def test_salt_sysv_service_files(install_salt):
         # Redhat name typically salt-minion-300xxxxxx
         test_pkg_basename_dash_underscore = test_pkg_basename.split("300")[0]
         test_pkg_basename_adj = test_pkg_basename_dash_underscore[:-1]
-        if test_pkg_basename_adj in (
+        if test_pkg_basename_adj not in (
             "salt-minion",
             "salt-master",
             "salt-syndic",
             "salt-api",
         ):
-            test_initd_name = f"/etc/init.d/{test_pkg_basename_adj}"
-            if salt.utils.path.which("dpkg"):
-                proc = subprocess.run(
-                    ["dpkg", "-c", f"{test_pkg_name}"],
-                    capture_output=True,
-                    check=True,
-                )
-            else:
-                proc = subprocess.run(
-                    ["rpm", "-q", "-l", "-p", f"{test_pkg_name}"],
-                    capture_output=True,
-                    check=True,
-                )
-            found_line = False
-            for line in proc.stdout.decode().splitlines():
-                # If test_initd_name not present we should fail.
-                if test_initd_name in line:
-                    found_line = True
-                    break
-
-            assert found_line, f"{test_initd_name} not found in {test_pkg_basename}"
+            continue
+        test_initd_name = f"/etc/init.d/{test_pkg_basename_adj}"
+        if is_deb:
+            proc = subprocess.run(
+                ["dpkg", "-c", f"{test_pkg_name}"],
+                capture_output=True,
+                check=True,
+            )
+        else:
+            proc = subprocess.run(
+                ["rpm", "-q", "-l", "-p", f"{test_pkg_name}"],
+                capture_output=True,
+                check=True,
+            )
+        found_line = any(
+            test_initd_name in line for line in proc.stdout.decode().splitlines()
+        )
+        if is_deb:
+            assert (
+                found_line
+            ), f"{test_initd_name} missing from {test_pkg_basename} (DEB must ship init.d scripts for #67765)"
+        else:
+            assert (
+                not found_line
+            ), f"{test_initd_name} present in {test_pkg_basename} (RPM must not ship init.d scripts; see #71193)"
 
 
 def test_salt_upgrade(
