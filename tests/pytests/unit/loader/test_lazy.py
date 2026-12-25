@@ -2,6 +2,7 @@
 Tests for salt.loader.lazy
 """
 
+import py_compile
 import sys
 import textwrap
 
@@ -36,6 +37,25 @@ def loader_dir(tmp_path):
         "mod_a.py", directory=tmp_path, contents=mod_contents
     ), pytest.helpers.temp_file("mod_b.py", directory=tmp_path, contents=mod_contents):
         yield str(tmp_path)
+
+
+def test_unlisted_optimization_level_is_skipped(tmp_path):
+    """
+    A .pyc file whose optimization level is not in ``optimization_order`` is
+    ignored instead of breaking the loader.
+    """
+    source = tmp_path / "mod_a.py"
+    source.write_text("def ping():\n    return True\n")
+    for level in (0, 1):
+        py_compile.compile(str(source), optimize=level)
+    source.unlink()
+
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], {"optimization_order": [0]})
+    assert loader["mod_a.ping"]() is True
+    assert ".opt-1" not in loader.file_mapping["mod_a"][0]
+
+    loader = salt.loader.lazy.LazyLoader([str(tmp_path)], {"optimization_order": [2]})
+    assert "mod_a" not in loader.file_mapping
 
 
 def test_loaders_have_uniq_context(loader_dir):
