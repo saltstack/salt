@@ -1,5 +1,7 @@
 """
 The networking module for Windows based systems
+
+:depends: - pythonnet, which requires .NET Framework 4.7.2 or later
 """
 
 import ipaddress
@@ -26,7 +28,11 @@ def __virtual__():
     if not salt.utils.platform.is_windows():
         return False, "Module win_ip: Only available on Windows"
     if not salt.utils.win_pwsh.HAS_CLR:
-        return False, "Module win_ip: Requires pythonnet (pip install pythonnet)"
+        return (
+            False,
+            "Module win_ip: Requires pythonnet (pip install pythonnet) and .NET "
+            "Framework 4.7.2 or later",
+        )
     if not salt.utils.win_pwsh.HAS_PWSH_SDK:
         return (
             False,

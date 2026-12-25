@@ -13,8 +13,10 @@ try:
     import clr
 
     HAS_CLR = True
-except ImportError:
-    log.debug("could not import clr, pythonnet is not available")
+except (ImportError, RuntimeError) as exc:
+    # pythonnet raises a RuntimeError if it can't load the .NET runtime. It needs
+    # .NET Framework 4.7.2, which Windows Server 2016 doesn't have by default.
+    log.debug("could not import clr, pythonnet is not available: %s", exc)
 
 HAS_PWSH_SDK = False
 try:
