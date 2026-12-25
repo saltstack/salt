@@ -5557,6 +5557,17 @@ The maximum number of retries for a syndic return attempt to the Master of Maste
 If multiple Master of Masters listed, it will attempt this number of retries for
 each master in the list.
 
+A failed attempt is counted when the syndic next has returns to send. Once this
+many attempts to one Master of Masters have failed, without a successful return
+to any of them in between, the syndic drops the failed returns and the ones it
+was about to send. With several Masters of Masters, these can include returns
+meant for another one. With the default :conf_minion:`return_retry_tries`,
+:conf_minion:`return_retry_timer` and :conf_minion:`return_retry_timer_max`, an
+attempt which gets no answer takes 15 to 30 seconds.
+
+The option is read from the master configuration file of the syndic node. A
+value in the minion configuration file of that node takes precedence.
+
 .. code-block:: yaml
 
     syndic_retries: 4
