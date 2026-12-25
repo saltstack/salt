@@ -1,5 +1,6 @@
 """
-Unit tests for the win_task execution module's edit_task validation logic.
+Unit tests for the win_task execution module's edit_task validation logic and
+for the logon type it picks for the user a task runs as.
 
 These tests mock the win32com Task Definition object so the validation
 logic in :func:`salt.modules.win_task.edit_task` can be exercised on any
@@ -65,3 +66,60 @@ def test_edit_task_restart_count_rejects_invalid(task_definition, restart_count)
         )
 
     assert result == '"restart_count" must be a value between 1 and 999'
+
+
+@pytest.fixture
+def task_folder():
+    """
+    A MagicMock standing in for the win32com Task Folder tasks are saved to.
+    """
+    with patch.object(win_task.salt.utils.winapi, "Com", MagicMock()), patch.object(
+        win_task, "win32com", MagicMock(), create=True
+    ) as win32com, patch.object(
+        win_task, "list_tasks", MagicMock(side_effect=[[], ["dummy"]])
+    ):
+        yield win32com.client.Dispatch.return_value.GetFolder.return_value
+
+
+logon_types = pytest.mark.parametrize(
+    "user_name, password, logon_type",
+    [
+        ("System", None, win_task.TASK_LOGON_SERVICE_ACCOUNT),
+        ("DOMAIN\\user", None, win_task.TASK_LOGON_INTERACTIVE_TOKEN),
+        ("DOMAIN\\user", "secret", win_task.TASK_LOGON_PASSWORD),
+        ("DOMAIN\\msa-test$", None, win_task.TASK_LOGON_PASSWORD),
+    ],
+)
+
+
+@logon_types
+def test_edit_task_logon_type(task_definition, user_name, password, logon_type):
+    """
+    ``edit_task`` must set a task that runs as a managed service account to the
+    password logon type, even though such an account has no password to pass.
+
+    Regression test for https://github.com/saltstack/salt/issues/70458
+    """
+    with patch.object(win_task.salt.utils.winapi, "Com", MagicMock()):
+        win_task.edit_task(
+            name="dummy",
+            user_name=user_name,
+            password=password,
+            task_definition=task_definition,
+        )
+
+    assert task_definition.Principal.LogonType == logon_type
+
+
+@logon_types
+def test_create_task_from_xml_logon_type(task_folder, user_name, password, logon_type):
+    """
+    ``create_task_from_xml`` must pick the logon type the same way as
+    ``edit_task``.
+    """
+    result = win_task.create_task_from_xml(
+        "dummy", xml_text="<Task />", user_name=user_name, password=password
+    )
+
+    assert result is True
+    assert task_folder.RegisterTask.call_args.args[-2:] == (password, logon_type)

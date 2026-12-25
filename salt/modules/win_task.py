@@ -286,6 +286,26 @@ def _lookup_first(dictionary, key):
         return value
 
 
+def _get_logon_type(user_name, password):
+    """
+    Internal function to get the logon type for a task that runs as a user other
+    than SYSTEM.
+
+    :param str user_name: The user account under which to run the task
+
+    :param str password: The password that corresponds to the user account
+
+    :return: The logon type
+    :rtype: int
+    """
+    # The name of a managed service account ends with "$". Windows manages its
+    # password, so there is none to pass, but it still needs the password logon
+    # type
+    if password or user_name.endswith("$"):
+        return TASK_LOGON_PASSWORD
+    return TASK_LOGON_INTERACTIVE_TOKEN
+
+
 def _save_task_definition(
     name, task_folder, task_definition, user_name, password, logon_type
 ):
@@ -705,10 +725,7 @@ def create_task_from_xml(
                 user_name = "SYSTEM"
                 password = None
             else:
-                if password:
-                    logon_type = TASK_LOGON_PASSWORD
-                else:
-                    logon_type = TASK_LOGON_INTERACTIVE_TOKEN
+                logon_type = _get_logon_type(user_name, password)
         else:
             password = None
             logon_type = TASK_LOGON_NONE
@@ -886,8 +903,10 @@ def edit_task(
                 task runs. For example, if a username is passed without a
                 password the task will only run when the user is logged in. If a
                 password is passed as well the task will run whether the user is
-                logged on or not. If you pass 'System' as the username the task
-                will run as the system account (the password parameter is
+                logged on or not. A managed service account, such as
+                ``DOMAIN\account$``, does not need a password to run whether it
+                is logged on or not. If you pass 'System' as the username the
+                task will run as the system account (the password parameter is
                 ignored).
 
             Default is ``None``.
@@ -1125,10 +1144,7 @@ def edit_task(
                 password = None
             else:
                 task_definition.Principal.Id = user_name
-                if password:
-                    logon_type = TASK_LOGON_PASSWORD
-                else:
-                    logon_type = TASK_LOGON_INTERACTIVE_TOKEN
+                logon_type = _get_logon_type(user_name, password)
 
             task_definition.Principal.UserID = user_name
             task_definition.Principal.DisplayName = user_name
