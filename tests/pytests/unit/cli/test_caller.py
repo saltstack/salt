@@ -4,6 +4,7 @@ import salt.cli.caller
 from tests.support.mock import AsyncMock, MagicMock, patch
 
 
+@pytest.mark.no_blocking(reason="Starts a real SMinion, which generates its keys")
 def test_pending_key_prints_message_and_exits_2_70705(minion_opts, capsys):
     """
     A pending minion key is reported once, with exit code 2, also when
