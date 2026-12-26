@@ -1,0 +1,333 @@
+"""
+Integration tests for mtime-keyed live reload of ``gitfs`` and
+``git_pillar`` config (``salt.utils.config_refresh``).
+
+A real salt-master is booted with an empty ``gitfs_remotes`` /
+``ext_pillar: - git: []`` baseline so the backends load at startup.
+The tests then modify an ``include``'d config file at runtime and
+assert the master picks the new remotes up without being restarted.
+
+These tests exercise the full code path that the per-process
+``_LAST_OPTS`` guard in :mod:`salt.fileserver.gitfs` and the
+``clear_old_remotes`` call in :mod:`salt.pillar.git_pillar` protect;
+unit tests in ``tests/pytests/unit/utils/test_config_refresh.py``
+cover the helper module in isolation.
+"""
+
+import os
+import shutil
+import subprocess
+import time
+
+import pytest
+from saltfactories.utils import random_string
+
+pytestmark = [
+    pytest.mark.slow_test,
+    pytest.mark.skipif(shutil.which("git") is None, reason="git CLI not installed"),
+]
+
+
+# -- fixtures --------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def include_dir(tmp_path_factory):
+    """Directory the master's ``include:`` glob points at.
+
+    The engine writes its snippet file here. Tests also write there
+    directly to simulate changes landing on disk.
+    """
+    path = tmp_path_factory.mktemp("gitconfig.d")
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _make_bare_repo(repo_root, files):
+    """Create a bare git repo at ``repo_root/repo.git`` with ``files``
+    committed to its ``master`` branch, returning a ``file://`` URL.
+
+    An empty bare repo has no branch references, so ``git clone`` into
+    it fails; the working-dir-first-then-clone-bare order sidesteps that.
+    """
+    work = repo_root / "work"
+    bare = repo_root / "repo.git"
+    env = os.environ | {
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(
+        ["git", "init", "--initial-branch=master", str(work)],
+        check=True,
+        env=env,
+        capture_output=True,
+    )
+    for name, contents in files.items():
+        (work / name).write_text(contents)
+        subprocess.run(
+            ["git", "add", name], check=True, cwd=work, env=env, capture_output=True
+        )
+    subprocess.run(
+        ["git", "commit", "-m", "initial"],
+        check=True,
+        cwd=work,
+        env=env,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "clone", "--bare", str(work), str(bare)],
+        check=True,
+        env=env,
+        capture_output=True,
+    )
+    return f"file://{bare}"
+
+
+@pytest.fixture(scope="module")
+def bare_repo_a(tmp_path_factory):
+    """Bare repo whose master branch has a single ``foo.sls``."""
+    repo_root = tmp_path_factory.mktemp("repo-a")
+    yield _make_bare_repo(repo_root, {"foo.sls": "foo_from_repo_a:\n  test.nop\n"})
+    shutil.rmtree(repo_root, ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def bare_repo_b(tmp_path_factory):
+    """A second bare repo with a different file so tests can detect which
+    repo is being served without asserting on commit hashes."""
+    repo_root = tmp_path_factory.mktemp("repo-b")
+    yield _make_bare_repo(repo_root, {"bar.sls": "bar_from_repo_b:\n  test.nop\n"})
+    shutil.rmtree(repo_root, ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def pillar_repo(tmp_path_factory):
+    """Bare repo whose master branch carries a top.sls + payload pillar
+    file at the repo root (``root:`` left unset in the include snippet)."""
+    repo_root = tmp_path_factory.mktemp("repo-pillar")
+    yield _make_bare_repo(
+        repo_root,
+        {
+            "top.sls": "base:\n  '*':\n    - payload\n",
+            "payload.sls": "live_reload_pillar_key: ok\n",
+        },
+    )
+    shutil.rmtree(repo_root, ignore_errors=True)
+
+
+def _wait_for(predicate, timeout=20, interval=0.5):
+    """Poll ``predicate`` until it returns truthy or ``timeout`` elapses."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval)
+    return predicate()
+
+
+def _write_snippet(include_dir, body):
+    """Atomically replace the include snippet so the mtime cache sees a change.
+
+    ``functools.lru_cache`` keys include the mtime tuple; writing via
+    tempfile + rename guarantees the new mtime is observable to callers
+    stat'ing right after this returns.
+    """
+    target = include_dir / "zz-live-reload.conf"
+    tmp = include_dir / f".zz-live-reload.{os.getpid()}.conf"
+    tmp.write_text(body)
+    # Bump mtime a second forward of the current snippet so the test is robust
+    # against sub-second mtime granularity on filesystems that round down.
+    if target.exists():
+        later = target.stat().st_mtime + 1
+        os.utime(tmp, (later, later))
+    tmp.replace(target)
+
+
+@pytest.fixture(scope="module")
+def master(salt_factories, include_dir, tmp_path_factory):
+    """A real salt-master with the gitfs and git_pillar backends loaded but
+    no remotes configured — the tests add remotes by writing to the include
+    file and assert the master picks them up live."""
+    cache = tmp_path_factory.mktemp("master-cache")
+    overrides = {
+        "fileserver_backend": ["roots", "gitfs"],
+        "gitfs_provider": "gitcli",
+        "gitfs_remotes": [],
+        "git_pillar_provider": "gitcli",
+        "ext_pillar": [{"git": []}],
+        "include": [str(include_dir / "*.conf")],
+        "cachedir": str(cache),
+    }
+    factory = salt_factories.salt_master_daemon(
+        random_string("live-reload-master-"),
+        overrides=overrides,
+    )
+    with factory.started():
+        yield factory
+
+
+# -- gitfs tests -----------------------------------------------------------
+
+
+def _file_list(run, saltenv="base"):
+    """Trigger a gitfs refresh and return the current file list.
+
+    ``fileserver.update`` is what drives the gitfs backend's
+    ``clear_old_remotes`` + fetch, which is the code path the live-reload
+    patch gates. ``file_list`` then returns whatever's on disk against the
+    current opts.
+    """
+    run.run("fileserver.update", "backend=gitfs")
+    result = run.run("fileserver.file_list", "backend=gitfs", f"saltenv={saltenv}")
+    return result.data or []
+
+
+def _envs(run):
+    run.run("fileserver.update", "backend=gitfs")
+    return run.run("fileserver.envs", "backend=gitfs").data or []
+
+
+def test_add_gitfs_remote_live(master, include_dir, bare_repo_a):
+    """New ``gitfs_remotes`` entry becomes visible to ``file_list`` without
+    a master restart.
+
+    The ``_gitfs()`` fast-path (empty remotes) gets swapped for a fresh
+    GitFS instance on the first call after the mtime bumps; this is the
+    primary thing to verify.
+    """
+    start_pid = master.pid
+    _write_snippet(
+        include_dir,
+        f"gitfs_remotes:\n  - {bare_repo_a}\n",
+    )
+    run = master.salt_run_cli()
+    found = _wait_for(lambda: "foo.sls" in _file_list(run))
+    assert found, "foo.sls not served after remote added"
+    assert master.pid == start_pid, "master was restarted"
+
+
+def test_remove_gitfs_remote_live(master, include_dir, bare_repo_a):
+    """Removing the remote from the include file drops it live.
+
+    Also asserts ``clear_old_remotes`` sweeps the hash dir on disk.
+    """
+    start_pid = master.pid
+    _write_snippet(include_dir, f"gitfs_remotes:\n  - {bare_repo_a}\n")
+    run = master.salt_run_cli()
+    _wait_for(lambda: "foo.sls" in _file_list(run))
+
+    _write_snippet(include_dir, "gitfs_remotes: []\n")
+    gone = _wait_for(lambda: "foo.sls" not in _file_list(run))
+    assert gone, "foo.sls still served after remote removed"
+    assert master.pid == start_pid, "master was restarted"
+
+    # Hash dirs on disk should also be swept by GitFS.update's clear_old_remotes
+    gitfs_cache = os.path.join(master.config["cachedir"], "gitfs")
+    if os.path.isdir(gitfs_cache):
+        hash_dirs = [e for e in os.listdir(gitfs_cache) if e.endswith("=")]
+        assert hash_dirs == [], f"orphan gitfs hash dirs survived: {hash_dirs}"
+
+
+def test_custom_saltenv_live(master, include_dir, bare_repo_a):
+    """A remote with per-remote ``saltenv`` mapping exposes its ref under
+    the mapped env, not under the branch name.
+
+    The engine emits ``saltenv: [{<env>: [{ref: <branch>}]}]`` for sources
+    that pick a non-``base`` saltenv. This test verifies the live-reload
+    path handles that format (and that ``fileserver.envs`` lists the new
+    env, not the raw branch).
+    """
+    start_pid = master.pid
+    _write_snippet(
+        include_dir,
+        f"gitfs_remotes:\n"
+        f"  - {bare_repo_a}:\n"
+        f"    - saltenv:\n"
+        f"      - prod:\n"
+        f"        - ref: master\n",
+    )
+    run = master.salt_run_cli()
+    # files served under `prod` saltenv (not base), and `prod` shows up in envs
+    appeared = _wait_for(
+        lambda: "prod" in _envs(run) and "foo.sls" in _file_list(run, saltenv="prod")
+    )
+    assert appeared, "saltenv=prod did not expose foo.sls after remote added"
+    # ``base`` should NOT contain foo.sls since the mapping diverts it to prod
+    assert "foo.sls" not in _file_list(run, saltenv="base")
+    assert master.pid == start_pid, "master was restarted"
+
+
+def test_change_gitfs_url_live(master, include_dir, bare_repo_a, bare_repo_b):
+    """Changing the URL swaps the hash dir: old gets swept, new gets cloned."""
+    start_pid = master.pid
+    _write_snippet(include_dir, f"gitfs_remotes:\n  - {bare_repo_a}\n")
+    run = master.salt_run_cli()
+    _wait_for(lambda: "foo.sls" in _file_list(run))
+
+    _write_snippet(include_dir, f"gitfs_remotes:\n  - {bare_repo_b}\n")
+    swapped = _wait_for(
+        lambda: "bar.sls" in _file_list(run) and "foo.sls" not in _file_list(run)
+    )
+    assert swapped, "URL change did not switch the served files"
+    assert master.pid == start_pid, "master was restarted"
+
+
+# -- git_pillar tests ------------------------------------------------------
+
+
+def test_add_git_pillar_remote_live(master, include_dir, pillar_repo):
+    """``ext_pillar: - git: ...`` added via include is served without restart."""
+    start_pid = master.pid
+    _write_snippet(
+        include_dir,
+        f"ext_pillar:\n  - git:\n    - master {pillar_repo}\n",
+    )
+    run = master.salt_run_cli()
+
+    def _compile():
+        # Use the pillar runner — it drives ext_pillar, which goes through
+        # the patched ``git_pillar.ext_pillar`` entry point.
+        return run.run("pillar.show_pillar").data or {}
+
+    result = _wait_for(
+        lambda: _compile().get("live_reload_pillar_key") == "ok",
+        timeout=30,
+    )
+    assert result, "git_pillar not served after remote added"
+    assert master.pid == start_pid, "master was restarted"
+
+
+def test_remove_git_pillar_remote_live(master, include_dir, pillar_repo):
+    """Removing the git_pillar remote clears the pillar + sweeps the clone.
+
+    ``clear_old_remotes`` runs on every ext_pillar invocation now (part of
+    the patch), so this test verifies the sweep as well as the opt refresh.
+    """
+    start_pid = master.pid
+    _write_snippet(
+        include_dir,
+        f"ext_pillar:\n  - git:\n    - master {pillar_repo}\n",
+    )
+    run = master.salt_run_cli()
+    _wait_for(
+        lambda: (run.run("pillar.show_pillar").data or {}).get("live_reload_pillar_key")
+        == "ok",
+        timeout=30,
+    )
+
+    _write_snippet(include_dir, "ext_pillar:\n  - git: []\n")
+    gone = _wait_for(
+        lambda: "live_reload_pillar_key"
+        not in (run.run("pillar.show_pillar").data or {}),
+        timeout=30,
+    )
+    assert gone, "pillar key still served after git_pillar remote removed"
+    assert master.pid == start_pid, "master was restarted"
+
+    git_pillar_cache = os.path.join(master.config["cachedir"], "git_pillar")
+    if os.path.isdir(git_pillar_cache):
+        hash_dirs = [e for e in os.listdir(git_pillar_cache) if e.endswith("=")]
+        assert hash_dirs == [], f"orphan git_pillar hash dirs survived: {hash_dirs}"

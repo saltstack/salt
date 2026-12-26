@@ -55,6 +55,9 @@ Walkthrough <tutorial-gitfs>`.
 
 import logging
 
+import tornado.ioloop
+
+import salt.utils.config_refresh
 import salt.utils.gitfs
 from salt.exceptions import FileserverConfigError
 
@@ -65,10 +68,32 @@ __virtualname__ = "gitfs"
 __virtual_aliases__ = ("git",)
 
 
+# Last opts this worker process used to instantiate GitFS. On the next
+# ``_gitfs()`` call the mtime-keyed config refresh runs; if the gitfs subset
+# of the master config has changed since this fingerprint was recorded, the
+# cached ``GitFS`` for the current IOLoop is dropped so the worker rebuilds
+# against the new ``gitfs_remotes``. See :mod:`salt.utils.config_refresh`.
+_LAST_OPTS = None
+
+
 def _gitfs(init_remotes=True):
+    """Return the GitFS instance for this process, rebuilt on config change.
+
+    The master config is re-read from disk whenever any of its watched files
+    has its mtime bumped (mirrors :mod:`salt.crypt`'s mtime-keyed key cache).
+    When the rebuilt opts show a different gitfs subset, the process-local
+    GitFS singleton for the current IOLoop is evicted so this call returns a
+    fresh instance with the new remotes. The fast path (nothing changed) is
+    one stat per watched file plus a hash lookup.
+    """
+    global _LAST_OPTS
+    opts = salt.utils.config_refresh.fresh_master_opts(__opts__)
+    if salt.utils.config_refresh.dynamic_subset_changed(_LAST_OPTS, opts):
+        salt.utils.gitfs.GitFS.instance_map.pop(tornado.ioloop.IOLoop.current(), None)
+        _LAST_OPTS = opts
     return salt.utils.gitfs.GitFS(
-        __opts__,
-        __opts__["gitfs_remotes"],
+        opts,
+        opts["gitfs_remotes"],
         init_remotes=init_remotes,
     )
 
