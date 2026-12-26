@@ -3620,6 +3620,115 @@ class Minion(MinionBase):
         finally:
             self._process_queue_processing_active = False
 
+    async def _drain_stale_job_queue(
+        self, disconnected_master, disconnect_wall_sec, max_age_sec=30
+    ):
+        """
+        Drop queued-job files older than ``max_age_sec`` seconds before
+        ``disconnect_wall_sec``.
+
+        Called from the ``__master_disconnected`` / ``__master_failback``
+        branch of :py:meth:`handle_event`.  On a minion running
+        ``process_count_max`` with a large resource fan-out (e.g. a
+        ``dummy`` beacon publishing one job per owned resource), a
+        master-side outage parks thousands of per-resource job
+        publications in the on-disk FIFO queue.  Those entries will
+        never produce useful returns -- the master's
+        ``gather_job_timeout`` (default 10 s) has long since fired by
+        the time the minion detects the disconnect and fires this
+        event -- but they otherwise block fresh post-reconnect jobs
+        for minutes until the FIFO drains naturally.
+
+        The filename format written by :py:meth:`_queue_job` encodes
+        the queue-write microsecond timestamp
+        (``queued_<int(time*1e6)>_<jid>.p``) so we can age-gate
+        entries without reading any pickle payload.
+
+        The ``disconnected_master`` argument is used only in the audit
+        log line.  The queue directory and lock path are derived from
+        ``self.opts`` unchanged: ``salt.utils.state._sanitize_master_id``
+        joins a list ``opts["master"]`` with commas, so failover
+        topologies share a single on-disk queue tree keyed by the
+        joined master list -- not one per individual master.
+        """
+        try:
+            queue_dir = salt.utils.state.job_queue_dir(self.opts)
+            if not os.path.exists(queue_dir):
+                return
+
+            cutoff_us = int((disconnect_wall_sec - max_age_sec) * 1_000_000)
+
+            try:
+                async with salt.utils.state.acquire_async_queue_lock(self.opts):
+                    try:
+                        entries = os.listdir(queue_dir)
+                    except OSError:
+                        return
+
+                    total_count = 0
+                    dropped_count = 0
+                    oldest_dropped_us = None
+                    for fn in entries:
+                        if not (fn.startswith("queued_") and fn.endswith(".p")):
+                            continue
+                        total_count += 1
+                        try:
+                            parts = fn.split("_")
+                            ts_us = int(parts[1])
+                        except (IndexError, ValueError):
+                            # Filename does not match the expected format;
+                            # leave it alone so the normal path can handle
+                            # (or ignore) it.
+                            continue
+                        if ts_us >= cutoff_us:
+                            continue
+                        path = os.path.join(queue_dir, fn)
+                        try:
+                            os.unlink(path)
+                        except FileNotFoundError:
+                            # Racing reader won.  Still counts as drained
+                            # from our perspective.
+                            pass
+                        except OSError as exc:
+                            log.debug(
+                                "job_queue drain: unlink failed for %s (%s)",
+                                path,
+                                exc,
+                            )
+                            continue
+                        dropped_count += 1
+                        if oldest_dropped_us is None or ts_us < oldest_dropped_us:
+                            oldest_dropped_us = ts_us
+            except (salt.exceptions.FileLockError, OSError) as exc:
+                log.warning(
+                    "job_queue drain on master disconnect: lock acquisition "
+                    "failed (%s); skipping drain for master=%s queue_dir=%s",
+                    exc,
+                    disconnected_master,
+                    queue_dir,
+                )
+                return
+
+            if oldest_dropped_us is None:
+                oldest_age_sec = 0.0
+            else:
+                oldest_age_sec = disconnect_wall_sec - (oldest_dropped_us / 1_000_000)
+
+            log.info(
+                "job_queue drain on master disconnect: master=%s dropped=%d/%d "
+                "oldest_age_sec=%.1f queue_dir=%s",
+                disconnected_master,
+                dropped_count,
+                total_count,
+                oldest_age_sec,
+                queue_dir,
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            # Never let a drain failure escape to the event handler --
+            # recovery of the control plane is strictly higher
+            # priority than collapsing the stale queue.
+            log.exception("job_queue drain on master disconnect failed")
+
     def ctx(self):
         """
         Return a single context manager for the minion's data
@@ -5596,6 +5705,15 @@ class Minion(MinionBase):
                     self.schedule.delete_job(
                         name=master_event(type="alive", master=self.opts["master"])
                     )
+
+                # Collapse the per-resource / per-beacon fan-out backlog
+                # that otherwise blocks the FIFO job queue for the full
+                # recovery window.  See ``_drain_stale_job_queue`` for the
+                # age-gate rationale; the default 30 s cut-off is 3x the
+                # master-side ``gather_job_timeout`` (10 s) so the only
+                # entries touched are those whose returns the master has
+                # already given up on.
+                await self._drain_stale_job_queue(data["master"], time.time())
 
                 log.info("Trying to tune in to next master from master-list")
 
