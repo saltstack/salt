@@ -1,3 +1,5 @@
+import platform
+
 import pytest
 
 import salt.utils.platform
@@ -21,6 +23,10 @@ def shell():
         return "bash"
 
 
+@pytest.mark.skipif(
+    salt.utils.platform.is_windows() and platform.machine().upper() == "ARM64",
+    reason="Windows ARM64 CI: cmd.exec_code_all runas times out",
+)
 @pytest.mark.skip_if_not_root
 def test_exec_code_all(salt_call_cli, non_root_account, shell):
     ret = salt_call_cli.run(

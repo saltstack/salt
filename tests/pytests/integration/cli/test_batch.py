@@ -20,6 +20,16 @@ def run_timeout():
         return 30
 
 
+def _stderr_without_known_noise(stderr):
+    """Drop known env warnings so empty-stderr asserts stay meaningful."""
+    lines = []
+    for line in (stderr or "").splitlines():
+        if "OpenSSL 3's legacy provider failed to load" in line:
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def test_batch_run(salt_cli, run_timeout, salt_sub_minion):
     """
     Tests executing a simple batch command to help catch regressions
@@ -185,7 +195,7 @@ def test_batch_retcode(salt_cli, salt_minion, salt_sub_minion, run_timeout):
     # that's an issue with dependency versions that may be due to the versions
     # installed on the test images. When those issues are sorted, this can
     # simply `not cmd.stderr`.
-    assert not cmd.stderr
+    assert not _stderr_without_known_noise(cmd.stderr)
     assert "true" in cmd.stdout
 
 
@@ -208,7 +218,7 @@ def test_multiple_modules_in_batch(salt_cli, salt_minion, salt_sub_minion, run_t
     # that's an issue with dependency versions that may be due to the versions
     # installed on the test images. When those issues are sorted, this can
     # simply `not cmd.stderr`.
-    assert not cmd.stderr
+    assert not _stderr_without_known_noise(cmd.stderr)
 
 
 def test_batch_module_stopping_failed_respond(
