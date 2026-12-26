@@ -24,17 +24,26 @@ _ERROR_MAP = {
 }
 
 
-def get_yaml_loader(argline):
+def get_yaml_loader(argline, pillar_rend=False):
     """
     Return the ordered dict yaml loader
+
+    When ``pillar_rend`` is set, the new loader is instructed to mark explicit
+    ``null`` / ``~`` scalars with a sentinel so the pillar compiler can tell
+    them apart from implicit empty ``key:`` values during merges (#33437).
+    The old yaml loader does not understand that kwarg and behaves as before.
     """
 
     def yaml_loader(*args):
         if __opts__.get("use_yamlloader_old"):
             yamlloader = yamlloader_old
-        else:
-            yamlloader = yamlloader_new
-        return yamlloader.SaltYamlSafeLoader(*args, dictclass=OrderedDict)
+            return yamlloader.SaltYamlSafeLoader(*args, dictclass=OrderedDict)
+        yamlloader = yamlloader_new
+        return yamlloader.SaltYamlSafeLoader(
+            *args,
+            dictclass=OrderedDict,
+            mark_explicit_none=pillar_rend,
+        )
 
     return yaml_loader
 
@@ -57,9 +66,13 @@ def render(yaml_data, saltenv="base", sls="", argline="", **kws):
         yamlloader = yamlloader_new
     if not isinstance(yaml_data, str):
         yaml_data = yaml_data.read()
+    pillar_rend = bool(kws.get("_pillar_rend", False))
     with warnings.catch_warnings(record=True) as warn_list:
         try:
-            data = yamlloader.load(yaml_data, Loader=get_yaml_loader(argline))
+            data = yamlloader.load(
+                yaml_data,
+                Loader=get_yaml_loader(argline, pillar_rend=pillar_rend),
+            )
         except ScannerError as exc:
             err_type = _ERROR_MAP.get(exc.problem, exc.problem)
             line_num = exc.problem_mark.line + 1
