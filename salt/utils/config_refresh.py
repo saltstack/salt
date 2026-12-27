@@ -1,45 +1,107 @@
 """
-mtime-keyed refresh of the gitfs / git_pillar subset of ``master_config``.
+mtime-keyed refresh of master config so subsystems can pick up ``opts``
+changes without restarting the master.
 
-Lets :mod:`salt.fileserver.gitfs` and :mod:`salt.pillar.git_pillar` observe
-include-file edits without a master restart. Pull-based, no watcher thread,
-no signals, no events. The fast path (nothing changed) is one ``stat`` per
-watched file plus a hash lookup.
+Mirrors the ``_get_pub_key_with_evict(path, mtime_str)`` memoize pattern
+in :mod:`salt.crypt`: callers hand in a tuple of ``(path, mtime)`` pairs
+as the cache key and get back a cached ``master_config`` load. When any
+of the watched files is modified its mtime bumps, the cache key differs,
+and the next call re-reads the config from disk.
+
+Pull-based, no watcher thread, no signals, no events. The fast path
+(nothing changed) is one ``stat`` per watched file plus a hash lookup.
 
 Scope
------
+=====
 
-This module refreshes the gitfs + git_pillar subset only. Everything else
-in ``opts`` (crypto keys, transports, cluster id, worker counts, …) is
-still loaded at process start and still requires a master restart to
-change. Those subsystems don't have a dynamic reload path.
+The helpers refresh a *subset* of opts declared by the caller. Everything
+else in ``opts`` (crypto keys, transports, cluster id, worker counts, …)
+is still loaded at process start and still requires a master restart to
+change -- those subsystems don't have a dynamic reload path.
 
-Shape
------
+:func:`fresh_master_opts` returns a **shallow copy of the caller's opts**
+with the declared subset overwritten from a freshly loaded
+``master_config``. Everything else the caller passed in -- ``conf_file``,
+``cachedir``, ``__role``, runtime overrides, command-line flags -- comes
+back untouched. This matters for callers that aren't running inside a
+master process (masterless minions, embedded libraries, test harnesses):
+they pass us their own opts and would be broken by a wholesale
+``master_config(path)`` reload.
 
-:func:`fresh_master_opts` returns a *shallow copy of the caller's opts*
-with the subset the caller declared (``keys`` + ``prefixes``) overwritten
-from a freshly loaded ``master_config``. Everything else the caller passed
-in — ``conf_file``, ``cachedir``, ``__role``, runtime overrides, command-
-line flags — comes back untouched. This matters for callers that aren't
-running inside a master process (masterless minions, embedded libraries,
-test harnesses): they pass us their own opts and would be broken by a
-wholesale ``master_config(path)`` reload.
+:func:`opts_subset_changed` is a cheap literal + prefix diff on the same
+subset, used by callers to decide whether a cached singleton needs
+invalidating.
 
-:func:`dynamic_subset_changed` is a cheap literal + prefix diff for the
-same subset, used by callers to decide whether a cached backend singleton
-needs invalidating.
+What this module intentionally does NOT do
+==========================================
 
-Typical use::
+* Signal workers. Salt master workers are forked with frozen opts; this
+  module lets each worker observe disk changes on its own hot path but
+  does not push config into other processes. Request-path subsystems
+  (fileserver backends, ext_pillar modules) check on their hot path and
+  pick changes up on the next call. Background-thread subsystems (e.g.
+  :class:`salt.master.FileserverUpdate`, :class:`salt.master.Maintenance`)
+  take the state they'll loop over at ``__init__`` and must call these
+  helpers from a tick in their own loop to see disk changes -- see
+  :meth:`salt.master.FileserverUpdate.maybe_refresh_opts` for the
+  reference implementation.
+* Solve configuration keys that aren't runtime-replaceable. Transports,
+  worker counts, cluster id, keys, bindings -- those are locked at
+  process start by design and need a real master restart.
 
-    from salt.utils.config_refresh import fresh_master_opts, dynamic_subset_changed
+Typical use (request-path subsystem)
+====================================
 
-    _GITFS_KEYS = frozenset({"fileserver_backend", "gitfs_provider", "gitfs_remotes"})
+Verbatim from :mod:`salt.fileserver.gitfs` -- a subsystem whose cached
+instance is already keyed per-IOLoop (via ``GitFS.instance_map``). The
+per-worker last-seen fingerprint is likewise keyed per-IOLoop so two
+loops in the same process do not share one scalar::
+
+    import weakref
+    import tornado.ioloop
+
+    import salt.utils.config_refresh
+    import salt.utils.gitfs
+
+    _GITFS_KEYS = frozenset({
+        "fileserver_backend", "gitfs_provider", "gitfs_remotes",
+    })
     _GITFS_PREFIXES = ("gitfs_",)
+    _LAST_OPTS = weakref.WeakKeyDictionary()  # NOT a scalar
 
     def _gitfs(init_remotes=True):
-        opts = fresh_master_opts(__opts__, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES)
-        ...
+        opts = salt.utils.config_refresh.fresh_master_opts(
+            __opts__, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES,
+        )
+        loop = tornado.ioloop.IOLoop.current()
+        if salt.utils.config_refresh.opts_subset_changed(
+            _LAST_OPTS.get(loop), opts,
+            keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES,
+        ):
+            salt.utils.gitfs.GitFS.instance_map.pop(loop, None)
+            _LAST_OPTS[loop] = opts
+        return salt.utils.gitfs.GitFS(
+            opts, opts["gitfs_remotes"], init_remotes=init_remotes,
+        )
+
+A subsystem whose cached state is already per-process (no IOLoop angle)
+can use a plain ``dict`` keyed by whatever identity it cares about. The
+anti-pattern is a bare module-level scalar ``_LAST_OPTS = None`` -- two
+IOLoops or two call-sites sharing that scalar will race, with the second
+caller seeing the first caller's already-updated fingerprint and skipping
+its own invalidation.
+
+Multi-entry subsystems
+======================
+
+If the subsystem supports multiple parallel instances (e.g. several
+``- git:`` entries under ``ext_pillar``), a "live-reload fires only when
+*my* input is empty" guard is wrong: a worker whose frozen state still
+has entries never reaches the reload path and never sees removals. Make
+the live config win unconditionally for the single-entry case, and keep
+stock behaviour for ambiguous multi-entry calls (per-entry live-reload is
+ambiguous from a single invocation). The
+:func:`salt.pillar.git_pillar.ext_pillar` implementation walks this.
 """
 
 import functools
@@ -54,27 +116,12 @@ import salt.utils.yaml
 log = logging.getLogger(__name__)
 
 
-# Default subset the module ships for backward compatibility of
-# :func:`dynamic_subset_changed` when called with no explicit subset.
-_DYNAMIC_KEYS = frozenset(
-    {
-        "fileserver_backend",
-        "gitfs_provider",
-        "gitfs_remotes",
-        "git_pillar_provider",
-        "ext_pillar",
-    }
-)
-
-_DYNAMIC_PREFIXES = ("gitfs_", "git_pillar_")
-
-
 def _config_paths(opts):
     """Every file the ``master_config`` load depends on.
 
-    The main master config plus every file matched by ``default_include`` and
-    the optional ``include`` glob(s). Returned sorted so the resulting mtime
-    tuple is stable across calls.
+    The main master config plus every file matched by ``default_include``
+    and the optional ``include`` glob(s). Returned sorted so the
+    resulting mtime tuple is stable across calls.
     """
     paths = []
     config_path = opts.get("conf_file") or os.path.join(
@@ -104,9 +151,10 @@ def _config_paths(opts):
 def _mtimes(paths):
     """Mtime tuple used as the memoize cache key.
 
-    A missing file reads as mtime 0 so transient disappearance (atomic write
-    rename-in-flight) doesn't wedge the cache on an older value — it just
-    invalidates once, then the next call sees the real mtime and re-caches.
+    A missing file reads as mtime 0 so transient disappearance (atomic
+    write rename-in-flight) doesn't wedge the cache on an older value —
+    it just invalidates once, then the next call sees the real mtime and
+    re-caches.
     """
     result = []
     for p in paths:
@@ -190,9 +238,9 @@ def _load_opts(config_path, _mtimes_key):
     """Memoized ``master_config`` load.
 
     The ``_mtimes_key`` tuple isn't used by the body — it's only in the
-    signature so :func:`functools.lru_cache` uses it as part of the cache
-    key. When any watched file's mtime changes the key changes and the
-    load runs again.
+    signature so :func:`functools.lru_cache` uses it as part of the
+    cache key. When any watched file's mtime changes the key changes and
+    the load runs again.
     """
     return salt.config.master_config(config_path)
 
@@ -297,34 +345,46 @@ def fresh_master_opts(opts, *, keys=None, prefixes=None):
         return opts
 
 
-def dynamic_subset_changed(before, after, *, keys=None, prefixes=None):
-    """True if the declared subset of two opts dicts differ.
+def opts_subset_changed(before, after, *, keys=None, prefixes=None):
+    """True if any opt the caller declared interest in has changed.
 
-    Callers use this to decide whether to invalidate a cached backend
-    singleton. When ``keys`` / ``prefixes`` are omitted, the module's
-    default gitfs + git_pillar subset is used for backward compatibility.
+    Subsystems hand in their own ``keys`` / ``prefixes`` so the result
+    is stable against noise in unrelated opts -- gitfs doesn't want to
+    invalidate its backend every time a pillar entry rotates.
 
-    :param before: Previous opts snapshot, or ``None`` on the caller's
-        first invocation -- returns ``True`` so the one-time init
-        happens.
-    :param after: Current opts snapshot from :func:`fresh_master_opts`.
-    :param keys: Iterable of opt names to compare verbatim; defaults to
-        gitfs + git_pillar keys.
-    :param prefixes: Tuple of key-name prefixes to compare as a group;
-        defaults to gitfs + git_pillar prefixes.
+    :param before: previous opts snapshot, or ``None`` when this is the
+        first time the caller has observed opts (returns ``True`` so
+        the caller does a one-time init).
+    :param after: current opts snapshot from :func:`fresh_master_opts`.
+    :param keys: iterable of opt names to compare literally. Example:
+        ``{"fileserver_backend", "gitfs_remotes"}``.
+    :param prefixes: tuple of key-name prefixes to compare as a group.
+        Any key starting with one of these in either dict is included
+        in the diff. Example: ``("gitfs_",)`` catches ``gitfs_base``,
+        ``gitfs_ssl_verify``, etc. without the caller having to list
+        every one.
+
+    At least one of ``keys`` or ``prefixes`` must be supplied with a
+    truthy value. Calling with neither silently compares nothing and
+    always returns ``False`` -- which would mean the caller never
+    invalidates its cache on a real change -- so we raise instead.
     """
+    if not keys and not prefixes:
+        raise TypeError(
+            "opts_subset_changed() requires at least one of `keys` or "
+            "`prefixes` to be non-empty; without a subset there is nothing "
+            "to compare and the function would silently report no change"
+        )
     if before is None:
         return True
-    if keys is None and prefixes is None:
-        keys = _DYNAMIC_KEYS
-        prefixes = _DYNAMIC_PREFIXES
-    for key in keys or ():
-        if before.get(key) != after.get(key):
-            return True
+    if keys:
+        for key in keys:
+            if before.get(key) != after.get(key):
+                return True
     if prefixes:
-        prefix_tuple = tuple(prefixes)
-        before_prefixed = {k: before[k] for k in before if k.startswith(prefix_tuple)}
-        after_prefixed = {k: after[k] for k in after if k.startswith(prefix_tuple)}
-        if before_prefixed != after_prefixed:
+        prefixes = tuple(prefixes)
+        before_sub = {k: before[k] for k in before if k.startswith(prefixes)}
+        after_sub = {k: after[k] for k in after if k.startswith(prefixes)}
+        if before_sub != after_sub:
             return True
     return False

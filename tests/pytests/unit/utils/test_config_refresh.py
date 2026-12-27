@@ -1,7 +1,6 @@
 """
-Tests for :mod:`salt.utils.config_refresh` — the mtime-keyed loader that lets
-``gitfs`` and ``git_pillar`` pick up master-config changes without a master
-restart.
+Tests for :mod:`salt.utils.config_refresh` — the mtime-keyed loader that
+lets subsystems pick up master-config changes without a master restart.
 """
 
 import time
@@ -9,6 +8,13 @@ import time
 import pytest
 
 import salt.utils.config_refresh as config_refresh
+
+# gitfs-equivalent subset used by the diff tests below. Subsystems that
+# wire themselves in declare their own.
+_GITFS_KEYS = frozenset(
+    {"fileserver_backend", "gitfs_provider", "gitfs_remotes", "ext_pillar"}
+)
+_GITFS_PREFIXES = ("gitfs_", "git_pillar_")
 
 
 @pytest.fixture(autouse=True)
@@ -147,33 +153,68 @@ def test_new_include_pattern_watches_newly_matched_files(tmp_path):
     assert "https://example.com/c.git" in third["gitfs_remotes"]
 
 
-def test_dynamic_subset_changed_detects_gitfs_remotes():
+def test_opts_subset_changed_detects_literal_key():
     a = {"gitfs_remotes": [{"https://x/a.git": [{"base": "main"}]}]}
     b = {"gitfs_remotes": [{"https://x/b.git": [{"base": "main"}]}]}
-    assert config_refresh.dynamic_subset_changed(a, b)
+    assert config_refresh.opts_subset_changed(a, b, keys=_GITFS_KEYS)
 
 
-def test_dynamic_subset_changed_ignores_unrelated_opts():
+def test_opts_subset_changed_ignores_unrelated_opts():
+    """Keys outside the declared subset don't trigger a change."""
     a = {"gitfs_remotes": [], "pillar_roots": {"base": ["/a"]}, "worker_threads": 5}
     b = {"gitfs_remotes": [], "pillar_roots": {"base": ["/b"]}, "worker_threads": 99}
-    assert not config_refresh.dynamic_subset_changed(a, b)
+    assert not config_refresh.opts_subset_changed(
+        a, b, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES
+    )
 
 
-def test_dynamic_subset_changed_treats_none_before_as_changed():
+def test_opts_subset_changed_treats_none_before_as_changed():
     """First call in a worker has no prior opts to compare against."""
-    assert config_refresh.dynamic_subset_changed(None, {"gitfs_remotes": []})
+    assert config_refresh.opts_subset_changed(
+        None, {"gitfs_remotes": []}, keys=_GITFS_KEYS
+    )
 
 
-def test_dynamic_subset_changed_detects_per_backend_override():
+def test_opts_subset_changed_detects_prefixed_key():
+    """``prefixes=('gitfs_',)`` catches every per-backend override at once."""
     a = {"gitfs_remotes": [], "gitfs_base": "main"}
     b = {"gitfs_remotes": [], "gitfs_base": "develop"}
-    assert config_refresh.dynamic_subset_changed(a, b)
+    assert config_refresh.opts_subset_changed(
+        a, b, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES
+    )
 
 
-def test_dynamic_subset_changed_detects_ext_pillar():
+def test_opts_subset_changed_detects_ext_pillar():
     a = {"ext_pillar": [{"sseapi": {}}]}
     b = {"ext_pillar": [{"sseapi": {}}, {"git": []}]}
-    assert config_refresh.dynamic_subset_changed(a, b)
+    assert config_refresh.opts_subset_changed(a, b, keys=_GITFS_KEYS)
+
+
+def test_opts_subset_changed_custom_subsystem():
+    """A hypothetical reactor consumer declaring its own subset works the
+    same way — the helper is subsystem-agnostic."""
+    reactor_keys = frozenset({"reactor", "reactor_niceness"})
+    a = {"reactor": [{"salt/beacon/*": ["/srv/reactor/beacon.sls"]}]}
+    b = {"reactor": [{"salt/beacon/*": ["/srv/reactor/beacon.sls", "/srv/other.sls"]}]}
+    assert config_refresh.opts_subset_changed(a, b, keys=reactor_keys)
+    # And unrelated opts changes don't move the needle.
+    c = dict(a, log_level="debug", worker_threads=4)
+    assert not config_refresh.opts_subset_changed(a, c, keys=reactor_keys)
+
+
+def test_opts_subset_changed_without_keys_or_prefixes_raises():
+    """A bare call with neither ``keys`` nor ``prefixes`` is ambiguous:
+    silently returning ``False`` would mean a caller that forgot to
+    name its subset never invalidates on a real change. Raise
+    ``TypeError`` instead so the mistake is caught at the call site.
+    """
+    a = {"gitfs_remotes": [1]}
+    b = {"gitfs_remotes": [2]}
+    with pytest.raises(TypeError):
+        config_refresh.opts_subset_changed(a, b)
+    # Same for empty-but-present iterables (still "no subset declared").
+    with pytest.raises(TypeError):
+        config_refresh.opts_subset_changed(a, b, keys=set(), prefixes=())
 
 
 def test_fresh_master_opts_passthrough_when_no_conf_file():

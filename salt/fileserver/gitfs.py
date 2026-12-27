@@ -70,8 +70,10 @@ __virtual_aliases__ = ("git",)
 
 
 # Gitfs subset the live-reload path watches.
-_GITFS_KEYS = frozenset({"fileserver_backend", "gitfs_provider", "gitfs_remotes"})
-_GITFS_PREFIXES = ("gitfs_",)
+_GITFS_SUBSET_KEYS = frozenset(
+    {"fileserver_backend", "gitfs_provider", "gitfs_remotes"}
+)
+_GITFS_SUBSET_PREFIXES = ("gitfs_",)
 
 # Per-IOLoop last-seen opts fingerprint. ``_LAST_OPTS`` used to be a
 # module-level scalar; with that shape, two IOLoops co-existing in the
@@ -98,11 +100,14 @@ def _gitfs(init_remotes=True):
     one stat per watched file plus a hash lookup.
     """
     opts = salt.utils.config_refresh.fresh_master_opts(
-        __opts__, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES
+        __opts__, keys=_GITFS_SUBSET_KEYS, prefixes=_GITFS_SUBSET_PREFIXES
     )
     loop = tornado.ioloop.IOLoop.current()
-    if salt.utils.config_refresh.dynamic_subset_changed(
-        _LAST_OPTS.get(loop), opts, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES
+    if salt.utils.config_refresh.opts_subset_changed(
+        _LAST_OPTS.get(loop),
+        opts,
+        keys=_GITFS_SUBSET_KEYS,
+        prefixes=_GITFS_SUBSET_PREFIXES,
     ):
         salt.utils.gitfs.GitFS.instance_map.pop(loop, None)
         _LAST_OPTS[loop] = opts
