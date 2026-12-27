@@ -47,6 +47,7 @@ import salt.utils.user
 import salt.wheel
 from salt.exceptions import (
     CommandExecutionError,
+    SaltClientError,
     SaltInvocationError,
     SaltRenderError,
     SaltReqTimeoutError,
@@ -1262,47 +1263,93 @@ def sync_all(
         salt '*' saltutil.sync_all extmod_whitelist={'modules': ['custom_module']}
     """
     log.debug("Syncing all")
-    ret = {}
+    # Pre-populate every per-type key with an empty list so callers (e.g.
+    # salt/state.py's ``syncd["grains"]`` indexing) stay safe when a
+    # master-unreachable SaltClientError short-circuits the sync sequence
+    # before every type has been synced.
+    ret = {
+        "tops": [],
+        "clouds": [],
+        "beacons": [],
+        "modules": [],
+        "states": [],
+        "sdb": [],
+        "grains": [],
+        "renderers": [],
+        "returners": [],
+        "output": [],
+        "utils": [],
+        "log_handlers": [],
+        "executors": [],
+        "proxymodules": [],
+        "engines": [],
+        "thorium": [],
+        "serializers": [],
+        "matchers": [],
+        "resources": [],
+        "pillar": [],
+        "wrapper": [],
+    }
+
+    # Ordered dispatch table: (ret key, sync function, positional args before
+    # extmod_whitelist/extmod_blacklist). ``sync_tops`` runs first on
+    # masterless minions because it can influence the other syncs;
+    # ``sync_pillar`` + ``sync_wrapper`` run last and are masterless-only.
+    sync_sequence = []
     if __opts__["file_client"] == "local":
-        # Sync tops first since this might influence the other syncs
-        ret["tops"] = sync_tops(saltenv, refresh, extmod_whitelist, extmod_blacklist)
-    ret["clouds"] = sync_clouds(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["beacons"] = sync_beacons(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["modules"] = sync_modules(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["states"] = sync_states(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["sdb"] = sync_sdb(saltenv, extmod_whitelist, extmod_blacklist)
-    ret["grains"] = sync_grains(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["renderers"] = sync_renderers(
-        saltenv, False, extmod_whitelist, extmod_blacklist
-    )
-    ret["returners"] = sync_returners(
-        saltenv, False, extmod_whitelist, extmod_blacklist
-    )
-    ret["output"] = sync_output(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["utils"] = sync_utils(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["log_handlers"] = sync_log_handlers(
-        saltenv, False, extmod_whitelist, extmod_blacklist
-    )
-    ret["executors"] = sync_executors(
-        saltenv, False, extmod_whitelist, extmod_blacklist
-    )
-    ret["proxymodules"] = sync_proxymodules(
-        saltenv, False, extmod_whitelist, extmod_blacklist
-    )
-    ret["engines"] = sync_engines(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["thorium"] = sync_thorium(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["serializers"] = sync_serializers(
-        saltenv, False, extmod_whitelist, extmod_blacklist
-    )
-    ret["matchers"] = sync_matchers(saltenv, False, extmod_whitelist, extmod_blacklist)
-    ret["resources"] = sync_resources(
-        saltenv, False, extmod_whitelist, extmod_blacklist
+        sync_sequence.append(("tops", sync_tops, (saltenv, refresh)))
+    sync_sequence.extend(
+        [
+            ("clouds", sync_clouds, (saltenv, False)),
+            ("beacons", sync_beacons, (saltenv, False)),
+            ("modules", sync_modules, (saltenv, False)),
+            ("states", sync_states, (saltenv, False)),
+            ("sdb", sync_sdb, (saltenv,)),
+            ("grains", sync_grains, (saltenv, False)),
+            ("renderers", sync_renderers, (saltenv, False)),
+            ("returners", sync_returners, (saltenv, False)),
+            ("output", sync_output, (saltenv, False)),
+            ("utils", sync_utils, (saltenv, False)),
+            ("log_handlers", sync_log_handlers, (saltenv, False)),
+            ("executors", sync_executors, (saltenv, False)),
+            ("proxymodules", sync_proxymodules, (saltenv, False)),
+            ("engines", sync_engines, (saltenv, False)),
+            ("thorium", sync_thorium, (saltenv, False)),
+            ("serializers", sync_serializers, (saltenv, False)),
+            ("matchers", sync_matchers, (saltenv, False)),
+            ("resources", sync_resources, (saltenv, False)),
+        ]
     )
     if __opts__["file_client"] == "local":
-        ret["pillar"] = sync_pillar(saltenv, False, extmod_whitelist, extmod_blacklist)
-        ret["wrapper"] = sync_wrapper(
-            saltenv, False, extmod_whitelist, extmod_blacklist
+        sync_sequence.extend(
+            [
+                ("pillar", sync_pillar, (saltenv, False)),
+                ("wrapper", sync_wrapper, (saltenv, False)),
+            ]
         )
+
+    for key, func, args in sync_sequence:
+        try:
+            ret[key] = func(*args, extmod_whitelist, extmod_blacklist)
+        except SaltClientError as exc:
+            # ``SaltClientError`` is what ``salt.fileclient._channel_send``
+            # raises when the request channel to the master times out
+            # (``SaltReqTimeoutError`` -> ``SaltClientError``). Under
+            # default ``timeout=60s`` + ``tries=3`` that's 180s per sync
+            # type; running all 18+ sequentially wedges the minion for
+            # ~54 minutes. Short-circuit on the first such failure and
+            # surface the abort through sentinel keys so callers and
+            # operators can tell the sync was truncated.
+            log.warning(
+                "saltutil.sync_all aborted at %s: %s "
+                "(master likely unreachable; remaining types skipped)",
+                key,
+                exc,
+            )
+            ret["__aborted_at__"] = key
+            ret["__aborted_reason__"] = str(exc)
+            break
+
     if refresh:
         # we don't need to call refresh_modules here because it's done by refresh_pillar
         refresh_pillar(clean_cache=clean_pillar_cache)

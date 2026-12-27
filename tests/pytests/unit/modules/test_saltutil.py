@@ -3,12 +3,13 @@ import os
 import pathlib
 import sys
 import types
+from contextlib import ExitStack
 
 import pytest
 
 import salt.modules.saltutil as saltutil
 from salt.client import LocalClient
-from salt.exceptions import CommandExecutionError, SaltInvocationError
+from salt.exceptions import CommandExecutionError, SaltClientError, SaltInvocationError
 from tests.support.mock import MagicMock, create_autospec, patch
 from tests.support.mock import sentinel as s
 
@@ -221,6 +222,115 @@ def test_sync_all_clean_pillar_cache():
         with patch("salt.modules.saltutil.refresh_pillar") as refresh_pillar:
             saltutil.sync_all(clean_pillar_cache=True)
             refresh_pillar.assert_called_with(clean_cache=True)
+
+
+# Sync-all transactional short-circuit: sync_all iterates 18+ per-type
+# sync_<type> calls, each of which can wedge for up to timeout*tries
+# (default 180s) when the master is unreachable. Without a short-circuit the
+# worst case is ~54 minutes per state.apply. These two tests cover the
+# abort+return-shape contract and the happy-path invariance.
+
+# Full ordered list of sync_<type> callers inside sync_all for the non-local
+# (remote file_client) path, in execution order.
+_SYNC_ALL_REMOTE_TYPES = [
+    "clouds",
+    "beacons",
+    "modules",
+    "states",
+    "sdb",
+    "grains",
+    "renderers",
+    "returners",
+    "output",
+    "utils",
+    "log_handlers",
+    "executors",
+    "proxymodules",
+    "engines",
+    "thorium",
+    "serializers",
+    "matchers",
+    "resources",
+]
+
+
+def _install_sync_mocks(stack, raises_at=None):
+    """
+    Patch every ``sync_<type>`` referenced by ``sync_all`` so each records
+    its call order and returns a non-empty list (for happy-path assertions).
+
+    If ``raises_at`` is supplied, the matching ``sync_<type>`` raises
+    ``SaltClientError("timeout")`` instead of returning.
+
+    Returns the ``called`` list which test bodies assert on.
+    """
+    called = []
+
+    def _mk(name):
+        def _fn(*args, **kwargs):
+            called.append(name)
+            if raises_at == name:
+                raise SaltClientError("timeout")
+            return [f"{name}_a"]
+
+        return _fn
+
+    for name in _SYNC_ALL_REMOTE_TYPES:
+        stack.enter_context(
+            patch(f"salt.modules.saltutil.sync_{name}", side_effect=_mk(name))
+        )
+    return called
+
+
+def test_sync_all_short_circuits_on_saltclienterror():
+    """
+    When one sync_<type> raises SaltClientError (master unreachable),
+    sync_all must stop at that type, skip later sync_* calls, and surface
+    the abort via ``__aborted_at__`` + ``__aborted_reason__`` sentinels.
+    """
+    with ExitStack() as stack:
+        stack.enter_context(patch.dict(saltutil.__opts__, {"file_client": "remote"}))
+        stack.enter_context(patch("salt.modules.saltutil.refresh_pillar"))
+        called = _install_sync_mocks(stack, raises_at="modules")
+        ret = saltutil.sync_all()
+
+    # The three sync_<type> calls before the failing one all ran:
+    assert called[:3] == ["clouds", "beacons", "modules"]
+    # Nothing after the failing one ran:
+    for post in _SYNC_ALL_REMOTE_TYPES[3:]:
+        assert post not in called, f"{post} should have been skipped"
+
+    # Completed types carry their real return value:
+    assert ret["clouds"] == ["clouds_a"]
+    assert ret["beacons"] == ["beacons_a"]
+    # Short-circuit sentinels:
+    assert ret["__aborted_at__"] == "modules"
+    assert "timeout" in ret["__aborted_reason__"]
+    # Skipped types are pre-populated with falsy empty lists so callers
+    # like salt/state.py's ``syncd["grains"]`` indexing stay safe:
+    for post in _SYNC_ALL_REMOTE_TYPES[3:]:
+        assert ret[post] == [], f"skipped {post} should pre-populate to []"
+
+
+def test_sync_all_happy_path_no_abort_sentinel():
+    """
+    When every sync_<type> succeeds, sync_all returns the full per-type
+    dict with no ``__aborted_at__`` or ``__aborted_reason__`` sentinel.
+    """
+    with ExitStack() as stack:
+        stack.enter_context(patch.dict(saltutil.__opts__, {"file_client": "remote"}))
+        stack.enter_context(patch("salt.modules.saltutil.refresh_pillar"))
+        called = _install_sync_mocks(stack, raises_at=None)
+        ret = saltutil.sync_all()
+
+    # Every per-type sync_<type> was called:
+    assert called == _SYNC_ALL_REMOTE_TYPES
+    # Every per-type key has its real return value:
+    for name in _SYNC_ALL_REMOTE_TYPES:
+        assert ret[name] == [f"{name}_a"]
+    # No abort contamination on the happy path:
+    assert "__aborted_at__" not in ret
+    assert "__aborted_reason__" not in ret
 
 
 def test_list_extmods(salt_call_cli, minion_opts):
