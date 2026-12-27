@@ -13,7 +13,7 @@ import salt.payload
 import salt.state
 import salt.utils.files
 import salt.utils.process
-from salt.exceptions import CommandExecutionError
+from salt.exceptions import CommandExecutionError, SaltDeserializationError
 
 log = logging.getLogger(__name__)
 
@@ -134,7 +134,7 @@ def get_active_states(opts):
 
             try:
                 data = salt.payload.loads(buf)
-            except NameError:
+            except (NameError, SaltDeserializationError):
                 # msgpack error
                 continue
 
