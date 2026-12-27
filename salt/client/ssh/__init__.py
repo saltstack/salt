@@ -2501,6 +2501,19 @@ def mod_data(fsclient):
         "utils",
         "wrapper",
         "tops",
+        "beacons",
+        "clouds",
+        "engines",
+        "executors",
+        "log_handlers",
+        "matchers",
+        "output",
+        "pillar",
+        "proxy",
+        "resources",
+        "sdb",
+        "serializers",
+        "thorium",
     ]
     ret = {}
 
@@ -2514,6 +2527,11 @@ def mod_data(fsclient):
             if ref == "wrapper":
                 kwargs["tag"] = "wrapper"
                 kwargs["base_path"] = str(salt.loader.SALT_BASE_PATH / "client" / "ssh")
+            elif ref == "clouds":
+                # cloud drivers live under salt/cloud/clouds, not salt/clouds
+                kwargs["tag"] = "cloud"
+                kwargs["base_path"] = str(salt.loader.SALT_BASE_PATH / "cloud")
+                kwargs["int_type"] = "clouds"
             else:
                 kwargs["tag"] = ref.rstrip("s")
             module_dirs = salt.loader._module_dirs(opts, ref, **kwargs)
