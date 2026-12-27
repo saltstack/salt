@@ -159,6 +159,42 @@ def owns_for(opts, data_type, key):
     return False
 
 
+def owns_for_any(opts, data_type, key):
+    """
+    Multi-ring any-replica ownership gate.
+
+    Parallel to :func:`owns_for` but delegates to
+    :meth:`HashRing.owns_any` so the gate answers ``True`` iff this
+    master is in the replica set for *key* under the ring routed for
+    *data_type*.  Used by the shed path
+    (:mod:`salt.runners.cluster` / :mod:`salt.cluster.migration`) so
+    keys with ``replicas=N>1`` are kept on every replica, not just the
+    primary.
+
+    Empty routing / empty ring / missing ``opts["id"]`` cases return
+    the same answer as :func:`owns_for` so both gates agree on the
+    non-ring path.  Drop-stats bucketing is shared — this call records
+    under the same ``(data_type, ring_id, reason)`` keys, so a
+    misconfig signal surfaces uniformly whichever predicate the call
+    site uses.
+    """
+    ring_id = _ROUTING.get(data_type)
+    if ring_id is None:
+        return True  # broadcast
+    with _LOCK:
+        ring = _RINGS.get(ring_id)
+    if ring is None or not ring.nodes():
+        _record_drop(data_type, ring_id, "not_a_member")
+        return False
+    node_id = opts.get("id") and salt.cluster.node_id(opts)
+    if node_id is None:
+        return True
+    if ring.owns_any(key, node_id):
+        return True
+    _record_drop(data_type, ring_id, "other_ring_member")
+    return False
+
+
 # Per-process drop counters — populated by ``owns_for`` when it
 # answers False, queried by the ``cluster.routes`` runner so
 # operators can spot misconfigured routing without tailing logs.
