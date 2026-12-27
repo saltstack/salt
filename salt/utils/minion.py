@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 
+import salt.exceptions
 import salt.payload
 import salt.utils.files
 import salt.utils.platform
@@ -58,10 +59,14 @@ def _read_proc_file(path, opts):
     with salt.utils.files.fopen(path, "rb") as fp_:
         buf = fp_.read()
         fp_.close()
+        data = None
         if buf:
-            data = salt.payload.loads(buf)
-        else:
-            # Proc file is empty, remove
+            try:
+                data = salt.payload.loads(buf)
+            except salt.exceptions.SaltDeserializationError:
+                log.warning("Removing unreadable proc file %s.", path)
+        if data is None:
+            # Proc file is empty or was damaged, for example by a power loss
             try:
                 os.remove(path)
             except OSError:
