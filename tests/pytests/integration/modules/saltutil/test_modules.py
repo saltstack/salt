@@ -56,6 +56,9 @@ def test_sync_all(salt_call_cli):
         "output": [],
         "thorium": [],
         "serializers": [],
+        "tops": [],
+        "pillar": [],
+        "wrapper": [],
     }
     ret = salt_call_cli.run("saltutil.sync_all")
     assert ret.returncode == 0
@@ -87,6 +90,9 @@ def test_sync_all_whitelist(salt_call_cli):
         "output": [],
         "thorium": [],
         "serializers": [],
+        "tops": [],
+        "pillar": [],
+        "wrapper": [],
     }
     ret = salt_call_cli.run(
         "saltutil.sync_all", extmod_whitelist={"modules": ["salttest"]}
@@ -124,6 +130,9 @@ def test_sync_all_blacklist(salt_call_cli):
         "output": [],
         "thorium": [],
         "serializers": [],
+        "tops": [],
+        "pillar": [],
+        "wrapper": [],
     }
     ret = salt_call_cli.run(
         "saltutil.sync_all",
@@ -164,6 +173,9 @@ def test_sync_all_blacklist_and_whitelist(salt_call_cli):
         "output": [],
         "thorium": [],
         "serializers": [],
+        "tops": [],
+        "pillar": [],
+        "wrapper": [],
     }
     ret = salt_call_cli.run(
         "saltutil.sync_all",
