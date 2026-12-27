@@ -2893,21 +2893,30 @@ class MasterPubServerChannel:
 
     async def _run_delegate_cache_write_ring(self, payload, batched):
         """
-        Route a ``write_kind="ring"`` cache write to a single peer.
+        Route a ``write_kind="ring"`` cache write to the ``replicas``
+        set of the owning ring.
 
-        Resolves the owning master for each (bank, key) via the
-        ``resource_index`` HashRing and publishes the delegate-write
-        event only to that peer.  The originator already applied the
-        local write in :class:`salt.cache.Cache` before firing this
-        event, so writes whose owner is *this* master are a no-op
-        (we drop them); writes whose owner cannot be resolved (empty
-        ring, missing module) fall back to broadcast replicate so
-        no update is lost.
+        Resolves the replica set for each (bank, key) via
+        :meth:`HashRing.get_replicas` and publishes the delegate-write
+        event to every replica other than this master.  The originator
+        already applied the local write in :class:`salt.cache.Cache`
+        before firing this event, so self-in-replicas is a no-op for
+        the self slot (we never publish to ourselves); writes whose
+        replica set cannot be resolved (empty ring, missing module)
+        fall back to broadcast replicate so no update is lost.
 
-        Batched payloads are partitioned by owner: each remote owner
-        receives a batch containing only its own ``[key, data]``
-        pairs; self-owned pairs are dropped; None-owner pairs fall
-        back to broadcast.
+        ``replicas`` defaults to 1 on the ring (see
+        :class:`salt.cluster.ring.HashRing`), which collapses this
+        fan-out to the historical 1-of-N behaviour:
+        ``get_replicas(key, 1) == [get_owner(key)]`` and the single
+        non-self publish exactly matches the pre-N-way code path.
+
+        Batched payloads are partitioned by replica-set: items sharing
+        the same ``frozenset(get_replicas(key))`` travel in one batch
+        per non-self replica.  Items where this master is in the
+        replica set still fan out to the *other* replicas -- self just
+        doesn't publish to itself.  None-replica pairs fall back to
+        broadcast.
 
         All banks that declare ``cluster_cache_routing: <bank>:
         ring`` in master opts hash their keys against the same
@@ -2939,18 +2948,23 @@ class MasterPubServerChannel:
             return
         self_node = salt.cluster.node_id(self.opts) if self.opts.get("id") else None
         if batched:
-            buckets = {}  # owner -> list of [key, data]
+            # replica-set (frozenset) -> list of [key, data].  Grouping
+            # by the full replica set (not just the primary owner) lets
+            # one fan-out visit each non-self replica exactly once per
+            # unique set -- so ``replicas=2`` on a 3-node ring sends at
+            # most one batched event per peer, not one per primary.
+            buckets = {}  # frozenset(replicas) -> list of [key, data]
             unresolved = []
             for pair in payload.get("items") or ():
                 try:
                     key, data = pair
                 except (TypeError, ValueError):
                     continue
-                owner = ring.get_owner(key)
-                if owner is None:
+                replicas = ring.get_replicas(key)
+                if not replicas:
                     unresolved.append([key, data])
                 else:
-                    buckets.setdefault(owner, []).append([key, data])
+                    buckets.setdefault(frozenset(replicas), []).append([key, data])
             if unresolved:
                 await self.publish_cache_write(
                     bank,
@@ -2960,22 +2974,26 @@ class MasterPubServerChannel:
                     originating_master,
                     batch_items=unresolved,
                 )
-            for owner, items in buckets.items():
-                if owner == self_node:
-                    continue
-                await self.publish_cache_write(
-                    bank,
-                    None,
-                    None,
-                    expires,
-                    originating_master,
-                    batch_items=items,
-                    target_master=owner,
-                )
+            for replica_set, items in buckets.items():
+                # Publish to every non-self member of the replica set.
+                # Self-in-set means the originator already applied
+                # locally; we just never publish to ourselves.
+                for replica in replica_set:
+                    if replica == self_node:
+                        continue
+                    await self.publish_cache_write(
+                        bank,
+                        None,
+                        None,
+                        expires,
+                        originating_master,
+                        batch_items=items,
+                        target_master=replica,
+                    )
             return
         key = payload.get("key")
-        owner = ring.get_owner(key) if key is not None else None
-        if owner is None:
+        replicas = ring.get_replicas(key) if key is not None else []
+        if not replicas:
             await self.publish_cache_write(
                 bank,
                 key,
@@ -2984,16 +3002,22 @@ class MasterPubServerChannel:
                 originating_master,
             )
             return
-        if owner == self_node:
-            return
-        await self.publish_cache_write(
-            bank,
-            key,
-            payload.get("data"),
-            expires,
-            originating_master,
-            target_master=owner,
-        )
+        # Publish to every non-self replica.  ``replicas=1`` + self as
+        # primary -> no publishes (originator already wrote locally,
+        # same as the pre-N-way path).  ``replicas=1`` + peer primary
+        # -> single publish to that peer.  ``replicas=N`` + self in
+        # set -> N-1 publishes (one per other replica).
+        for replica in replicas:
+            if replica == self_node:
+                continue
+            await self.publish_cache_write(
+                bank,
+                key,
+                payload.get("data"),
+                expires,
+                originating_master,
+                target_master=replica,
+            )
 
     async def _run_shed_unowned_all(self, request_payload):
         """
