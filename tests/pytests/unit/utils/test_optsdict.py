@@ -1268,5 +1268,46 @@ def test_mysql_cache_pop_pattern():
     assert remaining == []
 
 
+def test_proxy_clear_removes_keys():
+    """
+    ``clear()`` on a dict value read through the copy-on-write proxy must
+    empty that value for subsequent reads, without touching the parent.
+    """
+    parent = OptsDict.from_dict({"grains": {"os": "Linux", "custom": "x"}})
+    child = OptsDict.from_parent(parent)
+
+    child["grains"].clear()
+
+    assert child["grains"] == {}
+    assert len(child["grains"]) == 0
+    assert parent["grains"] == {"os": "Linux", "custom": "x"}
+
+
+@pytest.mark.parametrize("from_parent", [False, True])
+def test_mutate_key_replaces_dict_contents(from_parent):
+    """
+    ``mutate_key()`` must replace a dict value, not merge into it: keys that
+    are missing from the new value (for example a grain that is no longer
+    reported) must be gone after the refresh.
+    """
+    root = OptsDict.from_dict({"grains": {"os": "Linux", "removed_grain": "x"}})
+    opts = OptsDict.from_parent(root) if from_parent else root
+
+    opts.mutate_key("grains", {"os": "Linux", "new_grain": "y"})
+
+    assert opts["grains"] == {"os": "Linux", "new_grain": "y"}
+    assert "removed_grain" not in opts["grains"]
+
+    # The in-place update must keep the identity of the dict seen after the
+    # first mutation, so a second refresh is visible through the same object.
+    grains = opts["grains"]
+    opts.mutate_key("grains", {"os": "FreeBSD"})
+    assert opts["grains"] is grains
+    assert grains == {"os": "FreeBSD"}
+
+    if from_parent:
+        assert root["grains"] == {"os": "Linux", "removed_grain": "x"}
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
