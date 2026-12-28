@@ -701,18 +701,17 @@ async def test_replicas_1_collapses_to_single_peer_publish(originator_opts):
 
 def test_cache_apply_executor_preserves_write_flush_order(peer_opts_b):
     """
-    [P1.1 regression]  Submit a slow write and a fast flush to the
-    per-(originator, bank) executor in that order.  The flush MUST
-    complete AFTER the write (FIFO) so a write-then-flush on the
-    originator produces a write-then-flush on the peer -- otherwise
-    a flush-before-write race on the peer's shared executor loses
-    the flush (fast flush is a no-op on an absent key, then the
-    write creates the key, and the originator's intended deletion
-    is lost).
+    [P1.1 regression - helper FIFO invariant]  Submit a slow write and
+    a fast flush to the per-(originator, bank) executor in that order.
+    The flush MUST complete AFTER the write (FIFO) so a write-then-
+    flush on the originator produces a write-then-flush on the peer.
 
-    Mirrors the Finding 1 adversary repro from
-    agents/reports/ring-n-way-adv-race.md -- but asserts on actual
-    FIFO completion order rather than a wall-clock race window.
+    This test only verifies the helper's FIFO invariant; it does NOT
+    verify the dispatcher wires through it.  That gap is closed by
+    ``test_handle_pool_publish_routes_cache_apply_to_per_bank_executor``
+    [A4] which drives ``handle_pool_publish`` end-to-end and asserts
+    the spy on ``_get_cache_apply_executor`` is called with the
+    payload's ``(originating_master, bank)`` tuple.
     """
     import time
 
@@ -744,6 +743,130 @@ def test_cache_apply_executor_preserves_write_flush_order(peer_opts_b):
     # Same (originator, bank) returns the SAME executor so successive
     # submissions share the FIFO queue.
     assert replicator._get_cache_apply_executor("master-A", BANK) is executor
+
+
+async def test_handle_pool_publish_routes_cache_apply_to_per_bank_executor(
+    peer_opts_b,
+):
+    """
+    [A4 regression]  The P1.1 regression test above only exercises
+    the helper in isolation.  Reverting the dispatcher wiring in
+    ``handle_pool_publish`` at the delegate-cache-write and delegate-
+    cache-flush sites (so they go through ``run_in_executor(None, ...)``
+    again) leaves that test passing because the helper itself is
+    unchanged.  The REAL protection -- the per-(originator, bank)
+    executor keyed by the payload tuple -- lives at the dispatcher
+    sites in ``salt/channel/server.py``.
+
+    This test drives ``handle_pool_publish`` with a delegate-cache-
+    write event, then a delegate-cache-flush event, and asserts the
+    spy on ``_get_cache_apply_executor`` received the
+    ``(originating_master, bank)`` tuple from each payload.  If the
+    wiring is reverted (helper intact, run_in_executor(None, ...)
+    restored) the spy is never called and the test fails.
+    """
+    import salt.channel.server as server_mod
+    import salt.crypt
+    import salt.master
+    import salt.utils.event
+
+    # Install a fake cluster_aes secret so the Crypticle path works.
+    class _Secret:
+        value = salt.crypt.Crypticle.generate_key_string()
+
+    secrets_patch = patch.dict(
+        salt.master.SMaster.secrets, {"cluster_aes": {"secret": _Secret()}}
+    )
+
+    channel = server_mod.MasterPubServerChannel.__new__(
+        server_mod.MasterPubServerChannel
+    )
+    channel.opts = dict(peer_opts_b)
+    channel._raft_dispatcher = None
+    channel._raft_service = None
+    # The wired dispatcher uses ``loop.run_in_executor`` on the per-
+    # (originator, bank) executor.  Stub the two class methods the
+    # executor targets so the test is pure: we assert the executor
+    # LOOKUP is correct; the handler body itself is exercised by
+    # other tests.
+    channel._handle_delegate_cache_write = MagicMock(name="_handle_cw")
+    channel._handle_delegate_cache_flush = MagicMock(name="_handle_cf")
+    # Barrier pathways must not trigger on these payloads -- no
+    # active session.
+    channel._cache_bank_barriers = {}
+    channel._cache_bank_barrier_lock = __import__("threading").Lock()
+    # Install a working _cache_bank_barrier_active_locked stub if the
+    # real method references state we didn't set up.  The real method
+    # only walks ``_cache_bank_barriers``; empty dict => always
+    # inactive.
+
+    write_payload = {
+        "originating_master": "master-A",
+        "bank": BANK,
+        "key": "rr-exec-1",
+        "data": {"x": 1},
+    }
+    flush_payload = {
+        "originating_master": "master-A",
+        "bank": BANK,
+        "key": "rr-exec-1",
+    }
+    # Encode payloads with the real Crypticle so the live code path
+    # decodes them.  The event frame is salt.utils.event.SaltEvent.pack(tag, data).
+    with secrets_patch:
+        crypticle = salt.crypt.Crypticle(channel.opts, _Secret.value)
+        wire_write = salt.utils.event.SaltEvent.pack(
+            "cluster/peer/delegate-cache-write", crypticle.dumps(write_payload)
+        )
+        wire_flush = salt.utils.event.SaltEvent.pack(
+            "cluster/peer/delegate-cache-flush", crypticle.dumps(flush_payload)
+        )
+
+        seen_exec_keys = []
+        real_get = replicator._get_cache_apply_executor
+
+        def _spy(originator, bank):
+            seen_exec_keys.append((originator, bank))
+            return real_get(originator, bank)
+
+        with patch.object(replicator, "_get_cache_apply_executor", side_effect=_spy):
+            await channel.handle_pool_publish(wire_write)
+            await channel.handle_pool_publish(wire_flush)
+            # Both dispatchers run the submitted callable on the
+            # executor's worker thread via ``run_in_executor``.  Yield
+            # until those executor-submitted callables complete so the
+            # MagicMock handlers record their call.  Each submission
+            # returns a Future we don't capture directly; a short sleep
+            # lets the single-worker thread drain both tasks.
+            import asyncio as _aio
+
+            for _ in range(50):
+                if (
+                    channel._handle_delegate_cache_write.call_count >= 1
+                    and channel._handle_delegate_cache_flush.call_count >= 1
+                ):
+                    break
+                await _aio.sleep(0.02)
+
+    # The dispatcher MUST have called the spy with (originator, bank)
+    # for BOTH the write and the flush -- this is the exact tuple
+    # that keys the FIFO executor and makes the fix real.
+    assert ("master-A", BANK) in seen_exec_keys, (
+        "handle_pool_publish did not route delegate-cache-write through "
+        f"_get_cache_apply_executor; seen={seen_exec_keys!r}"
+    )
+    # Must have been called TWICE with the same tuple (once per
+    # dispatcher).  If only one site was wired (write but not flush,
+    # or vice versa) the count drops to one and we catch the half-
+    # revert.
+    assert (
+        seen_exec_keys.count(("master-A", BANK)) == 2
+    ), f"expected both dispatchers to hit the executor; seen={seen_exec_keys!r}"
+
+    # Handlers were invoked via the executor (proves wiring did not
+    # silently skip).
+    assert channel._handle_delegate_cache_write.call_count == 1
+    assert channel._handle_delegate_cache_flush.call_count == 1
 
 
 # ---------------------------------------------------------------------------
