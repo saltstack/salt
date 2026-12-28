@@ -3145,11 +3145,13 @@ class MasterPubServerChannel:
         as the write-side) so a flush issued before the ring is up is
         not silently lost.
 
-        A flush with ``key=None`` is a bank-wide drop.
-        :meth:`get_replicas` accepts any hashable, so ``None`` returns
-        a well-defined replica set.  Operators who issue bank-wide
-        flushes under ring routing may prefer ``replicate`` mode to
-        hit every peer deterministically.
+        A flush with ``key=None`` is a bank-wide drop.  The hash ring
+        has no well-defined "replica set" for a bank-wide operation --
+        passing ``None`` to :meth:`HashRing.get_replicas` raises
+        ``TypeError`` because :mod:`xxhash` cannot digest ``None``.
+        Every ring member must drop its slice of the bank, so we
+        broadcast via :meth:`publish_cache_flush` with no
+        ``target_master`` -- same shape as the empty-ring fallback.
         """
         import salt.cache._cluster_replicator  # pylint: disable=import-outside-toplevel
         import salt.cluster  # pylint: disable=import-outside-toplevel
@@ -3157,6 +3159,12 @@ class MasterPubServerChannel:
         bank = payload.get("bank")
         originating_master = payload.get("originating_master")
         key = payload.get("key")
+        if key is None:
+            # Bank-wide flush: fan to every peer so each drops its
+            # slice.  get_replicas(None) would TypeError; broadcast is
+            # the correct semantic anyway.
+            await self.publish_cache_flush(bank, key, originating_master)
+            return
         ring = salt.cache._cluster_replicator._get_resource_index_ring()
         if ring is None or not ring.nodes():
             log.debug(

@@ -369,3 +369,63 @@ async def test_ring_dispatch_empty_ring_broadcasts(opts):
     assert channel.publish_cache_write.await_count == 1
     _, kwargs = channel.publish_cache_write.await_args
     assert "target_master" not in kwargs
+
+
+# ---------------------------------------------------------------------------
+# Flush ring dispatch: bank-wide (key=None) must broadcast, not TypeError
+# [P0.1 regression]
+# ---------------------------------------------------------------------------
+
+
+async def test_flush_ring_dispatch_bank_wide_broadcasts(opts):
+    """
+    Bank-wide flush (``key=None``) under ring routing must broadcast to
+    every peer, not raise TypeError.
+
+    Pre-fix: ``_run_delegate_cache_flush_ring`` called
+    ``ring.get_replicas(None)`` which raised TypeError inside a
+    fire-and-forget task; the flush silently died.
+
+    Post-fix: the ``key is None`` branch publishes a
+    ``publish_cache_flush`` with no ``target_master`` BEFORE any ring
+    lookup -- mirrors the empty-ring fallback shape so every ring
+    member drops its slice of the bank.
+    """
+    channel = salt.channel.server.MasterPubServerChannel.__new__(
+        salt.channel.server.MasterPubServerChannel
+    )
+    channel.opts = opts
+    channel.publish_cache_flush = AsyncMock(name="publish_cache_flush")
+
+    # Populate a real ring so the test proves the bank-wide branch
+    # runs BEFORE any ring lookup (get_replicas would TypeError on
+    # None).
+    ring = _make_ring_with_spied_methods(
+        ["master-A", "master-B", "master-C"], replicas=2
+    )
+
+    payload = {
+        "bank": "grains",
+        "key": None,
+        "originating_master": "master-A",
+        "write_kind": "ring",
+    }
+
+    with patch(
+        "salt.cache._cluster_replicator._get_resource_index_ring",
+        return_value=ring,
+    ), patch(
+        "salt.cluster.node_id",
+        return_value="master-A",
+    ):
+        await channel._run_delegate_cache_flush_ring(payload)
+
+    # One broadcast publish, no ring lookup.
+    assert channel.publish_cache_flush.await_count == 1
+    call = channel.publish_cache_flush.await_args
+    # positional (bank, key, originating_master); target_master NOT set.
+    args, kwargs = call
+    assert args == ("grains", None, "master-A")
+    assert "target_master" not in kwargs
+    # The fix must NOT call get_replicas for the bank-wide path.
+    assert ring.get_replicas.call_count == 0

@@ -541,12 +541,15 @@ class Cache:
         checks in the peer-side handler close the loop safety story
         the same way :meth:`_maybe_replicate_write` does.
 
-        A flush with ``key=None`` (bank-wide drop) hits the
-        ``get_replicas(None)`` path.  :meth:`HashRing.get_replicas`
-        accepts any hashable; ``None`` is well-defined and keeps the
-        flush landing on *some* consistent set of peers.  Bank-wide
-        flushes under ring routing are rare in practice (shed is the
-        only hot path and shed passes ``_already_replicated=True``).
+        A flush with ``key=None`` (bank-wide drop) is routed by the
+        publish daemon as a broadcast to every ring member (every peer
+        must drop its slice of the bank).  See
+        :meth:`salt.channel.server.MasterPubServerChannel._run_delegate_cache_flush_ring`
+        -- ``None`` cannot be hashed by :meth:`HashRing.get_replicas`
+        (xxhash requires a buffer), so the bank-wide case is handled
+        via an unconditional broadcast before any ring lookup.  Bank-
+        wide flushes under ring routing are rare in practice (shed is
+        the only hot path and shed passes ``_already_replicated=True``).
         """
         opts = self.opts or {}
         if not opts.get("cluster_id"):

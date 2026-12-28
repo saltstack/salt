@@ -691,3 +691,60 @@ async def test_replicas_1_collapses_to_single_peer_publish(originator_opts):
     assert channel.publish_cache_write.await_count == 1
     _, kwargs = channel.publish_cache_write.await_args
     assert kwargs.get("target_master") == primary
+
+
+# ---------------------------------------------------------------------------
+# Section 7 -- Bank-wide flush under ring routing must round-trip cleanly
+# [P0.1 regression]
+# ---------------------------------------------------------------------------
+
+
+async def test_bank_wide_flush_under_ring_routes_through_broadcast(
+    originator_opts,
+    ring_replicas_2,
+    fired_events,
+):
+    """
+    ``Cache.flush(bank, key=None)`` on a ring-routed bank must fire the
+    replicator flush path AND the dispatcher must broadcast without
+    raising -- previously ``ring.get_replicas(None)`` TypeError'd
+    inside the fire-and-forget asyncio task, silently dropping the
+    bank-wide flush.
+
+    This test goes end-to-end: real Cache.flush -> real
+    fire_delegate_cache_flush -> real _run_delegate_cache_flush_ring,
+    with publish_cache_flush stubbed so we can inspect the dispatch.
+    """
+    cache = _real_cache(originator_opts)
+    # Store something so the local flush has work to do.
+    cache.store(BANK, "warm-up-key", {"x": 1})
+    fired_events.clear()
+
+    cache.flush(BANK, key=None)
+
+    # One replicator event fired for the bank-wide flush.
+    assert len(fired_events) == 1, f"expected 1 fired event, got {fired_events!r}"
+    tag, payload = fired_events[0]
+    assert tag == "cluster/runner/delegate_cache_flush"
+    assert payload["bank"] == BANK
+    assert payload["key"] is None
+    assert payload["write_kind"] == "ring"
+
+    # Drive that payload through the real dispatcher.  Pre-fix this
+    # raised TypeError; post-fix it broadcasts.
+    channel = _make_channel(originator_opts)
+    with patch(
+        "salt.cache._cluster_replicator._get_resource_index_ring",
+        return_value=ring_replicas_2,
+    ), patch(
+        "salt.cluster.node_id",
+        return_value="master-A",
+    ):
+        # Must not raise.
+        await channel._run_delegate_cache_flush_ring(payload)
+
+    # Exactly one broadcast publish with no target_master.
+    assert channel.publish_cache_flush.await_count == 1
+    args, kwargs = channel.publish_cache_flush.await_args
+    assert args == (BANK, None, "master-A")
+    assert "target_master" not in kwargs
