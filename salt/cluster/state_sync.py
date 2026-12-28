@@ -256,7 +256,7 @@ def iter_root_chunks(roots_map, byte_budget=DEFAULT_ROOTS_CHUNK_BYTES):
 def enumerate_replicate_banks(opts):
     """
     Return the sorted list of top-level cache banks on this master
-    whose cross-master routing resolves to ``"replicate"``.
+    that participate in join-time state-sync catch-up.
 
     Enumerates by walking the on-disk cachedir (one subdirectory per
     top-level bank).  Driver-independent for the localfs / mmap_key
@@ -265,9 +265,17 @@ def enumerate_replicate_banks(opts):
     Banks whose names start with any entry in
     :data:`BANK_SYNC_SKIP_PREFIXES` (``jobs``, ``cluster/consensus``,
     ``cluster/state_sync``) are always excluded even if the routing
-    map accidentally lists them as ``replicate``.  The ``cluster``
-    subtree is skipped wholesale because its subtrees own their own
-    replication transport.
+    map lists them.  The ``cluster`` subtree is skipped wholesale
+    because its subtrees own their own replication transport.
+
+    Both ``replicate`` and ``ring`` banks are included.  Ring-routed
+    bank chunks are filtered through
+    :func:`_ring_bank_key_filter` inside
+    :func:`iter_cache_bank_chunks` so a sending master only ships
+    keys it currently replicates for (P0.3) -- the joiner only
+    receives keys the ring says it should hold.  Without the ring
+    bank enumeration a joiner never gets a catch-up snapshot for
+    ring banks and reads miss until the next lazy write.
     """
     import os  # pylint: disable=import-outside-toplevel
 
@@ -294,7 +302,7 @@ def enumerate_replicate_banks(opts):
         ):
             continue
         mode = salt.cache._resolve_bank_routing(routing, entry)
-        if mode == "replicate":
+        if mode in ("replicate", "ring"):
             banks.append(entry)
     return banks
 
