@@ -203,6 +203,36 @@ def test_members_replays_committed_config_entries(_runner_opts):
     assert result["learner_count"] == 1
 
 
+def test_members_accepts_master_suffixed_opts_id(_runner_opts):
+    """
+    [NF1 regression]  ``apply_master_config`` appends ``_master`` to
+    ``opts["id"]`` when no explicit ``id:`` is configured.  The daemon
+    keys its ``SaltStorage`` by the STRIPPED node id (via
+    ``salt.cluster.node_id``); the runner must match or it reads from
+    an empty path and silently returns no voters.
+
+    Pre-fix: ``members()`` used raw ``__opts__["id"]`` -> for every
+    master without explicit ``id:`` the runner opened a different
+    (empty) SaltStorage than the one the daemon writes to.
+    """
+    _runner_opts["id"] = "m1_master"
+    # Seed storage with the STRIPPED node_id, matching how the daemon
+    # writes it in production.
+    storage = SaltStorage("m1", _runner_opts)
+    storage.append_log(
+        LogEntry(
+            term=1,
+            index=0,
+            cmd={"voters": ["m1", "m2", "m3"], "learners": []},
+            type=LogEntryType.CONFIG,
+        )
+    )
+
+    result = cluster_runner.members()
+    assert result["voters"] == ["m1", "m2", "m3"]
+    assert result["voter_count"] == 3
+
+
 def test_members_surfaces_persisted_leader(_runner_opts):
     """
     When the local Node has previously observed a leader and persisted
@@ -1108,6 +1138,29 @@ def test_routes_surfaces_route_entries_and_clears(_runner_opts):
     result = cluster_runner.routes()
     assert result["routes"] == {"jobs": "jobs_ring", "events": None}
     assert result["routing_version"] == 2
+
+
+def test_routes_accepts_master_suffixed_opts_id(_runner_opts):
+    """
+    [NF1 regression]  Same shape as
+    :func:`test_members_accepts_master_suffixed_opts_id` but for
+    ``cluster.routes``.  The runner must strip the ``_master`` suffix
+    before opening SaltStorage or it reads from an empty path.
+    """
+    _runner_opts["id"] = "m1_master"
+    storage = SaltStorage("m1", _runner_opts)
+    storage.append_log(
+        LogEntry(
+            term=1,
+            index=0,
+            cmd={"data_type": "jobs", "ring_id": "jobs_ring"},
+            type=LogEntryType.ROUTE,
+        )
+    )
+
+    result = cluster_runner.routes()
+    assert result["routes"] == {"jobs": "jobs_ring"}
+    assert result["routing_version"] == 0
 
 
 def test_routes_surfaces_drop_stats(_runner_opts):

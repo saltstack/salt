@@ -62,6 +62,7 @@ def members():
     """
     # Lazy imports — the consensus modules are optional when Salt is
     # installed without cluster support.
+    import salt.cluster  # pylint: disable=import-outside-toplevel
     from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
         Log,
         LogEntryType,
@@ -71,7 +72,12 @@ def members():
         SaltStorage,
     )
 
-    node_id = __opts__.get("id") or __opts__.get("interface") or "unknown"
+    # [NF1] Route node_id through salt.cluster.node_id() so the
+    # SaltStorage path matches the daemon's.  ``apply_master_config``
+    # appends ``_master`` when ``id:`` is not configured; the daemon
+    # strips it before keying storage.  Raw ``__opts__["id"]`` would
+    # read a different (empty) path.  See also [A1] in ring_set.
+    node_id = salt.cluster.node_id(__opts__)
 
     membership_sm = MembershipStateMachine()
     storage = SaltStorage(node_id, __opts__)
@@ -291,6 +297,7 @@ def routes():
 
     .. versionadded:: 3009.0
     """
+    import salt.cluster  # pylint: disable=import-outside-toplevel
     from salt.cluster import ring_membership  # pylint: disable=import-outside-toplevel
     from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
         Log,
@@ -301,7 +308,10 @@ def routes():
         SaltStorage,
     )
 
-    node_id = __opts__.get("id") or __opts__.get("interface") or "unknown"
+    # [NF1] Strip ``_master`` suffix via salt.cluster.node_id so the
+    # runner reads the same SaltStorage path the daemon writes to.
+    # See also [A1] in ring_set.
+    node_id = salt.cluster.node_id(__opts__)
     routing_sm = RoutingStateMachine()
     storage = SaltStorage(node_id, __opts__)
     log_ = Log(
