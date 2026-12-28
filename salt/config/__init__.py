@@ -318,6 +318,13 @@ VALID_OPTS = immutabletypes.freeze(
         # flush time with a coalesced INFO/WARN, independent of the
         # per-peer cap.
         "cluster_cache_replicate_pending_ttl": float,
+        # [A9] Caps on the state-sync bank-barrier queue (one queue
+        # per (session, bank) tagged while a bank is catching up).
+        # The pre-A9 queue was unbounded; a long state-sync on a
+        # noisy bank could grow 1-2 GB RSS during the barrier
+        # window.  Same shape as the pending-replication knobs.
+        "cluster_cache_barrier_max_events": int,
+        "cluster_cache_barrier_ttl": float,
         # Join-time catch-up for replicate-mode cache banks.  When True
         # (the default when ``cluster_cache_replication`` is True) a
         # newly-joining master receives every replicate-mode bank's
@@ -2181,6 +2188,9 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "cluster_cache_replicate_require_joined": True,
         "cluster_cache_replicate_pending_max_events": 10000,
         "cluster_cache_replicate_pending_ttl": 300.0,
+        # [A9] Bounds on the state-sync bank-barrier queue.
+        "cluster_cache_barrier_max_events": 10000,
+        "cluster_cache_barrier_ttl": 300.0,
         # Join-time cache-bank catch-up default -- resolved in
         # ``apply_master_config`` to match ``cluster_cache_replication``.
         "cluster_state_sync_cache_banks": None,

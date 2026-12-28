@@ -176,7 +176,14 @@ def test_locked_variants_assume_lock_held(opts):
     with lock:
         assert ch._cache_bank_barrier_active_locked("grains/m1") is True
         ch._queue_cache_bank_delta_locked("grains/m1", {"bank": "grains/m1"})
-    assert ch._cache_bank_barriers["sess-1"]["grains"] == [{"bank": "grains/m1"}]
+    # [A9] The queued payload is now tagged with an _enqueued_at
+    # sentinel for TTL eviction; drain pops it before replay so
+    # downstream handlers never see it.  Strip here for the
+    # equality assertion.
+    enqueued = ch._cache_bank_barriers["sess-1"]["grains"]
+    assert len(enqueued) == 1
+    stripped = {k: v for k, v in enqueued[0].items() if k != "_enqueued_at"}
+    assert stripped == {"bank": "grains/m1"}
 
 
 def test_release_runs_handler_outside_lock(opts):
@@ -333,3 +340,84 @@ def test_write_then_flush_barrier_drain_preserves_order(opts):
         ch._release_cache_bank_barrier("sess-1", "grains")
 
     assert applied == [("write", "k"), ("flush", "k")]
+
+
+# ---------------------------------------------------------------------------
+# [A9] Barrier queue cap + TTL
+# ---------------------------------------------------------------------------
+
+
+def test_barrier_queue_evicts_oldest_on_cap_overflow(opts, caplog):
+    """
+    [A9 regression]  Pre-A9 ``_queue_cache_bank_delta_locked``
+    appended with no bound.  A long state-sync + a noisy bank could
+    grow memory into the GB.  Post-A9 the queue is capped by
+    ``cluster_cache_barrier_max_events``; overflow evicts the
+    oldest and emits a coalesced WARN.
+    """
+    opts = dict(opts)
+    opts["cluster_cache_barrier_max_events"] = 3
+    # Keep TTL very large so TTL is never the eviction cause here.
+    opts["cluster_cache_barrier_ttl"] = 10_000.0
+    ch = _make_channel(opts)
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+
+    # Reset the coalesced-log state so the WARN definitely fires.
+    import salt.channel.server as server_mod
+
+    with server_mod._CACHE_BANK_BARRIER_LOG_LOCK:
+        server_mod._CACHE_BANK_BARRIER_LOG_LAST.clear()
+
+    caplog.set_level("WARNING")
+
+    # 5 events against a cap of 3 -> 2 evictions.
+    for i in range(5):
+        with ch._ensure_cache_bank_barrier_lock():
+            ch._queue_cache_bank_delta_locked("grains", {"k": f"v{i}"})
+
+    queue = ch._cache_bank_barriers["sess-1"]["grains"]
+    assert len(queue) == 3, f"queue should cap at 3; got {len(queue)}"
+    # Oldest two evicted -> v0, v1 should be gone; v2..v4 survive.
+    assert [p["k"] for p in queue] == ["v2", "v3", "v4"]
+    # Coalesced WARN captured.
+    assert any(
+        "dropped" in rec.message and "overflow" in rec.message for rec in caplog.records
+    ), f"no A9 overflow WARN captured; records={[r.message for r in caplog.records]!r}"
+
+
+def test_barrier_queue_evicts_ttl_expired_entries(opts):
+    """
+    [A9 regression]  Entries older than
+    ``cluster_cache_barrier_ttl`` are evicted at enqueue time.
+    """
+    opts = dict(opts)
+    opts["cluster_cache_barrier_max_events"] = 1000  # cap not active here
+    opts["cluster_cache_barrier_ttl"] = 0.05  # 50ms
+    ch = _make_channel(opts)
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+
+    with ch._ensure_cache_bank_barrier_lock():
+        ch._queue_cache_bank_delta_locked("grains", {"k": "stale"})
+    # Let the first entry age past TTL.
+    time.sleep(0.1)
+    with ch._ensure_cache_bank_barrier_lock():
+        ch._queue_cache_bank_delta_locked("grains", {"k": "fresh"})
+
+    queue = ch._cache_bank_barriers["sess-1"]["grains"]
+    assert len(queue) == 1
+    assert queue[0]["k"] == "fresh"
+
+
+def test_barrier_queue_default_cap_applies_when_opts_missing(opts):
+    """
+    [A9 regression]  Defaults work out of the box.  Not configuring
+    the knob leaves the default (10_000) in force.  A write with no
+    overrides still has an upper bound.
+    """
+    ch = _make_channel(opts)
+    # No cluster_cache_barrier_* knob set in opts.
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+    with ch._ensure_cache_bank_barrier_lock():
+        ch._queue_cache_bank_delta_locked("grains", {"k": "v1"})
+    # Just enqueued -- queue length 1, well under the 10_000 default.
+    assert len(ch._cache_bank_barriers["sess-1"]["grains"]) == 1

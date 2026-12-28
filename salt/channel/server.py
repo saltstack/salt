@@ -223,6 +223,42 @@ def filter_non_founder_cluster_aes_from_join_reply(inner, opts):
     return inner, False
 
 
+# [A9] Defaults for the state-sync bank-barrier queue.
+# Mirrors the shape of cluster_cache_replicate_pending_* so operator
+# mental model is consistent across the two queues.
+_CACHE_BANK_BARRIER_DEFAULT_MAX = 10_000
+_CACHE_BANK_BARRIER_DEFAULT_TTL = 300.0
+# Coalesced-log state for barrier-queue drops.
+_CACHE_BANK_BARRIER_LOG_LAST = {}  # key: (session_id, bank) -> monotonic ts
+_CACHE_BANK_BARRIER_LOG_LOCK = threading.Lock()
+_CACHE_BANK_BARRIER_LOG_INTERVAL = 30.0  # seconds
+
+
+def _log_cache_bank_barrier_overflow(
+    session_id, bank, dropped_ttl, dropped_overflow, queue_len
+):
+    """Emit a rate-limited WARN when the barrier queue drops entries."""
+    key = (session_id, bank)
+    now = time.monotonic()
+    emit = False
+    with _CACHE_BANK_BARRIER_LOG_LOCK:
+        last = _CACHE_BANK_BARRIER_LOG_LAST.get(key, 0.0)
+        if now - last >= _CACHE_BANK_BARRIER_LOG_INTERVAL:
+            _CACHE_BANK_BARRIER_LOG_LAST[key] = now
+            emit = True
+    if not emit:
+        return
+    log.warning(
+        "state-sync barrier queue for %s/%s dropped %d entries (TTL) and "
+        "%d entries (overflow); queue now holds %d entries",
+        session_id,
+        bank,
+        dropped_ttl,
+        dropped_overflow,
+        queue_len,
+    )
+
+
 def _dispatch_background_task(coro, name=None):
     """
     Schedule *coro* as a fire-and-forget asyncio task with a
@@ -2909,12 +2945,70 @@ class MasterPubServerChannel:
             self._queue_cache_bank_delta_locked(bank, payload)
 
     def _queue_cache_bank_delta_locked(self, bank, payload):
-        """NEW-4 locked variant: caller MUST already hold the lock."""
+        """NEW-4 locked variant: caller MUST already hold the lock.
+
+        [A9] Enforces per-queue cap and TTL at enqueue time:
+            * ``cluster_cache_barrier_max_events`` (default 10_000):
+              evict oldest on overflow.
+            * ``cluster_cache_barrier_ttl`` (default 300.0): evict
+              head entries older than TTL.
+        Mirrors the shape of the per-peer pending queue's cap+TTL
+        knobs (see salt.cache._cluster_replicator.enqueue_pending).
+        A coalesced WARN log fires on drops so operators notice
+        memory pressure before OOM.
+        """
         barriers = getattr(self, "_cache_bank_barriers", None) or {}
-        for banks in barriers.values():
+        now = time.monotonic()
+        max_events = _CACHE_BANK_BARRIER_DEFAULT_MAX
+        ttl = _CACHE_BANK_BARRIER_DEFAULT_TTL
+        try:
+            opts_max = self.opts.get("cluster_cache_barrier_max_events")
+            if opts_max is not None:
+                max_events = int(opts_max) or max_events
+        except (TypeError, ValueError):
+            pass
+        try:
+            opts_ttl = self.opts.get("cluster_cache_barrier_ttl")
+            if opts_ttl is not None:
+                ttl = float(opts_ttl) or ttl
+        except (TypeError, ValueError):
+            pass
+
+        for session_id, banks in barriers.items():
             for pending, queue in banks.items():
                 if bank == pending or bank.startswith(pending + "/"):
+                    # Timestamp every entry with an ``_enqueued_at``
+                    # sentinel; drain pops it alongside the existing
+                    # _barrier_kind.  Wrapping in a dict is cheap and
+                    # keeps the drain's existing isinstance(dict)
+                    # branch intact.
+                    if isinstance(payload, dict):
+                        payload.setdefault("_enqueued_at", now)
+                    # Evict head entries past TTL.
+                    dropped_ttl = 0
+                    while queue:
+                        head = queue[0]
+                        if isinstance(head, dict):
+                            head_t = head.get("_enqueued_at", now)
+                            if now - head_t > ttl:
+                                queue.pop(0)
+                                dropped_ttl += 1
+                                continue
+                        break
                     queue.append(payload)
+                    # Enforce cap by evicting the oldest.
+                    dropped_overflow = 0
+                    while len(queue) > max_events:
+                        queue.pop(0)
+                        dropped_overflow += 1
+                    if dropped_ttl or dropped_overflow:
+                        _log_cache_bank_barrier_overflow(
+                            session_id,
+                            bank,
+                            dropped_ttl,
+                            dropped_overflow,
+                            len(queue),
+                        )
                     return
 
     def _release_cache_bank_barrier(self, session_id, bank):
@@ -2955,6 +3049,11 @@ class MasterPubServerChannel:
         # in FIFO order so the originator's write-then-flush ordering
         # is preserved on this peer.
         for queued_payload in queue:
+            if isinstance(queued_payload, dict):
+                # [A9] pop the enqueue-timestamp sentinel so the
+                # downstream handler never sees it; TTL enforcement
+                # already ran at enqueue time.
+                queued_payload.pop("_enqueued_at", None)
             kind = (
                 queued_payload.pop("_barrier_kind", "write")
                 if isinstance(queued_payload, dict)
