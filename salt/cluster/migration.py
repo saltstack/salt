@@ -74,13 +74,31 @@ def perform_shed(
     node_id = (opts.get("id") and _cluster_node_id(opts)) or "unknown"
 
     # Cluster registry replay — same shape the runner uses.
+    #
+    # Bound the replay by the persisted ``commit_index`` so an
+    # uncommitted log entry (one the leader appended but never
+    # committed; e.g., a crash after fsync-log-append but before the
+    # commit broadcast) does NOT feed the shed state machine.  Applying
+    # an uncommitted entry here could pin the SM above the Raft commit
+    # index and then shed from an unauthoritative view -- in the worst
+    # case dropping legitimately-committed keys on this master.  Mirror
+    # of the guard in
+    # :meth:`salt.cluster.consensus.service.RaftService._seed_membership_from_log`.
+    # Older state files read ``commit_index == -1`` from ``load_state``;
+    # in that case fall back to the historical "apply everything"
+    # behaviour (safe because a cluster that was previously up had its
+    # entries committed before they reached disk via AppendEntries).
     cluster_storage = SaltStorage(node_id, opts, ring_id="cluster")
+    cluster_state = cluster_storage.load_state()
+    cluster_commit_bound = cluster_state.get("commit_index", -1)
     registry_sm = RingRegistryStateMachine()
     Log(
         storage=cluster_storage,
         state_machines={"ring_registry_sm": registry_sm},
     )
     for entry in cluster_storage.load_log():
+        if cluster_commit_bound >= 0 and entry.index > cluster_commit_bound:
+            continue
         if entry.type == LogEntryType.RING_REGISTRY:
             registry_sm.apply(entry.cmd, index=entry.index)
     registry_entry = registry_sm.get(ring)
@@ -114,7 +132,16 @@ def perform_shed(
     # copies of every key.  Replicas default to 1 for rings whose log has
     # no RING_CONFIG entry (never set via ``cluster.ring_set``), which
     # preserves pre-N-way behaviour.
+    # Same commit-bound guard as the cluster-registry replay above:
+    # applying an uncommitted RING_CONFIG here would build a
+    # ``HashRing(replicas=<stale>)`` and either keep too many keys
+    # (replicas too high) or evict legitimate replicas (replicas too
+    # low).  Applying an uncommitted CONFIG would build an
+    # incorrect voter set and shed from a view the cluster never
+    # agreed on.
     ring_storage = SaltStorage(node_id, opts, ring_id=ring)
+    ring_state = ring_storage.load_state()
+    ring_commit_bound = ring_state.get("commit_index", -1)
     ring_membership_sm = MembershipStateMachine()
     ring_config_sm = RingConfigStateMachine()
     Log(
@@ -125,6 +152,8 @@ def perform_shed(
         },
     )
     for entry in ring_storage.load_log():
+        if ring_commit_bound >= 0 and entry.index > ring_commit_bound:
+            continue
         if entry.type == LogEntryType.CONFIG:
             ring_membership_sm.apply(entry.cmd, index=entry.index)
         elif entry.type == LogEntryType.RING_CONFIG:

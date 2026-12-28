@@ -192,6 +192,158 @@ def test_perform_shed_drops_key_when_self_is_not_in_replicas(opts):
     assert kwargs.get("_already_replicated") is True
 
 
+def test_perform_shed_bounds_log_replay_by_commit_index(opts):
+    """
+    [P0.2 regression] ``perform_shed`` must NOT apply uncommitted log
+    entries to the registry / membership / ring-config state machines.
+
+    Scenario: the ring storage persists 3 entries at indices 1, 2, 3
+    but ``load_state`` reports ``commit_index=2`` -- entry 3 is
+    persisted but never committed (e.g., leader crashed post-fsync
+    pre-commit-broadcast).  The shed MUST replay 1 and 2, skip 3.
+    Applying 3 would feed an unauthoritative RING_CONFIG into the
+    state machine and build an incorrect ``HashRing`` -- with
+    ``replicas`` either too high (keep ghost copies) or too low
+    (evict legitimate replicas).  See
+    :meth:`salt.cluster.consensus.service.RaftService._seed_membership_from_log`
+    for the mirror of this guard on the Raft-side bootstrap.
+    """
+    from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
+        RING_STATUS_ACTIVE,
+        LogEntry,
+        LogEntryType,
+    )
+
+    voters = ["master-A", "master-B", "master-C"]
+    cluster_commit_index = 2
+    ring_commit_index = 2
+
+    # Three entries each on the cluster log and the ring log.  Indices
+    # 1 and 2 are committed; index 3 is uncommitted ("ghost") and must
+    # be skipped.  cmd payloads are opaque -- the SMs are mocked below
+    # and simply record the indices they see.
+    cluster_log_entries = [
+        LogEntry(term=1, index=1, cmd={}, type=LogEntryType.RING_REGISTRY),
+        LogEntry(term=1, index=2, cmd={}, type=LogEntryType.RING_REGISTRY),
+        LogEntry(term=1, index=3, cmd={}, type=LogEntryType.RING_REGISTRY),
+    ]
+    ring_log_entries = [
+        LogEntry(term=1, index=1, cmd={}, type=LogEntryType.CONFIG),
+        LogEntry(term=1, index=2, cmd={}, type=LogEntryType.RING_CONFIG),
+        # Uncommitted ghost: applying this would silently feed stale
+        # ring-config into the SM.
+        LogEntry(term=1, index=3, cmd={}, type=LogEntryType.RING_CONFIG),
+    ]
+
+    # Separate storage mocks for the cluster and ring replays so each
+    # reports its own log + commit_index.
+    cluster_storage = MagicMock(name="cluster_storage")
+    cluster_storage.load_log = MagicMock(return_value=cluster_log_entries)
+    cluster_storage.load_state = MagicMock(
+        return_value={"commit_index": cluster_commit_index}
+    )
+    ring_storage = MagicMock(name="ring_storage")
+    ring_storage.load_log = MagicMock(return_value=ring_log_entries)
+    ring_storage.load_state = MagicMock(
+        return_value={"commit_index": ring_commit_index}
+    )
+
+    # Storage factory: 'cluster' ring_id gets the cluster mock, the
+    # ring_id='jobs' call gets the ring-specific mock.
+    def storage_factory(node_id, _opts, ring_id):
+        if ring_id == "cluster":
+            return cluster_storage
+        return ring_storage
+
+    # Track which indices each SM's apply receives so we can assert the
+    # commit-bound filter actually runs.
+    registry_applied_indices = []
+    membership_applied_indices = []
+    ring_config_applied_indices = []
+
+    registry_sm = MagicMock()
+    registry_sm.apply = MagicMock(
+        side_effect=lambda cmd, index: registry_applied_indices.append(index)
+    )
+    registry_sm.get = MagicMock(
+        return_value={
+            "status": RING_STATUS_ACTIVE,
+            "founding_voters": list(voters),
+        }
+    )
+    membership_sm = MagicMock()
+    membership_sm.apply = MagicMock(
+        side_effect=lambda cmd, index: membership_applied_indices.append(index)
+    )
+    membership_sm.current_voters = MagicMock(return_value=list(voters))
+    ring_config_sm = MagicMock()
+    ring_config_sm.apply = MagicMock(
+        side_effect=lambda cmd, index: ring_config_applied_indices.append(index)
+    )
+    ring_config_sm.replicas = 2
+
+    cache = MagicMock(name="Cache")
+    cache.list = MagicMock(return_value=[])
+
+    with patch(
+        "salt.cluster.consensus.storage.SaltStorage",
+        side_effect=storage_factory,
+        create=False,
+    ), patch(
+        "salt.cluster.consensus.raft.log.RingRegistryStateMachine",
+        return_value=registry_sm,
+        create=False,
+    ), patch(
+        "salt.cluster.consensus.raft.log.MembershipStateMachine",
+        return_value=membership_sm,
+        create=False,
+    ), patch(
+        "salt.cluster.consensus.raft.log.RingConfigStateMachine",
+        return_value=ring_config_sm,
+        create=False,
+    ), patch(
+        "salt.cluster.consensus.raft.log.Log",
+        MagicMock(),
+        create=False,
+    ), patch(
+        "salt.cache.Cache",
+        return_value=cache,
+        create=False,
+    ), patch(
+        "salt.cluster.migration._cluster_node_id",
+        return_value="master-A",
+    ):
+        result = migration.perform_shed(
+            opts,
+            ring="jobs",
+            banks=("data",),
+            subbank_template=None,
+        )
+
+    # Shed completed.
+    assert result["status"] == "ok"
+
+    # Core assertion: index 3 (uncommitted) is NOT applied anywhere.
+    assert 3 not in registry_applied_indices, (
+        "uncommitted RING_REGISTRY entry at index 3 was applied to the "
+        "state machine; perform_shed must bound replay by commit_index"
+    )
+    assert 3 not in membership_applied_indices, (
+        "uncommitted CONFIG entry at index 3 was applied to the "
+        "membership state machine; perform_shed must bound replay by "
+        "commit_index"
+    )
+    assert 3 not in ring_config_applied_indices, (
+        "uncommitted RING_CONFIG entry at index 3 was applied to the "
+        "ring-config state machine; perform_shed must bound replay by "
+        "commit_index"
+    )
+    # Committed indices 1 and 2 DID get through (positive-side assertion).
+    assert registry_applied_indices == [1, 2]
+    assert membership_applied_indices == [1]
+    assert ring_config_applied_indices == [2]
+
+
 def test_perform_shed_replicas_1_matches_primary_only_behaviour(opts):
     """
     Default ``replicas=1``: ``perform_shed`` keeps only the keys whose
