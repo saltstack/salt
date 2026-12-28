@@ -4777,7 +4777,10 @@ class MasterPubServerChannel:
         if not depth:
             return
         try:
-            loop = asyncio.get_event_loop()
+            # Probe for a running loop so we fail loud (and log) if
+            # the dispatch happens from a non-loop thread -- we would
+            # not be able to schedule the follow-up task.
+            asyncio.get_event_loop()
         except RuntimeError:
             log.exception(
                 "cluster-cache-replication: no event loop for pending flush "
@@ -4786,8 +4789,12 @@ class MasterPubServerChannel:
                 depth,
             )
             return
-        loop.create_task(  # noqa: RUF006
-            _crep.flush_pending_for_peer(peer_id, pushers, opts=opts)
+        # [A5] Route through _dispatch_background_task so an exception
+        # in flush_pending_for_peer surfaces at ERROR instead of being
+        # silently attached to a Task that nothing retrieves.
+        _dispatch_background_task(
+            _crep.flush_pending_for_peer(peer_id, pushers, opts=opts),
+            name="flush_pending_for_peer",
         )
 
     def _signal_cluster_ready(self):
@@ -5258,7 +5265,13 @@ class MasterPubServerChannel:
                         request,
                     )
                     return
-                asyncio.create_task(self._handle_collect_request(requester, channels))
+                # [A5] fire-and-forget collect-request handler --
+                # route through the error-logging helper so operators
+                # see a stack trace instead of a silent swallow.
+                _dispatch_background_task(
+                    self._handle_collect_request(requester, channels),
+                    name="handle_collect_request",
+                )
                 return
             if tag.startswith("cluster/peer/join-notify"):
                 # join-notify is encrypted with the shared cluster AES key.
@@ -6175,7 +6188,11 @@ class MasterPubServerChannel:
         # cluster event.
         if tag == "cluster/runner/sync_roots":
             channels = _decode_data().get("channels") or ["file_roots", "pillar_roots"]
-            asyncio.create_task(self._run_root_sync_to_peers(channels))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._run_root_sync_to_peers(channels),
+                name="run_root_sync_to_peers",
+            )
             return
         if tag == "cluster/runner/collect_from_peers":
             # Operator-driven pull of cache contents from peers.  The
@@ -6185,7 +6202,11 @@ class MasterPubServerChannel:
             # side reuses the existing state-sync chunk handler at
             # ``cluster/peer/state-sync-chunk``.
             channels = _decode_data().get("channels") or ["keys", "denied_keys"]
-            asyncio.create_task(self._run_collect_from_peers(channels))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._run_collect_from_peers(channels),
+                name="run_collect_from_peers",
+            )
             return
         if tag == "cluster/runner/shed_unowned_all":
             # Operator-driven fan-out of cluster.shed_unowned.  We
@@ -6194,7 +6215,11 @@ class MasterPubServerChannel:
             # writes a per-master sentinel.  The originator runner
             # subprocess (which fired this event) also ran its own
             # local shed inline -- no need to repeat that here.
-            asyncio.create_task(self._run_shed_unowned_all(_decode_data()))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._run_shed_unowned_all(_decode_data()),
+                name="run_shed_unowned_all",
+            )
             return
         if tag == "cluster/runner/delegate_write":
             # Delegate-on-miss: the EventMonitor on this master saw
@@ -6205,7 +6230,11 @@ class MasterPubServerChannel:
             # replication already delivered the original event to
             # the owner -- this delegate is a safety net for
             # asymmetric topologies (or a guard against bus drops).
-            asyncio.create_task(self._run_delegate_write(_decode_data()))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._run_delegate_write(_decode_data()),
+                name="run_delegate_write",
+            )
             return
         if tag == "cluster/runner/delegate_cache_write":
             # Default cross-master cache replication: the
@@ -6261,7 +6290,11 @@ class MasterPubServerChannel:
             # double-commit because the leader is unique.
             data = _decode_data()
             self._handle_multi_ring_runner_event(tag, data)
-            asyncio.create_task(self._fanout_multi_ring_request(tag, data))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._fanout_multi_ring_request(tag, data),
+                name=f"fanout_multi_ring_request:{tag}",
+            )
             return
         tasks = []
         if not tag.startswith("cluster/peer"):
