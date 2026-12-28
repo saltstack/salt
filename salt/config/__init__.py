@@ -4972,6 +4972,25 @@ def apply_master_config(overrides=None, defaults=None):
                 RESOURCE_GRAINS_BANK,
             )
 
+    # [A12] Pre-P1.2 operators could set a legal
+    # cluster_cache_replication=False + cluster_cache_flush_replication=True
+    # combo (local-only writes, replicated flushes).  P1.2 coupled the
+    # two knobs: flush replication is suppressed when the write knob is
+    # False, so this combo silently drops flushes from fanning out on
+    # upgrade.  Emit a one-time WARN at startup so an operator who had
+    # this combo pre-P1.2 sees it in the master log on first restart.
+    if (
+        opts.get("cluster_cache_replication") is False
+        and opts.get("cluster_cache_flush_replication") is True
+    ):
+        log.warning(
+            "cluster_cache_replication=False suppresses flush replication "
+            "too; peer flushes will not fan out from this master even "
+            "though cluster_cache_flush_replication is True.  Set both "
+            "knobs explicitly if you want local-only writes with "
+            "convergent flushes (see changelog upgrade note for guidance)."
+        )
+
     # Enabling open mode requires that the value be set to True, and
     # nothing else!
     opts["open_mode"] = opts["open_mode"] is True

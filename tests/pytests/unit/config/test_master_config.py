@@ -186,6 +186,30 @@ def test_apply_master_config_warns_on_resource_grains_ring_route(caplog):
     ), f"no A6 WARN captured; records={[r.message for r in caplog.records]!r}"
 
 
+def test_apply_master_config_warns_on_stale_flush_replication_combo(caplog):
+    """
+    [A12 regression]  P1.2 coupled cluster_cache_flush_replication
+    to cluster_cache_replication (flush gate short-circuits when
+    the write knob is False).  An operator who had the legal
+    pre-P1.2 combo
+    (cluster_cache_replication=False +
+     cluster_cache_flush_replication=True)
+    saw their flushes silently stop replicating on upgrade.  A12
+    adds a one-time startup WARN so the operator discovers the
+    semantic shift from their master log on first restart.
+    """
+    defaults = salt.config.DEFAULT_MASTER_OPTS.copy()
+    overrides = {
+        "cluster_cache_replication": False,
+        "cluster_cache_flush_replication": True,
+    }
+    caplog.set_level(logging.WARNING, logger="salt.config")
+    salt.config.apply_master_config(overrides, defaults)
+    assert any(
+        "suppresses flush replication" in rec.message for rec in caplog.records
+    ), f"no A12 combo WARN: {[r.message for r in caplog.records]!r}"
+
+
 def test_apply_master_config_no_warn_on_unrelated_route(caplog):
     """
     [A6 negative control]  A routing table whose entries do NOT
