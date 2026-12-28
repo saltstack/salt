@@ -1303,6 +1303,14 @@ VALID_OPTS = immutabletypes.freeze(
         "fileserver_interval": int,
         "request_channel_timeout": int,
         "request_channel_tries": int,
+        # Outer watchdog budget for the __master_disconnected rebuild
+        # (eval_master + req_channel.connect + _fire_master_minion_start
+        # + _register_resources_with_master).  A stall inside any of
+        # these awaits is cut by asyncio.wait_for and the rebuild is
+        # retried with exponential backoff.  Default 420s = 2 x
+        # request_channel_timeout x request_channel_tries + 60 =
+        # worst-case send budget for two sequential send() calls.
+        "reconnect_rebuild_timeout": int,
         # RSA encryption for minion
         "encryption_algorithm": str,
         # RSA signing for minion
@@ -1397,6 +1405,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "pillar_cache_backend": "disk",
         "request_channel_timeout": 60,
         "request_channel_tries": 3,
+        "reconnect_rebuild_timeout": 420,
         "gpg_cache": False,
         "gpg_cache_ttl": 86400,
         "gpg_cache_backend": "disk",

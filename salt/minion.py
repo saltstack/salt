@@ -26,6 +26,7 @@ from collections import OrderedDict
 
 import tornado
 import tornado.ioloop
+import tornado.locks
 
 import salt
 import salt.beacons
@@ -2048,7 +2049,14 @@ class MinionManager(MinionBase):
         try:
             await asyncio.gather(*[_.handle_event(package) for _ in self.minions])
         except Exception as exc:  # pylint: disable=broad-except
-            log.error("Error dispatching event. %s", exc)
+            # Include the traceback: the historical one-line form hid the
+            # root cause of a terminal reconnect wedge (unhandled
+            # ``SaltReqTimeoutError`` from the ``__master_disconnected``
+            # rebuild).  When the alternative outcome is a silent dead
+            # minion, the ERROR line must carry enough detail to triage
+            # from a log alone -- see the reconnect-wedge fix on
+            # ``Minion._reconnect_rebuild_with_retry``.
+            log.exception("Error dispatching event. %s", exc)
 
     def destroy(self):
         """
@@ -5479,6 +5487,280 @@ class Minion(MinionBase):
                 del self._mine_send_pending[key]
                 del self._mine_send_locks[key]
 
+    async def _reconnect_rebuild(self, data, failback):
+        """
+        Perform the ``eval_master`` + rebuild-subsystems body of the
+        ``__master_disconnected`` handler.
+
+        Factored out of :py:meth:`handle_event` so the rebuild can be
+        wrapped in a watchdog + retry policy
+        (:py:meth:`_reconnect_rebuild_with_retry`) without inlining
+        exception handling into the event dispatcher.
+
+        Semantics preserved from the pre-refactor inline body:
+
+        * On ``eval_master`` exhaustion (``SaltClientError`` from
+          ``master_tries``-finite attempts) -- ``self.connected`` is
+          ``False``, flip ``self.restart = True`` and stop the ioloop.
+          The restart is the operator-observable "give up" path and
+          must not be retried by the wrapper.
+
+        * On ``eval_master`` success -- rebuild the ``req_channel``,
+          reload modules, fire minion-start, re-register salt resources,
+          re-install the ``__master_alive_<master>`` schedule (and
+          failback schedule if configured).  Raises any
+          ``SaltReqTimeoutError`` / ``SaltClientError`` from the
+          follow-on sends; the caller is expected to catch and retry.
+        """
+        # if eval_master finds a new master for us, self.connected
+        # will be True again on successful master authentication
+        master = None
+        try:
+            master, self.pub_channel = await self.eval_master(
+                opts=self.opts,
+                failed=True,
+                failback=failback,
+            )
+        except SaltClientError:
+            # eval_master exhausted all masters.  Fall through to the
+            # restart arm below; do NOT re-raise -- the retry wrapper
+            # must not treat master-exhaustion as a retryable rebuild
+            # failure.
+            pass
+
+        if self.connected:
+            self.opts["master"] = master
+
+            # re-init the subsystems to work with the new master
+            log.info(
+                "Re-initialising subsystems for new master %s",
+                self.opts["master"],
+            )
+
+            self.req_channel = salt.channel.client.AsyncReqChannel.factory(
+                self.opts, io_loop=self.io_loop
+            )
+            await self.req_channel.connect()
+
+            (
+                self.functions,
+                self.returners,
+                self.function_errors,
+                self.executors,
+            ) = self._load_modules()
+            # make the schedule to use the new 'functions' loader
+            self.schedule.functions = self.functions
+            self.pub_channel.on_recv(self._handle_payload)
+            await self._fire_master_minion_start()
+            await self._register_resources_with_master()
+            log.info("Minion is ready to receive requests!")
+
+            # update scheduled job to run with the new master addr
+            if (
+                self.opts["transport"] != "tcp"
+                and self.opts["master_alive_interval"] > 0
+            ):
+                schedule = {
+                    "function": "status.master",
+                    "seconds": self.opts["master_alive_interval"],
+                    "jid_include": True,
+                    "maxrunning": 1,
+                    "return_job": False,
+                    "kwargs": {
+                        "master": self.opts["master"],
+                        "connected": True,
+                    },
+                }
+                self.schedule.modify_job(
+                    name=master_event(type="alive", master=self.opts["master"]),
+                    schedule=schedule,
+                )
+
+                if self.opts["master_failback"] and "master_list" in self.opts:
+                    if self.opts["master"] != self.opts["master_list"][0]:
+                        schedule = {
+                            "function": "status.ping_master",
+                            "seconds": self.opts["master_failback_interval"],
+                            "jid_include": True,
+                            "maxrunning": 1,
+                            "return_job": False,
+                            "kwargs": {"master": self.opts["master_list"][0]},
+                        }
+                        self.schedule.modify_job(
+                            name=master_event(type="failback"),
+                            schedule=schedule,
+                        )
+                    else:
+                        self.schedule.delete_job(
+                            name=master_event(type="failback"), persist=True
+                        )
+        else:
+            self.restart = True
+            self.io_loop.stop()
+
+    async def _reconnect_rebuild_with_retry(self, data, failback):
+        """
+        Watchdog + retry wrapper around :py:meth:`_reconnect_rebuild`.
+
+        The wedge this closes: pre-refactor, an unhandled
+        ``SaltReqTimeoutError`` from the rebuild's follow-on sends
+        (``_fire_master_minion_start`` / ``_register_resources_with_master``)
+        propagated to :py:meth:`MinionManager.handle_event`'s broad-
+        except, which logged a one-liner and swallowed the traceback.
+        The disconnect handler had already deleted the
+        ``__master_alive_<master>`` schedule and left
+        ``self.connected == False``, leaving the ioloop idle with no
+        callback that could retrigger reconnect -- a terminal
+        silent-wedge state.
+
+        Guarantees:
+
+        * **Serialised reentry** -- the wrapper acquires
+          ``self._reconnect_rebuild_lock`` (a :py:class:`tornado.locks.Lock`
+          lazily initialised on first use), so a second
+          ``__master_disconnected`` event that arrives while a rebuild
+          is in flight blocks instead of double-launching.  Inside the
+          lock we re-check ``self.connected and req_channel is not None``
+          -- if a prior retry has already succeeded, the second event
+          no-ops out with ``_reconnect_rebuild_attempts`` reset.
+
+        * **Watchdog** -- the rebuild runs under
+          :py:func:`asyncio.wait_for` with a
+          ``reconnect_rebuild_timeout`` opt-driven budget (default
+          ``420`` s = ``2 x request_channel_timeout x
+          request_channel_tries + 60``).  A stuck
+          ``AsyncReqChannel.send`` inside the rebuild converts from
+          a silent wedge into a logged :py:exc:`asyncio.TimeoutError`
+          + scheduled retry.
+
+        * **Infinite self-rescheduling retry** -- on
+          ``(SaltClientError, SaltReqTimeoutError, asyncio.TimeoutError)``
+          the half-built ``req_channel`` is closed, ``self.connected``
+          is honestly left at ``False``, the ``__master_alive_<master>``
+          schedule is re-installed via ``modify_job`` (upsert) so
+          operator tooling and future external disconnect events find
+          it, and a direct retry is scheduled via
+          ``self.io_loop.call_later`` on this same wrapper.  The retry
+          bypasses the ``if self.connected:`` gate on the disconnect-
+          event arm; it is the actual retry path (the re-installed
+          schedule is belt-and-braces).
+
+        * **Exponential backoff, capped** -- ``delay = min(base *
+          2 ** (attempt - 1), base * 10)`` where ``base =
+          max(1, master_alive_interval or 30)``.  Reaches the cap in 5
+          attempts, well within the historical 45-min CI wedge-impact
+          window.
+
+        * **master-exhaustion is NOT retried** -- :py:meth:`_reconnect_rebuild`
+          catches the ``SaltClientError`` from ``eval_master`` exhaustion
+          internally and flips ``self.restart = True``; the wrapper only
+          sees exceptions raised from the post-``eval_master`` rebuild
+          body.
+        """
+        if not hasattr(self, "_reconnect_rebuild_lock"):
+            self._reconnect_rebuild_lock = tornado.locks.Lock()
+        if not hasattr(self, "_reconnect_rebuild_attempts"):
+            self._reconnect_rebuild_attempts = 0
+        async with self._reconnect_rebuild_lock:
+            # A prior retry may have already restored the connection
+            # (e.g., two near-simultaneous __master_disconnected events).
+            if self.connected and getattr(self, "req_channel", None) is not None:
+                self._reconnect_rebuild_attempts = 0
+                return
+            timeout = self.opts.get(
+                "reconnect_rebuild_timeout",
+                max(
+                    420,
+                    2
+                    * self.opts.get("request_channel_timeout", 60)
+                    * self.opts.get("request_channel_tries", 3)
+                    + 60,
+                ),
+            )
+            try:
+                await asyncio.wait_for(
+                    self._reconnect_rebuild(data, failback),
+                    timeout=timeout,
+                )
+            except (
+                SaltClientError,
+                SaltReqTimeoutError,
+                TimeoutError,
+            ) as exc:
+                self._reconnect_rebuild_attempts += 1
+                base = max(1, self.opts.get("master_alive_interval", 30) or 30)
+                delay = min(
+                    base * 2 ** (self._reconnect_rebuild_attempts - 1),
+                    base * 10,
+                )
+                log.warning(
+                    "Reconnect rebuild to master %s failed "
+                    "(attempt %d): %s; scheduling retry in %ss",
+                    self.opts["master"],
+                    self._reconnect_rebuild_attempts,
+                    exc,
+                    delay,
+                    exc_info=True,
+                )
+                # Close the half-built req_channel so the retry starts
+                # fresh (a torn-down RequestClient refuses re-connect).
+                if getattr(self, "req_channel", None) is not None:
+                    close_async = getattr(self.req_channel, "close_async", None)
+                    if close_async is not None:
+                        try:
+                            await close_async()
+                        except Exception:  # pylint: disable=broad-except
+                            log.debug(
+                                "Error closing half-built req_channel",
+                                exc_info=True,
+                            )
+                    self.req_channel = None
+                # Keep self.connected = False -- honest state so
+                # consumers of the flag (fire_master, _send_req_async,
+                # etc.) treat this minion as disconnected.
+                self.connected = False
+                # Re-install the __master_alive_<master> schedule so
+                # operator tooling (status.master) and future external
+                # __master_disconnected events find it present.  Upsert
+                # semantics (salt/utils/schedule.py:507-521) make this
+                # safe whether or not an entry exists.
+                if (
+                    self.opts["transport"] != "tcp"
+                    and self.opts.get("master_alive_interval", 0) > 0
+                ):
+                    alive_schedule = {
+                        "function": "status.master",
+                        "seconds": self.opts["master_alive_interval"],
+                        "jid_include": True,
+                        "maxrunning": 1,
+                        "return_job": False,
+                        "kwargs": {
+                            "master": self.opts["master"],
+                            "connected": True,
+                        },
+                    }
+                    self.schedule.modify_job(
+                        name=master_event(type="alive", master=self.opts["master"]),
+                        schedule=alive_schedule,
+                    )
+                # Direct retry via io_loop.call_later bypasses the
+                # ``if self.connected:`` gate on the disconnect-event
+                # arm.  Retry is infinite and self-rescheduling (this
+                # same wrapper is the callback) until the rebuild
+                # succeeds.  On success, _reconnect_rebuild_attempts
+                # resets to 0 at the bottom of this coroutine.
+                self.io_loop.call_later(
+                    delay,
+                    lambda: asyncio.ensure_future(
+                        self._reconnect_rebuild_with_retry(data, failback)
+                    ),
+                )
+                return
+            # Rebuild succeeded (or eval_master exhaustion already
+            # flipped restart=True and stopped the ioloop).  Clear the
+            # attempt counter so a future disconnect starts at base.
+            self._reconnect_rebuild_attempts = 0
+
     async def handle_event(self, package):
         """
         Handle an event from the epull_sock (all local minion events)
@@ -5752,86 +6034,20 @@ class Minion(MinionBase):
                         self.req_channel.close()
                     self.req_channel = None
 
-                # if eval_master finds a new master for us, self.connected
-                # will be True again on successful master authentication
-                try:
-                    master, self.pub_channel = await self.eval_master(
-                        opts=self.opts,
-                        failed=True,
-                        failback=tag.startswith(master_event(type="failback")),
-                    )
-                except SaltClientError:
-                    pass
-
-                if self.connected:
-                    self.opts["master"] = master
-
-                    # re-init the subsystems to work with the new master
-                    log.info(
-                        "Re-initialising subsystems for new master %s",
-                        self.opts["master"],
-                    )
-
-                    self.req_channel = salt.channel.client.AsyncReqChannel.factory(
-                        self.opts, io_loop=self.io_loop
-                    )
-                    await self.req_channel.connect()
-
-                    (
-                        self.functions,
-                        self.returners,
-                        self.function_errors,
-                        self.executors,
-                    ) = self._load_modules()
-                    # make the schedule to use the new 'functions' loader
-                    self.schedule.functions = self.functions
-                    self.pub_channel.on_recv(self._handle_payload)
-                    await self._fire_master_minion_start()
-                    await self._register_resources_with_master()
-                    log.info("Minion is ready to receive requests!")
-
-                    # update scheduled job to run with the new master addr
-                    if (
-                        self.opts["transport"] != "tcp"
-                        and self.opts["master_alive_interval"] > 0
-                    ):
-                        schedule = {
-                            "function": "status.master",
-                            "seconds": self.opts["master_alive_interval"],
-                            "jid_include": True,
-                            "maxrunning": 1,
-                            "return_job": False,
-                            "kwargs": {
-                                "master": self.opts["master"],
-                                "connected": True,
-                            },
-                        }
-                        self.schedule.modify_job(
-                            name=master_event(type="alive", master=self.opts["master"]),
-                            schedule=schedule,
-                        )
-
-                        if self.opts["master_failback"] and "master_list" in self.opts:
-                            if self.opts["master"] != self.opts["master_list"][0]:
-                                schedule = {
-                                    "function": "status.ping_master",
-                                    "seconds": self.opts["master_failback_interval"],
-                                    "jid_include": True,
-                                    "maxrunning": 1,
-                                    "return_job": False,
-                                    "kwargs": {"master": self.opts["master_list"][0]},
-                                }
-                                self.schedule.modify_job(
-                                    name=master_event(type="failback"),
-                                    schedule=schedule,
-                                )
-                            else:
-                                self.schedule.delete_job(
-                                    name=master_event(type="failback"), persist=True
-                                )
-                else:
-                    self.restart = True
-                    self.io_loop.stop()
+                # Run the eval_master + rebuild-subsystems body under a
+                # watchdog + retry wrapper.  Pre-refactor, an unhandled
+                # SaltReqTimeoutError from the rebuild's follow-on
+                # sends (_fire_master_minion_start /
+                # _register_resources_with_master) propagated to
+                # MinionManager.handle_event's broad-except, which
+                # logged a one-liner and swallowed the traceback -- a
+                # silent terminal wedge.  _reconnect_rebuild_with_retry
+                # converts that into a logged warning (with traceback)
+                # plus an exponentially-backed-off retry.
+                await self._reconnect_rebuild_with_retry(
+                    data,
+                    failback=tag.startswith(master_event(type="failback")),
+                )
 
         elif tag.startswith(master_event(type="connected")):
             # handle this event only once. otherwise it will pollute the log
