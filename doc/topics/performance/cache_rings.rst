@@ -300,8 +300,14 @@ to realign on-disk state.
 * **shed** keeps a key on *any* of the N replica slots.  A master
   only sheds keys whose replica set does **not** include it.
 
-Operators can see the configured replica factor via
-``cluster.ring_info``'s ``replicas`` field.
+Operators can see the committed replica factor per ring via
+``cluster.rings``.  Every ring's entry in the returned ``rings``
+dict carries a ``replicas`` field.  (``cluster.ring_info``
+deliberately does **not** report ``replicas``: the runner
+subprocess never receives RING_CONFIG applies, so any value it
+could surface would always be the empty-ring default of 1, which
+would mislead operators about actual durability.  See the
+Troubleshooting section below for the stage-2 follow-up.)
 
 ``replicas = N`` only affects keys written **after** the ring-set
 commits.  Pre-existing keys written under ``replicas = 1`` stay on
@@ -396,8 +402,11 @@ Troubleshooting
     Expected in 3008.x.  The runner runs in its own subprocess and
     cannot see the publish-daemon's ring instance; the design puts a
     shared-memory ring behind the runner surface as a later stage
-    (see ``GAPS.md``).  Use ``cluster.rings`` for authoritative ring
-    state and the master log for gate-side state.
+    (see ``GAPS.md``).  ``cluster.ring_info`` is intentionally a stub
+    with a stable shape -- it does NOT surface ``replicas``; use
+    ``cluster.rings`` for authoritative ring state (including the
+    committed replica factor per ring, derived from the per-ring
+    Raft log replay).  Use the master log for gate-side state.
 
 Writes for a routed cache seem to still fan out
     Either the route has not committed (``cluster.routes`` to confirm),
