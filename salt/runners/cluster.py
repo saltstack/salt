@@ -555,6 +555,22 @@ def route_set(data_type, ring):
         raise ValueError("cluster.route_set requires a non-empty 'data_type'")
     if not ring:
         raise ValueError("cluster.route_set requires a non-empty 'ring'")
+    # [P1.3] Operator safety gate: the cache side of ring routing is
+    # N-way but the resource-registry side is still 1-of-N.  Routing
+    # ``resource_grains`` to ``ring`` would make the grain cache
+    # N-way while the backing registry stays 1-of-N -- a dispatcher
+    # that resolves an SRN from a grain match on master-B would then
+    # find a registry MISS on master-B (the SRN lives only on the
+    # primary).  Refuse the configuration; the follow-up PR shipping
+    # resource-registry N-way lifts this gate.
+    if data_type == "resource_grains":
+        raise ValueError(
+            "cluster.route_set: refusing to route 'resource_grains' to a ring. "
+            "The resource-registry side is still 1-of-N while the cache is "
+            "N-way; this split produces grain-match vs registry-lookup "
+            "divergence on non-primary replicas.  Track the follow-up in "
+            "agents/reports/ring-n-way-adv-design.md Finding 4."
+        )
     return _fire_cluster_event(
         "cluster/runner/route_set",
         {"data_type": data_type, "ring_id": ring},

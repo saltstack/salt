@@ -421,6 +421,21 @@ def test_route_set_validates_inputs(_runner_opts):
         cluster_runner.route_set(data_type="jobs", ring="")
 
 
+def test_route_set_rejects_resource_grains_ring_routing(_runner_opts, monkeypatch):
+    """
+    [P1.3 regression] Routing ``resource_grains`` to a ring would
+    produce split durability: the grain cache goes N-way (this PR)
+    but the backing resource-registry stays 1-of-N.  The runner must
+    refuse the configuration with a clear error message.
+    """
+    _runner_opts["cluster_id"] = "test_cluster"
+    fired = _intercept_event_bus(monkeypatch)
+    with pytest.raises(ValueError, match="resource_grains"):
+        cluster_runner.route_set(data_type="resource_grains", ring="any-ring")
+    # The event must NOT have fired -- bail before the ROUTE proposal.
+    assert fired == []
+
+
 def test_ring_set_fires_event_with_partial_update(_runner_opts, monkeypatch):
     _runner_opts["cluster_id"] = "test_cluster"
     fired = _intercept_event_bus(monkeypatch)
