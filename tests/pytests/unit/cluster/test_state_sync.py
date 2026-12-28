@@ -255,6 +255,101 @@ def test_install_bank_chunk_rejects_empty_bank(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# iter_cache_bank_chunks ring-routed ghost-key filter  [P0.3 regression]
+# ---------------------------------------------------------------------------
+
+
+def test_iter_cache_bank_chunks_ring_filters_ghost_keys(monkeypatch):
+    """
+    [P0.3 regression]  A ring-routed bank must only ship keys this
+    master is currently a replica for.
+
+    Scenario: master-A was a replica for key ``ghost`` under a prior
+    ring config, is no longer in the replica set for ``ghost``, but
+    still has ``ghost`` on disk because ``cluster.shed_unowned_all``
+    has not run yet.  A joining master pulls a bank_sync from A.
+    Pre-fix: A ships ``ghost`` + ``mine`` -- the joiner persists both
+    and the stale copy propagates.  Post-fix: A filters through
+    ``HashRing.owns_any(key, self_node)`` on the hardcoded
+    ``resource_index`` ring; only ``mine`` is shipped.
+    """
+    import salt.cluster.ring_membership
+    import salt.utils.resource_registry
+    from salt.cluster.ring import HashRing
+    from salt.cluster.state_sync import iter_cache_bank_chunks
+
+    bank = "resources"
+    # Dict contents: one key this master still replicates, one ghost.
+    # We'll compute the exact key names from a seeded HashRing so the
+    # assertion is deterministic.
+    nodes = ["master-A", "master-B", "master-C"]
+    ring = HashRing(nodes=nodes, replicas=2)
+
+    key_mine = next(
+        k for k in (f"k-{i}" for i in range(500)) if "master-A" in ring.get_replicas(k)
+    )
+    key_ghost = next(
+        k
+        for k in (f"k-{i}" for i in range(500))
+        if "master-A" not in ring.get_replicas(k)
+    )
+
+    # Stub the module-level ring registry so get_ring("resource_index")
+    # returns our 3-node ring.
+    monkeypatch.setattr(
+        salt.cluster.ring_membership,
+        "get_ring",
+        lambda name=None, **_: (
+            ring
+            if name == salt.utils.resource_registry.RESOURCE_INDEX_RING_NAME
+            else HashRing()
+        ),
+    )
+
+    opts = _bank_opts(
+        monkeypatch,
+        {bank: {key_mine: {"v": 1}, key_ghost: {"v": 2}}},
+    )
+    # Mark bank as ring-routed + supply the clustered-master preconditions.
+    opts["id"] = "master-A"
+    opts["cluster_id"] = "cluster-A"
+    opts["cluster_isolated_filesystem"] = True
+    opts["cluster_cache_routing"] = {bank: "ring"}
+
+    chunks = list(iter_cache_bank_chunks(opts, bank))
+    items = [item for chunk in chunks for item in chunk]
+    got_keys = {item["key"] for item in items}
+    assert key_mine in got_keys
+    assert key_ghost not in got_keys, (
+        f"ghost key {key_ghost!r} (replica set {ring.get_replicas(key_ghost)!r} "
+        f"excludes master-A) was shipped in state-sync chunk"
+    )
+
+
+def test_iter_cache_bank_chunks_replicate_bank_ships_everything(monkeypatch):
+    """
+    Negative control for [P0.3]: ``replicate``-mode banks ship every
+    key regardless of ring membership.  The ring filter only applies
+    when the bank's cluster_cache_routing resolves to ``"ring"``.
+    """
+    from salt.cluster.state_sync import iter_cache_bank_chunks
+
+    bank = "minions"
+    opts = _bank_opts(
+        monkeypatch,
+        {bank: {"m1": {"grains": {}}, "m2": {"grains": {}}}},
+    )
+    opts["id"] = "master-A"
+    opts["cluster_id"] = "cluster-A"
+    opts["cluster_isolated_filesystem"] = True
+    opts["cluster_cache_routing"] = {bank: "replicate"}
+
+    chunks = list(iter_cache_bank_chunks(opts, bank))
+    items = [item for chunk in chunks for item in chunk]
+    assert {item["key"] for item in items} == {"m1", "m2"}
+
+
+# ---------------------------------------------------------------------------
 # Original tests resume below
 # ---------------------------------------------------------------------------
 

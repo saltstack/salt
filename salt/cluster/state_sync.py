@@ -312,9 +312,20 @@ def iter_cache_bank_chunks(opts, bank, byte_budget=DEFAULT_BANK_SYNC_CHUNK_BYTES
     good enough for ordering-of-magnitude bounding; the real wire
     size is paid by the Crypticle+msgpack path that encrypts each
     enclosing chunk payload.
+
+    Ring-routed banks are filtered through the ring's any-replica
+    predicate so a sender only ships keys it is currently a replica
+    for.  Without the filter a master that WAS a replica under a
+    prior ring config (and still has the key on disk because shed
+    hasn't run) would ship those ghost keys to a joining peer -- the
+    joiner then persists them and the stale copy propagates.  See
+    :func:`_ring_filter` for the lookup; non-ring banks pass through
+    unchanged.
     """
     cache_driver = opts.get("cache") or opts.get("keys.cache_driver")
     cache = salt.cache.Cache(opts, driver=cache_driver)
+
+    key_ok = _ring_bank_key_filter(opts, bank)
 
     pairs = []
     try:
@@ -327,6 +338,9 @@ def iter_cache_bank_chunks(opts, bank, byte_budget=DEFAULT_BANK_SYNC_CHUNK_BYTES
                 pairs.append((key, value))
         except salt.exceptions.SaltCacheError:
             pairs = []
+
+    if key_ok is not None:
+        pairs = [(k, v) for k, v in pairs if key_ok(k)]
 
     if not pairs:
         yield []
@@ -347,6 +361,66 @@ def iter_cache_bank_chunks(opts, bank, byte_budget=DEFAULT_BANK_SYNC_CHUNK_BYTES
         chunk_bytes += entry_bytes
     if chunk:
         yield chunk
+
+
+def _ring_bank_key_filter(opts, bank):
+    """
+    Return a ``callable(key) -> bool`` that admits only keys this
+    master currently replicates for *bank*, or ``None`` if the bank is
+    not ring-routed.
+
+    Non-ring banks (``replicate``, ``none``, unknown) return ``None``
+    so the caller streams the bank unfiltered.  Ring-routed banks
+    return a predicate that consults the hardcoded
+    ``resource_index`` ring via :meth:`HashRing.owns_any` -- keys
+    whose replica set excludes this master are filtered out as
+    ghosts (e.g., leftover from a prior ring configuration).
+
+    The ``resource_index`` ring is the only ring consulted for cache
+    routing in the current implementation (see adv-design Finding 6
+    "Hardcoded ``resource_index`` ring" for the follow-up tracking
+    per-bank ring lookup).  If the ring is empty or this master has
+    no ``id`` resolved the filter answers ``True`` for every key so
+    the pre-N-way behaviour (broadcast) is preserved.
+    """
+    import salt.cache  # pylint: disable=import-outside-toplevel
+    import salt.cluster  # pylint: disable=import-outside-toplevel
+    import salt.cluster.ring_membership  # pylint: disable=import-outside-toplevel
+    import salt.config  # pylint: disable=import-outside-toplevel
+
+    routing = salt.config.get_cluster_cache_routing(opts)
+    mode = salt.cache._resolve_bank_routing(routing, bank)
+    if mode != "ring":
+        return None
+
+    # The only ring currently consulted for cache routing.
+    import salt.utils.resource_registry  # pylint: disable=import-outside-toplevel
+
+    ring = salt.cluster.ring_membership.get_ring(
+        salt.utils.resource_registry.RESOURCE_INDEX_RING_NAME
+    )
+    if ring is None or not ring.nodes():
+        # Empty ring: pre-N-way broadcast semantics -- treat every key
+        # as owned so the bank still state-syncs.  An empty ring on
+        # the sender means the cluster never configured ring routing
+        # anyway, so no ghost keys exist to filter.
+        return None
+    self_node = opts.get("id") and salt.cluster.node_id(opts)
+    if self_node is None:
+        return None
+
+    def _predicate(key):
+        try:
+            return ring.owns_any(key, self_node)
+        except Exception:  # pylint: disable=broad-except
+            # Defensive: never hide a key behind a hash-failure.
+            # xxhash can raise TypeError on unhashable keys (same root
+            # cause as the bank-wide flush crash fixed in P0.1); in
+            # that unlikely case ship the key so we never silently
+            # drop data in the state-sync path.
+            return True
+
+    return _predicate
 
 
 def install_bank_sync_chunk(opts, bank, items):
