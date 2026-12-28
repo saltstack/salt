@@ -556,6 +556,14 @@ class Cache:
             return
         if not opts.get("cluster_isolated_filesystem"):
             return
+        # [P1.2] Flush replication is a subset of cache replication:
+        # if write replication is disabled, flushes replicating
+        # produces the silent-empty-peer scenario (A's writes stay
+        # local, A's flushes still reach B/C and delete legitimate
+        # peer-local copies).  Couple the two knobs: writes-off
+        # implies flushes-off.
+        if opts.get("cluster_cache_replication") is False:
+            return
         if opts.get("cluster_cache_flush_replication") is False:
             return
         from salt.config import (

@@ -2163,6 +2163,15 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         # want to keep the pre-flush-replication behaviour (flushes
         # stay local, peers converge on next write or next shed) can
         # set this False in master config.
+        #
+        # Flush replication is a subset of cache replication:
+        # ``cluster_cache_replication=False`` disables flush
+        # replication regardless of this knob's value.  The two knobs
+        # are consulted on both the originator-outbound side AND the
+        # peer-inbound side, so setting either False on a given master
+        # fully opts THAT master out of flush cross-traffic (it will
+        # not fan outbound flushes to peers, and it will drop any
+        # inbound flushes from peers).
         "cluster_cache_flush_replication": True,
         # Per-bank routing dict; ``"jobs": "ring"`` default is merged
         # in ``apply_master_config`` so operator overrides can still

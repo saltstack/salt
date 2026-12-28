@@ -1622,6 +1622,30 @@ def _handle_delegate_cache_flush(opts, payload):
     """
     if payload.get("originating_master") == opts.get("id"):
         return False
+    # [P1.2] Honour the local opt-out knobs on the receive side too.
+    # An operator who set cluster_cache_replication=False (or
+    # cluster_cache_flush_replication=False) on THIS master expects
+    # no peer cross-traffic to mutate local cache state.  The
+    # originator-side gate suppresses OUTBOUND fanout; this gate
+    # suppresses INBOUND application.  Without this, a peer that
+    # left both knobs defaulted-True can still delete keys off a
+    # replication-opted-out master.
+    if opts.get("cluster_cache_replication") is False:
+        log.debug(
+            "cache-replicate: dropping incoming flush for %s/%s; "
+            "cluster_cache_replication is disabled locally",
+            payload.get("bank"),
+            payload.get("key"),
+        )
+        return False
+    if opts.get("cluster_cache_flush_replication") is False:
+        log.debug(
+            "cache-replicate: dropping incoming flush for %s/%s; "
+            "cluster_cache_flush_replication is disabled locally",
+            payload.get("bank"),
+            payload.get("key"),
+        )
+        return False
     bank = payload.get("bank")
     if not bank:
         log.warning(

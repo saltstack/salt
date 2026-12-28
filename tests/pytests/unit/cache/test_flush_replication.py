@@ -300,3 +300,103 @@ def test_handle_delegate_cache_flush_missing_bank_drops(cluster_opts):
         applied = handler(cluster_opts, payload)
     assert applied is False
     assert cache_flush.call_count == 0
+
+
+# ---------------------------------------------------------------------------
+# [P1.2] Outbound knob matrix + inbound opt-out
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cache_repl,flush_repl,expect_fanout",
+    [
+        (True, True, True),
+        (True, False, False),
+        # write replication OFF -> flush replication ALSO off, regardless
+        # of the flush knob's value.  Flipping only the flush knob while
+        # leaving writes disabled produced the silent-empty-peer
+        # scenario (A's writes stay local, A's flushes still reach B/C
+        # and delete legitimate copies).
+        (False, True, False),
+        (False, False, False),
+    ],
+    ids=[
+        "cache=T_flush=T_fanout",
+        "cache=T_flush=F_suppressed",
+        "cache=F_flush=T_suppressed",
+        "cache=F_flush=F_suppressed",
+    ],
+)
+def test_flush_outbound_knob_matrix(
+    cluster_opts, cache_repl, flush_repl, expect_fanout
+):
+    """
+    [P1.2 regression] The outbound ``_maybe_replicate_flush`` gate
+    must honour BOTH ``cluster_cache_replication`` and
+    ``cluster_cache_flush_replication``.  If either is False the
+    fan-out is suppressed -- the two knobs are coupled, not
+    independent.
+    """
+    cluster_opts["cluster_cache_replication"] = cache_repl
+    cluster_opts["cluster_cache_flush_replication"] = flush_repl
+    cache = _build_cache_with_mocked_driver(cluster_opts)
+    peer_flush = MagicMock(name="fire_peer_cache_flush")
+    with patch(
+        "salt.cache._cluster_replicator.fire_peer_cache_flush",
+        peer_flush,
+        create=False,
+    ):
+        cache.flush("grains", "minion-1")
+    if expect_fanout:
+        assert peer_flush.call_count == 1
+    else:
+        assert peer_flush.call_count == 0
+    # Local driver flush always runs regardless of the knob matrix.
+    assert cache._modules[f"{cache.driver}.flush"].call_count == 1
+
+
+def test_handle_delegate_cache_flush_drops_when_local_flush_replication_disabled(
+    cluster_opts,
+):
+    """
+    [P1.2 regression]  Inbound opt-out: if this master has
+    ``cluster_cache_flush_replication=False``, peer-originated flushes
+    must be dropped.  Pre-fix the handler only honoured the
+    originator-side opt -- a peer that set the opt to False would
+    still have its local cache mutated by any peer that had the opt
+    default-True.
+    """
+    cluster_opts["cluster_cache_flush_replication"] = False
+    handler = _import_flush_handler()
+    cache_flush = MagicMock(name="cache.flush")
+    payload = {
+        "bank": "grains",
+        "key": "minion-1",
+        "originating_master": "master-2",
+    }
+    with patch("salt.cache.Cache.flush", cache_flush):
+        applied = handler(cluster_opts, payload)
+    assert applied is False
+    assert cache_flush.call_count == 0
+
+
+def test_handle_delegate_cache_flush_drops_when_local_cache_replication_disabled(
+    cluster_opts,
+):
+    """
+    [P1.2 regression]  Inbound opt-out: a master with
+    ``cluster_cache_replication=False`` also drops incoming flushes
+    even if ``cluster_cache_flush_replication`` is True (default).
+    """
+    cluster_opts["cluster_cache_replication"] = False
+    handler = _import_flush_handler()
+    cache_flush = MagicMock(name="cache.flush")
+    payload = {
+        "bank": "grains",
+        "key": "minion-1",
+        "originating_master": "master-2",
+    }
+    with patch("salt.cache.Cache.flush", cache_flush):
+        applied = handler(cluster_opts, payload)
+    assert applied is False
+    assert cache_flush.call_count == 0
