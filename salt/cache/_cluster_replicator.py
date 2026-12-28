@@ -1003,6 +1003,74 @@ def _shutdown_peer_apply_executors():
 atexit.register(_shutdown_peer_apply_executors)
 
 
+# [P1.1] Per-(originating_master, bank) FIFO executors for peer-side
+# cache write + flush apply.  The default shared ThreadPoolExecutor
+# guarantees task-submission ordering but NOT task-completion ordering,
+# so a fast flush can run before an earlier-submitted slow store on the
+# same (bank, key).  On localfs that results in: flush is a no-op (file
+# not written yet), subsequent store creates the file -> flush is lost,
+# peer diverges from originator.
+#
+# A single-worker executor per (originating_master, bank) gives natural
+# FIFO ordering for every event dispatched through this function, which
+# preserves the originator's write-then-flush ordering on the peer.
+# The sender-side per-peer latch already gives in-order DELIVERY to the
+# peer; this executor gives in-order APPLICATION on the peer.
+#
+# Keyed on (originating_master, bank) -- NOT per-key -- to bound memory:
+# per-key would be unbounded in the number of minion IDs; per-bank is
+# bounded by the small number of operator-configured banks.  Different
+# banks (or different originators) run in parallel; same-bank-same-key
+# from a given originator serialises FIFO.
+_CACHE_APPLY_EXECUTORS = {}
+_CACHE_APPLY_EXECUTORS_GUARD = threading.Lock()
+
+
+def _get_cache_apply_executor(originating_master, bank):
+    """
+    Return the dedicated single-worker executor for peer-side cache
+    write/flush apply keyed on (originating_master, bank).
+
+    Created lazily on first use.  Different originating masters / banks
+    each get their own executor and run in parallel; same-originator-
+    same-bank traffic serialises FIFO so the originator's write-then-
+    flush ordering is preserved on the peer.
+    """
+    # Normalise the key so a missing originator or bank still produces a
+    # stable tuple -- a payload without originating_master falls into a
+    # single serialised stream rather than every invocation sharing the
+    # default executor with no ordering.
+    exec_key = (originating_master or "", bank or "")
+    with _CACHE_APPLY_EXECUTORS_GUARD:
+        executor = _CACHE_APPLY_EXECUTORS.get(exec_key)
+        if executor is None:
+            # Bank names may contain '/' and other characters that the
+            # thread-name prefix normalises; truncate to keep the
+            # prefix readable.
+            prefix = f"cache-apply-{(bank or 'default')[:16]}"
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=prefix,
+            )
+            _CACHE_APPLY_EXECUTORS[exec_key] = executor
+    return executor
+
+
+def _shutdown_cache_apply_executors():
+    """Best-effort teardown of every per-(originator, bank) apply executor."""
+    with _CACHE_APPLY_EXECUTORS_GUARD:
+        execs = list(_CACHE_APPLY_EXECUTORS.values())
+        _CACHE_APPLY_EXECUTORS.clear()
+    for ex in execs:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
+atexit.register(_shutdown_cache_apply_executors)
+
+
 def _handle_cache_key(opts):
     """Compose a (sock_dir, master_id, pid) key for the handle cache."""
     return (opts.get("sock_dir"), opts.get("id"), os.getpid())

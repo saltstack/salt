@@ -694,6 +694,59 @@ async def test_replicas_1_collapses_to_single_peer_publish(originator_opts):
 
 
 # ---------------------------------------------------------------------------
+# Section 7a -- Per-(originator, bank) FIFO executor preserves write/flush
+# ordering on the peer apply side  [P1.1 regression]
+# ---------------------------------------------------------------------------
+
+
+def test_cache_apply_executor_preserves_write_flush_order(peer_opts_b):
+    """
+    [P1.1 regression]  Submit a slow write and a fast flush to the
+    per-(originator, bank) executor in that order.  The flush MUST
+    complete AFTER the write (FIFO) so a write-then-flush on the
+    originator produces a write-then-flush on the peer -- otherwise
+    a flush-before-write race on the peer's shared executor loses
+    the flush (fast flush is a no-op on an absent key, then the
+    write creates the key, and the originator's intended deletion
+    is lost).
+
+    Mirrors the Finding 1 adversary repro from
+    agents/reports/ring-n-way-adv-race.md -- but asserts on actual
+    FIFO completion order rather than a wall-clock race window.
+    """
+    import time
+
+    executor = replicator._get_cache_apply_executor("master-A", BANK)
+    # Serialised order of task completions.
+    completed = []
+
+    def _slow_write():
+        # Give the flush plenty of time to overtake if it is going to.
+        time.sleep(0.05)
+        completed.append("write")
+
+    def _fast_flush():
+        completed.append("flush")
+
+    # Submit write first, then flush.  FIFO guarantee: write
+    # completes before flush.
+    write_fut = executor.submit(_slow_write)
+    flush_fut = executor.submit(_fast_flush)
+    # Join.
+    write_fut.result(timeout=5)
+    flush_fut.result(timeout=5)
+
+    assert completed == ["write", "flush"]
+    # Executors for different (originator, bank) are distinct so
+    # inter-bank traffic parallelises.
+    other = replicator._get_cache_apply_executor("master-A", "other-bank")
+    assert other is not executor
+    # Same (originator, bank) returns the SAME executor so successive
+    # submissions share the FIFO queue.
+    assert replicator._get_cache_apply_executor("master-A", BANK) is executor
+
+
+# ---------------------------------------------------------------------------
 # Section 7 -- Bank-wide flush under ring routing must round-trip cleanly
 # [P0.1 regression]
 # ---------------------------------------------------------------------------

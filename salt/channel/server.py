@@ -4983,8 +4983,26 @@ class MasterPubServerChannel:
                         extra={"handler": "delegate-cache-write"},
                     )
                     return
+                # [P1.1] Route through a per-(originator, bank) single-
+                # worker executor so write+flush on the same key land
+                # on this peer in originator-submission (FIFO) order.
+                # The default shared executor guarantees SUBMISSION
+                # order but not COMPLETION order -- fast flush can
+                # overtake slow preceding store and lose the flush.
+                import salt.cache._cluster_replicator as _crep  # pylint: disable=import-outside-toplevel
+
                 loop = asyncio.get_event_loop()
-                loop.run_in_executor(None, self._handle_delegate_cache_write, payload)
+                executor = _crep._get_cache_apply_executor(
+                    (
+                        payload.get("originating_master")
+                        if isinstance(payload, dict)
+                        else None
+                    ),
+                    payload.get("bank") if isinstance(payload, dict) else None,
+                )
+                loop.run_in_executor(
+                    executor, self._handle_delegate_cache_write, payload
+                )
                 return
             if tag.startswith("cluster/peer/delegate-cache-flush"):
                 # Cross-master cache-flush replication arrival: another
@@ -5009,8 +5027,26 @@ class MasterPubServerChannel:
                         extra={"handler": "delegate-cache-flush"},
                     )
                     return
+                # [P1.1] Same per-(originator, bank) FIFO executor as
+                # the write path above.  Keyed identically so a write
+                # and a subsequent flush from the same originator for
+                # the same bank serialise on the SAME worker thread
+                # -- the flush cannot complete before the earlier
+                # write.
+                import salt.cache._cluster_replicator as _crep  # pylint: disable=import-outside-toplevel
+
                 loop = asyncio.get_event_loop()
-                loop.run_in_executor(None, self._handle_delegate_cache_flush, payload)
+                executor = _crep._get_cache_apply_executor(
+                    (
+                        payload.get("originating_master")
+                        if isinstance(payload, dict)
+                        else None
+                    ),
+                    payload.get("bank") if isinstance(payload, dict) else None,
+                )
+                loop.run_in_executor(
+                    executor, self._handle_delegate_cache_flush, payload
+                )
                 return
             if tag.startswith("cluster/peer/delegate-resource-register-write"):
                 # Cross-master resource-registry replication arrival:
