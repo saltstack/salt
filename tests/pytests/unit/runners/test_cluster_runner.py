@@ -520,6 +520,44 @@ def test_ring_set_rejects_on_unknown_ring(_runner_opts, monkeypatch):
     assert fired == []
 
 
+def test_ring_set_accepts_master_suffixed_opts_id(_runner_opts, monkeypatch, tmp_path):
+    """
+    [A1 regression]  ``apply_master_config`` appends ``_master`` to
+    ``opts["id"]`` when no explicit ``id:`` is configured.  The
+    cluster-wide node id (what Raft service uses to key storage and
+    to write into founding_voters) is the STRIPPED form -- see
+    ``salt.cluster.node_id``.
+
+    Pre-fix the P1.4 preflight compared the raw ``opts["id"]`` -> for
+    every master without explicit ``id:``, the check was e.g.
+    ``"m1_master" not in ["m1","m2","m3"]`` -> raised ValueError.
+    Effectively broke ``cluster.ring_set`` on every production master
+    that relied on the default ``_master`` suffix.
+
+    This test seeds storage keyed by the STRIPPED node id ("m1"), the
+    same way the raft service in the publish daemon keys its storage
+    via ``salt.cluster.node_id(opts)``.  The runner's ``__opts__["id"]``
+    is set to the raw suffixed form ("m1_master") -- mirroring what
+    ``apply_master_config`` produces when no explicit ``id:`` is in
+    master.conf.
+
+    Post-fix the preflight strips the suffix before BOTH the storage
+    lookup AND the voter comparison, so the event fires.
+    """
+    _runner_opts["cluster_id"] = "test_cluster"
+    _runner_opts["id"] = "m1_master"
+    # ``_seed_registry_and_ring_membership`` keys storage off
+    # ``opts["interface"]``; we want storage keyed by the STRIPPED
+    # node_id so it matches how the daemon writes it in production.
+    _runner_opts["interface"] = "m1"
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=["m1", "m2", "m3"]
+    )
+    fired = _intercept_event_bus(monkeypatch)
+    cluster_runner.ring_set(name="jobs", replicas=3)
+    assert fired == [("cluster/runner/ring_set", {"ring_id": "jobs", "replicas": 3})]
+
+
 # ---------------------------------------------------------------------------
 # cluster.shed_unowned — migration "going in" runner (slice 7)
 # ---------------------------------------------------------------------------

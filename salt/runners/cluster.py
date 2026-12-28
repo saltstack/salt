@@ -1024,6 +1024,7 @@ def _assert_ring_hosted_locally_or_raise(ring_name):
     mode (not-a-member) while letting the softer "I'm a follower, I
     will forward" case succeed.
     """
+    import salt.cluster  # pylint: disable=import-outside-toplevel
     from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
         RING_STATUS_ACTIVE,
         Log,
@@ -1034,7 +1035,17 @@ def _assert_ring_hosted_locally_or_raise(ring_name):
         SaltStorage,
     )
 
-    node_id = __opts__.get("id") or __opts__.get("interface") or "unknown"
+    # [A1] Route node_id through salt.cluster.node_id() so the
+    # ``_master`` suffix added by ``apply_master_config`` when no
+    # explicit ``id`` is configured is stripped before comparing against
+    # the ring's founding_voters list.  Pre-fix the raw ``opts["id"]``
+    # was e.g. ``"m1_master"`` while voters were ``["m1","m2","m3"]``,
+    # so the check raised ValueError for every legitimate call made on
+    # a master that did not set ``id:`` explicitly.
+    if __opts__.get("id"):
+        node_id = salt.cluster.node_id(__opts__)
+    else:
+        node_id = __opts__.get("interface") or "unknown"
     registry_sm = RingRegistryStateMachine()
     storage = SaltStorage(node_id, __opts__)
     log_ = Log(
