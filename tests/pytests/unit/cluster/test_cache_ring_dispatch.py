@@ -497,3 +497,44 @@ async def test_flush_ring_dispatch_bank_wide_broadcasts(opts):
     assert "target_master" not in kwargs
     # The fix must NOT call get_replicas for the bank-wide path.
     assert ring.get_replicas.call_count == 0
+
+
+async def test_flush_ring_dispatch_bank_wide_logs_info(opts, caplog):
+    """
+    [A14 regression]  Bank-wide flush under ring routing now
+    broadcasts via publish_cache_flush -- a high-impact operation
+    (drops every peer's local slice of the bank) that previously
+    fired silently.  A14 adds an INFO log so operators see the
+    cross-cluster eviction when it happens.
+    """
+    caplog.set_level("INFO")
+
+    channel = salt.channel.server.MasterPubServerChannel.__new__(
+        salt.channel.server.MasterPubServerChannel
+    )
+    channel.opts = opts
+    channel.publish_cache_flush = AsyncMock(name="publish_cache_flush")
+    ring = _make_ring_with_spied_methods(
+        ["master-A", "master-B", "master-C"], replicas=2
+    )
+    payload = {
+        "bank": "grains",
+        "key": None,
+        "originating_master": "master-A",
+        "write_kind": "ring",
+    }
+    with patch(
+        "salt.cache._cluster_replicator._get_resource_index_ring",
+        return_value=ring,
+    ), patch(
+        "salt.cluster.node_id",
+        return_value="master-A",
+    ):
+        await channel._run_delegate_cache_flush_ring(payload)
+
+    assert any(
+        "bank-wide flush" in rec.message
+        and "broadcasting" in rec.message
+        and "'grains'" in rec.message
+        for rec in caplog.records
+    ), f"no A14 INFO captured; records={[r.message for r in caplog.records]!r}"

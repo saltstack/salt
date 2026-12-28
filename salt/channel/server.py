@@ -3340,6 +3340,17 @@ class MasterPubServerChannel:
             # Bank-wide flush: fan to every peer so each drops its
             # slice.  get_replicas(None) would TypeError; broadcast is
             # the correct semantic anyway.
+            # [A14] INFO log so operators see a bank-wide cross-cluster
+            # eviction when it happens -- the broadcast is high-impact
+            # (drops every replica's local slice) and used to fire
+            # silently under a fire-and-forget asyncio task.
+            log.info(
+                "cache-replicate: bank-wide flush under ring routing "
+                "for bank=%r originator=%r; broadcasting to all peers "
+                "(each will drop its local slice)",
+                bank,
+                originating_master,
+            )
             await self.publish_cache_flush(bank, key, originating_master)
             return
         ring = salt.cache._cluster_replicator._get_resource_index_ring()
