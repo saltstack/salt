@@ -55,27 +55,59 @@ def test_ring_info_after_rebuild():
     assert info["vnodes"] >= 1
 
 
-def test_ring_info_reports_replicas_factor():
+def test_ring_info_does_not_report_replicas_field():
     """
-    [P2.4 regression] ``ring_info`` must surface the configured
-    ``replicas`` factor so operators can see N-way durability without
-    tailing logs.  Pre-fix the runner returned nodes/vnodes only;
-    operators who ran ``cluster.ring_set replicas=3`` had no way to
-    confirm from the runner surface that the change applied.
-    """
-    # Build a ring with replicas=3 and verify the runner surfaces it.
-    ring_membership.rebuild(["m1", "m2", "m3"], replicas=3)
-    info = cluster_runner.ring_info()
-    assert info["replicas"] == 3
+    [A2 regression] ``ring_info`` must NOT expose a ``replicas``
+    field.  Pre-A2 (post-P2.4) the field was sourced from the runner
+    subprocess's empty HashRing's ``_replicas`` attribute, which is
+    always 1 regardless of what ``cluster.ring_set replicas=N``
+    actually committed.  Operators who trusted the field made wrong
+    scaling decisions.
 
-
-def test_ring_info_reports_default_replicas_on_empty_ring():
-    """
-    A fresh empty ring defaults to replicas=1 -- the pre-N-way
-    behaviour.  Runner reports 1, not a missing key or None.
+    The committed replicas factor lives in the per-ring Raft log; the
+    authoritative surface is ``cluster.rings`` (see A2 test coverage
+    there).  ``ring_info`` is a stub until stage 2 shares the ring
+    across the runner subprocess + daemon.
     """
     info = cluster_runner.ring_info()
-    assert info["replicas"] == 1
+    assert "replicas" not in info
+    # Shape also verified: the authoritative keys are still present.
+    assert set(info) == {"is_clustered", "node_count", "nodes", "vnodes"}
+
+
+def test_rings_surfaces_committed_replicas_factor(_runner_opts):
+    """
+    [A2 regression]  ``cluster.rings`` replays the per-ring Raft log
+    and surfaces the committed ``replicas`` factor from the
+    RingConfigStateMachine.  Pre-A2 (post-P2.4) the only replicas
+    surface was ``ring_info``, which lied.  Post-A2 the authoritative
+    surface is this one.
+    """
+    node_id = _runner_opts["id"]
+    # Seed the cluster registry with an active ring.
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    # Commit a RING_CONFIG into the ring's own log and persist the
+    # ring's commit_index so the replay honours it.
+    from salt.cluster.consensus.raft.log import LogEntry, LogEntryType
+    from salt.cluster.consensus.storage import SaltStorage
+
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    ring_storage.append_log(
+        LogEntry(
+            term=1,
+            index=1,
+            cmd={"replicas": 3, "members": "voters"},
+            type=LogEntryType.RING_CONFIG,
+        )
+    )
+    # Mark the entry committed; absent this the commit_bound guard
+    # would skip the entry.
+    ring_storage.save_state(term=1, voted_for=None, commit_index=1)
+
+    result = cluster_runner.rings()
+    assert result["rings"]["jobs"]["replicas"] == 3
 
 
 def test_ring_set_validates_required_name():
@@ -895,9 +927,21 @@ def test_rings_surfaces_active_and_destroyed_entries(_runner_opts):
     )
 
     result = cluster_runner.rings()
+    # [A2] Each ring entry now carries ``replicas`` -- the committed
+    # factor from the per-ring Raft log's RingConfigStateMachine.
+    # Rings that have never had ``cluster.ring_set replicas=N``
+    # committed report 1 (pre-N-way default).
     assert result["rings"] == {
-        "jobs": {"founding_voters": ["m1", "m2", "m3"], "status": "active"},
-        "events": {"founding_voters": ["m1", "m2"], "status": "destroyed"},
+        "jobs": {
+            "founding_voters": ["m1", "m2", "m3"],
+            "status": "active",
+            "replicas": 1,
+        },
+        "events": {
+            "founding_voters": ["m1", "m2"],
+            "status": "destroyed",
+            "replicas": 1,
+        },
     }
     assert result["active_rings"] == ["jobs"]
     assert result["registry_version"] == 2

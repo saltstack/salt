@@ -135,6 +135,12 @@ def rings():
     same answer, but during a membership change a follower may lag
     by a heartbeat.
 
+    For each active ring the per-ring Raft log is also replayed to
+    surface the committed ``replicas`` factor; this mirrors what
+    ``cluster.shed_unowned`` reads to build its ``HashRing``.  Rings
+    with no committed ``RING_CONFIG`` report ``replicas=1``
+    (pre-N-way default).
+
     Output:
 
     .. code-block:: python
@@ -145,6 +151,7 @@ def rings():
                 "<ring_id>": {
                     "founding_voters": [str, ...],
                     "status":          "active" | "destroyed",
+                    "replicas":        int,  # committed replica factor
                 },
                 ...
             },
@@ -160,16 +167,21 @@ def rings():
 
     .. versionadded:: 3009.0
     """
+    import salt.cluster  # pylint: disable=import-outside-toplevel
     from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
         Log,
         LogEntryType,
+        RingConfigStateMachine,
         RingRegistryStateMachine,
     )
     from salt.cluster.consensus.storage import (  # pylint: disable=import-outside-toplevel
         SaltStorage,
     )
 
-    node_id = __opts__.get("id") or __opts__.get("interface") or "unknown"
+    if __opts__.get("id"):
+        node_id = salt.cluster.node_id(__opts__)
+    else:
+        node_id = __opts__.get("interface") or "unknown"
     registry_sm = RingRegistryStateMachine()
     storage = SaltStorage(node_id, __opts__)
     log_ = Log(
@@ -180,9 +192,47 @@ def rings():
         if entry.type == LogEntryType.RING_REGISTRY:
             registry_sm.apply(entry.cmd, index=entry.index)
 
+    # [A2] For every known ring, replay the ring's own Raft log and
+    # extract the committed ``replicas`` from RingConfigStateMachine.
+    # Bounded by the ring's persisted ``commit_index`` -- mirrors the
+    # same shape as ``migration.perform_shed`` so an uncommitted
+    # RING_CONFIG does not leak a mis-advertised replicas value.
+    enriched = {}
+    for ring_id, entry in registry_sm.rings().items():
+        ring_replicas = 1
+        try:
+            ring_storage = SaltStorage(node_id, __opts__, ring_id=ring_id)
+            ring_state = ring_storage.load_state()
+            ring_commit_bound = ring_state.get("commit_index", -1)
+            ring_config_sm = RingConfigStateMachine()
+            for ring_entry in ring_storage.load_log():
+                if ring_commit_bound >= 0 and ring_entry.index > ring_commit_bound:
+                    continue
+                cmd = ring_entry.cmd
+                if isinstance(cmd, (bytes, bytearray, memoryview)):
+                    import json  # pylint: disable=import-outside-toplevel
+
+                    try:
+                        cmd = json.loads(bytes(cmd).decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                if ring_entry.type == LogEntryType.RING_CONFIG:
+                    ring_config_sm.apply(cmd, index=ring_entry.index)
+            ring_replicas = int(ring_config_sm.replicas)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Per-ring failure must not nuke the full rings() answer.
+            log.warning(
+                "cluster.rings: could not replay ring %r replicas: %s",
+                ring_id,
+                exc,
+            )
+        new_entry = dict(entry)
+        new_entry["replicas"] = ring_replicas
+        enriched[ring_id] = new_entry
+
     return {
         "node_id": node_id,
-        "rings": registry_sm.rings(),
+        "rings": enriched,
         "active_rings": registry_sm.active_rings(),
         "registry_version": registry_sm.registry_version,
     }
@@ -392,15 +442,7 @@ def ring_info():
             "node_count":   int,
             "nodes":        [str, ...],   # sorted
             "vnodes":       int,
-            "replicas":     int,   # configured replica factor (N-way)
         }
-
-    [P2.4] added ``replicas``: the committed replica factor from the
-    RingConfigStateMachine, as cached on the local ``HashRing``.  A
-    fresh ring that has never had ``cluster.ring_set replicas=N``
-    applied reports ``replicas=1`` (pre-N-way default).  A full
-    "under-replicated keys" healthcheck is still deferred; see
-    adv-operator Finding H1.
 
     Note that runners run in their own subprocess; the ring instance
     they see is **not** the publish daemon's ring.  In the current
@@ -409,6 +451,11 @@ def ring_info():
     introduces a process-shared ring (see ``GAPS.md``).  The signature
     is stable so the caller's contract does not change when the
     backing source does.
+
+    For the committed ``replicas`` factor per ring, use
+    :func:`rings` -- it replays the per-ring Raft log and reports the
+    authoritative configuration (``ring_info`` cannot, because its
+    source is the empty subprocess ring).
 
     CLI Example:
 
@@ -421,17 +468,17 @@ def ring_info():
     from salt.cluster import ring_membership  # pylint: disable=import-outside-toplevel
 
     ring = ring_membership.get_ring()
-    # ``_replicas`` is HashRing's internal attribute; expose it via the
-    # runner surface so operators can see the configured durability
-    # target without tailing logs.  Absent the attribute (defensive
-    # against future renames) report 1 (the historical default).
-    replicas = getattr(ring, "_replicas", 1)
+    # [A2] ``replicas`` deliberately NOT exposed here.  The runner
+    # subprocess's ring is empty (never receives RING_CONFIG applies
+    # from the daemon); any value we surface would always be 1
+    # regardless of what ``cluster.ring_set replicas=N`` committed.
+    # Operators who need the committed factor call ``cluster.rings``
+    # (per-ring replay from the local Raft log).
     return {
         "is_clustered": bool(ring.is_clustered),
         "node_count": ring.node_count(),
         "nodes": sorted(ring.nodes()),
         "vnodes": ring.token_count() // max(1, ring.node_count() or 1),
-        "replicas": int(replicas),
     }
 
 
