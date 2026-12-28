@@ -176,6 +176,14 @@ def _l_tag(name: str, id_: str) -> str:
     return _gen_tag(low)
 
 
+def _duration_ms(start_perf: float, finish_perf: float) -> float:
+    """
+    Return elapsed duration in milliseconds rounded to microsecond precision,
+    clamped to non-negative values.
+    """
+    return round(max(0.0, (finish_perf - start_perf) * 1000.0), 3)
+
+
 def _calculate_fake_duration() -> tuple[str, float]:
     """
     Generate a NULL duration for when states do not run
@@ -183,11 +191,11 @@ def _calculate_fake_duration() -> tuple[str, float]:
     """
     utc_start_time = datetime.datetime.now(tz=datetime.timezone.utc)
     local_start_time = utc_start_time.astimezone()
-    utc_finish_time = datetime.datetime.now(tz=datetime.timezone.utc)
+    start_perf = time.perf_counter()
+    finish_perf = time.perf_counter()
     start_time = local_start_time.time().isoformat()
-    delta = utc_finish_time - utc_start_time
     # duration in milliseconds.microseconds
-    duration = (delta.seconds * 1000000 + delta.microseconds) / 1000.0
+    duration = _duration_ms(start_perf, finish_perf)
 
     return start_time, duration
 
@@ -2322,6 +2330,7 @@ class State:
         # we need to re-record start/end duration here because it is impossible to
         # correctly calculate further down the chain
         utc_start_time = datetime.datetime.now(tz=datetime.timezone.utc)
+        start_perf = time.perf_counter()
 
         instance.format_slots(cdata)
         tag = _gen_tag(low)
@@ -2341,13 +2350,11 @@ class State:
                 "comment": f"An exception occurred in this state: {trb}",
             }
 
-        utc_finish_time = datetime.datetime.now(tz=datetime.timezone.utc)
-        local_finish_time = utc_finish_time.astimezone()
+        finish_perf = time.perf_counter()
         local_start_time = utc_start_time.astimezone()
         ret["start_time"] = local_start_time.time().isoformat()
-        delta = utc_finish_time - utc_start_time
         # duration in milliseconds.microseconds
-        duration = (delta.seconds * 1000000 + delta.microseconds) / 1000.0
+        duration = _duration_ms(start_perf, finish_perf)
         ret["duration"] = duration
         ret["__parallel__"] = True
 
@@ -2373,11 +2380,9 @@ class State:
                         *cdata["args"], **cdata["kwargs"]
                     )
 
-                    utc_start_time = datetime.datetime.now(tz=datetime.timezone.utc)
-                    utc_finish_time = datetime.datetime.now(tz=datetime.timezone.utc)
-                    delta = utc_finish_time - utc_start_time
-                    duration = (delta.seconds * 1000000 + delta.microseconds) / 1000.0
-                    retry_ret["duration"] = duration
+                    start_perf = time.perf_counter()
+                    finish_perf = time.perf_counter()
+                    retry_ret["duration"] = _duration_ms(start_perf, finish_perf)
 
                     orig_ret = ret
                     ret = retry_ret
@@ -2534,6 +2539,7 @@ class State:
         before processing.
         """
         utc_start_time = datetime.datetime.now(tz=datetime.timezone.utc)
+        start_perf = time.perf_counter()
         local_start_time = utc_start_time.astimezone()
         low_name = low.get("name")
         log_low_name = low_name.strip() if isinstance(low_name, str) else low_name
@@ -2737,13 +2743,13 @@ class State:
             salt.utils.secret.no_log_mask(ret)
         format_log(ret)
         self.check_refresh(low, ret)
+        finish_perf = time.perf_counter()
         utc_finish_time = datetime.datetime.now(tz=datetime.timezone.utc)
         local_finish_time = utc_finish_time.astimezone()
         local_start_time = utc_start_time.astimezone()
         ret["start_time"] = local_start_time.time().isoformat()
-        delta = utc_finish_time - utc_start_time
         # duration in milliseconds.microseconds
-        duration = (delta.seconds * 1000000 + delta.microseconds) / 1000.0
+        duration = _duration_ms(start_perf, finish_perf)
         ret["duration"] = duration
         ret["__id__"] = low["__id__"]
         log.info(
