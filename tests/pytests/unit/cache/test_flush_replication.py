@@ -400,3 +400,64 @@ def test_handle_delegate_cache_flush_drops_when_local_cache_replication_disabled
         applied = handler(cluster_opts, payload)
     assert applied is False
     assert cache_flush.call_count == 0
+
+
+# ---------------------------------------------------------------------------
+# [A3] Peer-side WRITE handler symmetry with the flush gate
+# ---------------------------------------------------------------------------
+
+
+def _import_write_handler():
+    import salt.cache._cluster_replicator as replicator  # pylint: disable=no-name-in-module,import-error
+
+    return replicator._handle_delegate_cache_write
+
+
+def test_handle_delegate_cache_write_drops_when_local_cache_replication_disabled(
+    cluster_opts,
+):
+    """
+    [A3 regression]  P1.2 added an inbound FLUSH gate on
+    ``cluster_cache_replication=False``; the inbound WRITE handler
+    had no mirror.  So an operator who set ``cluster_cache_replication=False``
+    on master-C expecting "no peer cross-traffic mutates local cache
+    state" still had peer writes land -- only peer flushes bounced.
+    A3 closes the asymmetry: a local False on this knob drops peer
+    writes too, matching flush-side behaviour.
+    """
+    cluster_opts["cluster_cache_replication"] = False
+    handler = _import_write_handler()
+    cache_store = MagicMock(name="cache.store")
+    payload = {
+        "bank": "grains",
+        "key": "minion-1",
+        "data": {"foo": "bar"},
+        "originating_master": "master-2",
+    }
+    with patch("salt.cache.Cache.store", cache_store):
+        applied = handler(cluster_opts, payload)
+    assert applied is False
+    # No local driver mutation.
+    assert cache_store.call_count == 0
+
+
+def test_handle_delegate_cache_write_applies_when_replication_enabled(cluster_opts):
+    """
+    [A3 negative control]  With the knob at its default (True), peer
+    writes still apply.  Ensures the A3 gate is False-only, not an
+    unconditional drop.
+    """
+    # Explicit, matches the shipped default.
+    cluster_opts["cluster_cache_replication"] = True
+    handler = _import_write_handler()
+    cache_store = MagicMock(name="cache.store")
+    payload = {
+        "bank": "grains",
+        "key": "minion-1",
+        "data": {"foo": "bar"},
+        "originating_master": "master-2",
+    }
+    with patch("salt.cache.Cache.store", cache_store):
+        applied = handler(cluster_opts, payload)
+    assert applied is True
+    assert cache_store.call_count == 1

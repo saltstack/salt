@@ -1533,6 +1533,22 @@ def _handle_delegate_cache_write(opts, payload):
     """
     if payload.get("originating_master") == opts.get("id"):
         return False
+    # [A3] Symmetric opt-out: a master with
+    # ``cluster_cache_replication=False`` has already disabled its
+    # outbound fan-out via ``_maybe_replicate_store``.  Pre-A3 the
+    # inbound WRITE handler had no mirror gate -- peers whose config
+    # left the default True could still mutate THIS master's cache.
+    # Operator expected "no peer cross-traffic mutates local cache
+    # state"; got surprising peer-driven writes.  P1.2 added the
+    # mirror gate on the flush side; A3 closes the write-side half.
+    if opts.get("cluster_cache_replication") is False:
+        log.debug(
+            "cache-replicate: dropping incoming write for %s/%s; "
+            "cluster_cache_replication is disabled locally",
+            payload.get("bank"),
+            payload.get("key"),
+        )
+        return False
     bank = payload.get("bank")
     if not bank:
         log.warning(
