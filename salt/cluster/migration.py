@@ -58,6 +58,7 @@ def perform_shed(
         Log,
         LogEntryType,
         MembershipStateMachine,
+        RingConfigStateMachine,
         RingRegistryStateMachine,
     )
     from salt.cluster.consensus.storage import (  # pylint: disable=import-outside-toplevel
@@ -106,16 +107,28 @@ def perform_shed(
             "dry_run": dry_run,
         }
 
-    # Per-ring membership replay.
+    # Per-ring membership + ring-policy replay.  ``RingConfigStateMachine``
+    # carries the committed ``replicas`` factor; without replaying it we
+    # would build a ``HashRing(replicas=1)`` here and treat every N>1
+    # replica slot as unowned -- which would evict legitimate secondary
+    # copies of every key.  Replicas default to 1 for rings whose log has
+    # no RING_CONFIG entry (never set via ``cluster.ring_set``), which
+    # preserves pre-N-way behaviour.
     ring_storage = SaltStorage(node_id, opts, ring_id=ring)
     ring_membership_sm = MembershipStateMachine()
+    ring_config_sm = RingConfigStateMachine()
     Log(
         storage=ring_storage,
-        state_machines={"membership_sm": ring_membership_sm},
+        state_machines={
+            "membership_sm": ring_membership_sm,
+            "ring_sm": ring_config_sm,
+        },
     )
     for entry in ring_storage.load_log():
         if entry.type == LogEntryType.CONFIG:
             ring_membership_sm.apply(entry.cmd, index=entry.index)
+        elif entry.type == LogEntryType.RING_CONFIG:
+            ring_config_sm.apply(entry.cmd, index=entry.index)
     voters = ring_membership_sm.current_voters() or registry_entry.get(
         "founding_voters", []
     )
@@ -130,7 +143,7 @@ def perform_shed(
             "dry_run": dry_run,
         }
 
-    hash_ring = HashRing()
+    hash_ring = HashRing(replicas=ring_config_sm.replicas)
     hash_ring.rebuild(voters)
 
     if driver is None:
@@ -146,14 +159,26 @@ def perform_shed(
         except Exception:  # pylint: disable=broad-except
             continue
         for key in keys:
-            if hash_ring.owns(key, node_id):
+            # Any-replica semantics: keep iff this master is in the
+            # replica set.  Primary + N-1 successors all treat the
+            # key as owned so an outage-driven write to a secondary
+            # replica is NOT dropped on a subsequent shed pass.
+            if hash_ring.owns_any(key, node_id):
                 kept += 1
                 continue
             if idx == 0:
                 unowned_primary_keys.append(key)
             if not dry_run:
                 try:
-                    cache.flush(bank, key)
+                    # Shed-flushes are LOCAL-only: this master lost
+                    # its replica slot and its on-disk copy is now
+                    # stale.  Replicating the flush would erase the
+                    # key from the legitimate replicas that still own
+                    # it, so pass ``_already_replicated=True`` to the
+                    # facade to suppress fan-out.  Independent of the
+                    # ``cluster_cache_flush_replication`` opt -- shed
+                    # NEVER replicates its flush regardless of config.
+                    cache.flush(bank, key, _already_replicated=True)
                 except Exception:  # pylint: disable=broad-except
                     continue
             dropped += 1
@@ -164,7 +189,9 @@ def perform_shed(
             subbank = subbank_template.format(key=key)
             if not dry_run:
                 try:
-                    cache.flush(subbank)
+                    # Same no-replicate rationale as the primary-bank
+                    # flush above.
+                    cache.flush(subbank, _already_replicated=True)
                 except Exception:  # pylint: disable=broad-except
                     continue
             subbanks_dropped += 1
