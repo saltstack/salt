@@ -141,8 +141,20 @@ def fresh_master_opts(opts):
     if not config_path or not os.path.isfile(config_path):
         return opts
     try:
-        mtimes_key = _mtimes(_config_paths(opts))
-        return _load_opts(config_path, mtimes_key)
+        paths = _config_paths(opts)
+        loaded = _load_opts(config_path, _mtimes(paths))
+        # If an admin added a new ``include`` pattern since the last load
+        # (or added one for the first time at runtime), ``paths`` was
+        # derived from the caller's stale ``opts`` and doesn't cover the
+        # newly-matched files yet. Re-derive from the freshly-loaded opts
+        # and, if the watched set has changed, re-key with the real set
+        # so subsequent edits under the new pattern bump the cache
+        # correctly. One extra glob + stat per cache miss; zero extra
+        # work on the hot path.
+        fresh_paths = _config_paths(loaded)
+        if set(fresh_paths) != set(paths):
+            loaded = _load_opts(config_path, _mtimes(fresh_paths))
+        return loaded
     except Exception:  # pylint: disable=broad-except
         log.warning(
             "fresh_master_opts: reload failed, returning stale opts",

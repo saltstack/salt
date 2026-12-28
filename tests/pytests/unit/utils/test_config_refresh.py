@@ -73,6 +73,60 @@ def test_include_file_change_reloads(master_with_include, monkeypatch):
     assert len(second["gitfs_remotes"]) == 2
 
 
+def test_new_include_pattern_watches_newly_matched_files(tmp_path):
+    """Regression for the case raised in review on saltstack/salt#71207.
+
+    An admin adds a brand-new ``include:`` pattern at runtime and then
+    edits a file matching the new pattern. Without re-keying against the
+    reloaded opts the watched-path set stays frozen at the caller's
+    original ``opts["include"]``, so the first reload picks up the new
+    pattern but subsequent edits under it go unnoticed.
+    """
+    main = tmp_path / "master"
+    main.write_text("gitfs_remotes:\n  - https://example.com/a.git\n")
+    opts = _opts_for(main)
+
+    # First call: no include yet. Baseline reload.
+    first = config_refresh.fresh_master_opts(opts)
+    assert "https://example.com/a.git" in str(first["gitfs_remotes"])
+
+    # Admin adds an ``include:`` pointing at a new directory and drops a
+    # file into it. Bump main's mtime so the first reload catches the
+    # new pattern.
+    new_dir = tmp_path / "newpath"
+    new_dir.mkdir()
+    new_file = new_dir / "extras.conf"
+    new_file.write_text("gitfs_remotes:\n  - https://example.com/b.git\n")
+    time.sleep(1.1)
+    main.write_text(
+        "include:\n"
+        f"  - {new_dir}/*.conf\n"
+        "gitfs_remotes:\n"
+        "  - https://example.com/a.git\n"
+    )
+
+    second = config_refresh.fresh_master_opts(opts)
+    assert second is not first
+    # include re-read picked up extras.conf's gitfs_remotes. Salt replaces
+    # list-type keys across include files, so this is extras.conf's list.
+    assert "https://example.com/b.git" in second["gitfs_remotes"]
+
+    # NOW edit the newly-included file. Without the fix the input opts
+    # still has ``include: []``, so ``_config_paths(opts)`` returns the
+    # unchanged set, ``mtimes_key`` doesn't move, and the cache returns
+    # ``second`` again. With the fix the helper re-derives paths from
+    # the reloaded opts, which includes ``extras.conf``.
+    time.sleep(1.1)
+    new_file.write_text(
+        "gitfs_remotes:\n"
+        "  - https://example.com/b.git\n"
+        "  - https://example.com/c.git\n"
+    )
+    third = config_refresh.fresh_master_opts(opts)
+    assert third is not second
+    assert "https://example.com/c.git" in third["gitfs_remotes"]
+
+
 def test_dynamic_subset_changed_detects_gitfs_remotes():
     a = {"gitfs_remotes": [{"https://x/a.git": [{"base": "main"}]}]}
     b = {"gitfs_remotes": [{"https://x/b.git": [{"base": "main"}]}]}
