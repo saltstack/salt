@@ -55,6 +55,29 @@ def test_ring_info_after_rebuild():
     assert info["vnodes"] >= 1
 
 
+def test_ring_info_reports_replicas_factor():
+    """
+    [P2.4 regression] ``ring_info`` must surface the configured
+    ``replicas`` factor so operators can see N-way durability without
+    tailing logs.  Pre-fix the runner returned nodes/vnodes only;
+    operators who ran ``cluster.ring_set replicas=3`` had no way to
+    confirm from the runner surface that the change applied.
+    """
+    # Build a ring with replicas=3 and verify the runner surfaces it.
+    ring_membership.rebuild(["m1", "m2", "m3"], replicas=3)
+    info = cluster_runner.ring_info()
+    assert info["replicas"] == 3
+
+
+def test_ring_info_reports_default_replicas_on_empty_ring():
+    """
+    A fresh empty ring defaults to replicas=1 -- the pre-N-way
+    behaviour.  Runner reports 1, not a missing key or None.
+    """
+    info = cluster_runner.ring_info()
+    assert info["replicas"] == 1
+
+
 def test_ring_set_validates_required_name():
     """
     ``cluster.ring_set`` requires a ring name — every per-ring

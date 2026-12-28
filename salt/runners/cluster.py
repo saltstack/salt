@@ -392,7 +392,15 @@ def ring_info():
             "node_count":   int,
             "nodes":        [str, ...],   # sorted
             "vnodes":       int,
+            "replicas":     int,   # configured replica factor (N-way)
         }
+
+    [P2.4] added ``replicas``: the committed replica factor from the
+    RingConfigStateMachine, as cached on the local ``HashRing``.  A
+    fresh ring that has never had ``cluster.ring_set replicas=N``
+    applied reports ``replicas=1`` (pre-N-way default).  A full
+    "under-replicated keys" healthcheck is still deferred; see
+    adv-operator Finding H1.
 
     Note that runners run in their own subprocess; the ring instance
     they see is **not** the publish daemon's ring.  In the current
@@ -413,11 +421,17 @@ def ring_info():
     from salt.cluster import ring_membership  # pylint: disable=import-outside-toplevel
 
     ring = ring_membership.get_ring()
+    # ``_replicas`` is HashRing's internal attribute; expose it via the
+    # runner surface so operators can see the configured durability
+    # target without tailing logs.  Absent the attribute (defensive
+    # against future renames) report 1 (the historical default).
+    replicas = getattr(ring, "_replicas", 1)
     return {
         "is_clustered": bool(ring.is_clustered),
         "node_count": ring.node_count(),
         "nodes": sorted(ring.nodes()),
         "vnodes": ring.token_count() // max(1, ring.node_count() or 1),
+        "replicas": int(replicas),
     }
 
 
