@@ -219,3 +219,117 @@ def test_drain_snapshots_under_lock_then_releases(opts):
         ch._drain_cache_bank_barrier("sess-1")
 
     assert ch._cache_bank_barriers.get("sess-1") is None
+
+
+# ---------------------------------------------------------------------------
+# [P0.4 regression] flush honours the same state-sync bank barrier
+# ---------------------------------------------------------------------------
+
+
+def test_flush_queues_under_barrier_and_drains_as_flush(opts):
+    """
+    [P0.4 regression]  ``_handle_delegate_cache_flush`` must gate on
+    the bank barrier the same way ``_handle_delegate_cache_write``
+    does; a flush arriving while a ``bank_sync:<bank>`` channel is
+    still catching up is queued, and the release-drain re-dispatches
+    it through the FLUSH handler (not the write handler) in FIFO
+    order so the originator's write-then-flush intent is preserved.
+
+    Pre-fix: the flush bypassed the barrier, ran immediately, hit a
+    not-yet-present key on the joiner (no-op), then the snapshot
+    chunk arrived and installed the key -- resurrecting a value the
+    originator deleted.
+
+    Post-fix: flush payload is stored in the barrier queue tagged as
+    ``_barrier_kind="flush"``; release-drain routes it to the flush
+    handler.
+    """
+    ch = _make_channel(opts)
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+
+    flush_calls = []
+    write_calls = []
+
+    def _fake_flush(_opts, payload):
+        flush_calls.append(payload)
+
+    def _fake_write(_opts, payload):
+        write_calls.append(payload)
+
+    flush_payload = {"bank": "grains/minion-1", "key": "k"}
+
+    # Flush arrives while the barrier is active -> must enqueue, NOT
+    # immediately apply.
+    with patch.object(
+        _crep, "_handle_delegate_cache_flush", side_effect=_fake_flush
+    ), patch.object(_crep, "_handle_delegate_cache_write", side_effect=_fake_write):
+        ch._handle_delegate_cache_flush(flush_payload)
+        # Nothing applied yet.
+        assert flush_calls == []
+        assert write_calls == []
+        # Payload lives in the barrier queue with the flush tag.
+        queue = ch._cache_bank_barriers["sess-1"]["grains"]
+        assert len(queue) == 1
+        assert queue[0]["_barrier_kind"] == "flush"
+        assert queue[0]["bank"] == "grains/minion-1"
+        assert queue[0]["key"] == "k"
+
+        # Barrier release: drain re-dispatches the flush through the
+        # flush handler (not the write handler).
+        ch._release_cache_bank_barrier("sess-1", "grains")
+
+    assert len(flush_calls) == 1
+    assert flush_calls[0]["bank"] == "grains/minion-1"
+    assert flush_calls[0]["key"] == "k"
+    # The sentinel is popped during drain -- must NOT appear on the
+    # drained payload the flush handler sees.
+    assert "_barrier_kind" not in flush_calls[0]
+    assert write_calls == []
+
+
+def test_flush_applies_live_when_no_barrier_is_active(opts):
+    """
+    Negative control: a flush for a bank that has no active state-sync
+    session falls through to the free-function handler immediately
+    (no queueing, no tag).
+    """
+    ch = _make_channel(opts)
+    # No barrier set up.
+    flush_calls = []
+
+    def _fake_flush(_opts, payload):
+        flush_calls.append(payload)
+
+    with patch.object(_crep, "_handle_delegate_cache_flush", side_effect=_fake_flush):
+        ch._handle_delegate_cache_flush({"bank": "grains/m1", "key": "k"})
+
+    assert len(flush_calls) == 1
+    assert "_barrier_kind" not in flush_calls[0]
+
+
+def test_write_then_flush_barrier_drain_preserves_order(opts):
+    """
+    Under a barrier: enqueue a write, then a flush, then release.  The
+    drain must dispatch write BEFORE flush (FIFO), which gives the
+    peer the same final state the originator intended: write then
+    delete -> key absent.
+    """
+    ch = _make_channel(opts)
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+
+    applied = []
+
+    def _fake_write(_opts, payload):
+        applied.append(("write", payload.get("key")))
+
+    def _fake_flush(_opts, payload):
+        applied.append(("flush", payload.get("key")))
+
+    with patch.object(
+        _crep, "_handle_delegate_cache_write", side_effect=_fake_write
+    ), patch.object(_crep, "_handle_delegate_cache_flush", side_effect=_fake_flush):
+        ch._handle_delegate_cache_write({"bank": "grains/m1", "key": "k", "data": "v"})
+        ch._handle_delegate_cache_flush({"bank": "grains/m1", "key": "k"})
+        ch._release_cache_bank_barrier("sess-1", "grains")
+
+    assert applied == [("write", "k"), ("flush", "k")]

@@ -2903,20 +2903,36 @@ class MasterPubServerChannel:
         # ``queue`` is a local list now; replay outside the lock so
         # the handler's disk / mmap work does not serialise other
         # executor threads trying to acquire the barrier lock.
+        #
+        # The queue may hold a mix of write and flush payloads tagged
+        # via ``_barrier_kind`` -- route each to the matching handler
+        # in FIFO order so the originator's write-then-flush ordering
+        # is preserved on this peer.
         for queued_payload in queue:
+            kind = (
+                queued_payload.pop("_barrier_kind", "write")
+                if isinstance(queued_payload, dict)
+                else "write"
+            )
             try:
-                salt.cache._cluster_replicator._handle_delegate_cache_write(
-                    self.opts, queued_payload
-                )
+                if kind == "flush":
+                    salt.cache._cluster_replicator._handle_delegate_cache_flush(
+                        self.opts, queued_payload
+                    )
+                else:
+                    salt.cache._cluster_replicator._handle_delegate_cache_write(
+                        self.opts, queued_payload
+                    )
             except Exception:  # pylint: disable=broad-except
                 log.exception(
                     "state-sync barrier: failed to replay queued "
-                    "delegate-cache-write for %s",
+                    "delegate-cache-%s for %s",
+                    kind,
                     bank,
                 )
         if queue:
             log.info(
-                "state-sync %s/%s barrier released; drained %d queued writes",
+                "state-sync %s/%s barrier released; drained %d queued deltas",
                 session_id,
                 bank,
                 len(queue),
@@ -3196,15 +3212,45 @@ class MasterPubServerChannel:
         Thin wrapper over
         :func:`salt.cache._cluster_replicator._handle_delegate_cache_flush`.
 
-        Flushes do not participate in the state-sync catch-up barrier
-        (writes do, because a late snapshot chunk can overwrite a fresh
-        delta).  A flush applied before the matching state-sync
-        snapshot finishes would be reverted by the snapshot anyway, so
-        gating the flush behind the barrier would just delay the
-        inevitable; letting it through keeps the code path simpler.
+        Flushes DO participate in the state-sync catch-up barrier --
+        the mirror of :meth:`_handle_delegate_cache_write`.  A naive
+        "apply immediately" strategy loses flushes to a snapshot-wins
+        race:
+
+        1. Peer joining; the bank's snapshot chunk carrying ``K=v`` is
+           in flight on the socket.
+        2. Live flush for ``K`` arrives on the joiner.  ``K`` is not on
+           disk yet (snapshot hasn't applied) so ``localfs.flush`` is a
+           no-op.
+        3. Snapshot chunk arrives second.  ``install_bank_sync_chunk``
+           writes ``K=v`` to the joiner's cache.
+        4. Final state on the joiner: ``K=v``.  Originator intent was
+           ``K`` gone.  The snapshot resurrected the flushed key.
+
+        Same barrier shape the write-side uses: acquire the lock,
+        check if a state-sync is active for this bank, and if so
+        enqueue the flush payload tagged as a flush so the drain
+        re-dispatches via :meth:`_handle_delegate_cache_flush` after
+        the ``bank_sync:<bank>`` channel eofs.
         """
         import salt.cache._cluster_replicator  # pylint: disable=import-outside-toplevel
 
+        bank = None
+        if isinstance(payload, dict):
+            bank = payload.get("bank")
+        if bank:
+            lock = self._ensure_cache_bank_barrier_lock()
+            with lock:
+                if self._cache_bank_barrier_active_locked(bank):
+                    # Tag the queued payload so the barrier-release
+                    # drain knows to route it back through the flush
+                    # handler rather than the write handler.  Use a
+                    # top-level sentinel so the tag never collides
+                    # with wire-reserved payload keys.
+                    queued = dict(payload)
+                    queued["_barrier_kind"] = "flush"
+                    self._queue_cache_bank_delta_locked(bank, queued)
+                    return None
         return salt.cache._cluster_replicator._handle_delegate_cache_flush(
             self.opts, payload
         )
