@@ -1063,18 +1063,28 @@ def _assert_ring_hosted_locally_or_raise(ring_name):
     Raise ValueError if the named ring is not active in the cluster
     registry OR this master is not a founding voter of it.
 
-    Supporting invariant for :func:`ring_set` (and future runners that
-    must proposerequire a ring member to issue the call).  Uses the same
-    log-replay shape as :func:`rings` / :func:`members` so the check
-    runs purely in the runner subprocess with no daemon IPC.
+    Supporting invariant for :func:`ring_set` (and future runners
+    that require a ring-member master to issue the call).  Uses the
+    same log-replay shape as :func:`rings` / :func:`members` so the
+    check runs purely in the runner subprocess with no daemon IPC.
 
-    Leader-election state is NOT persisted deterministically on every
-    heartbeat, so this gate deliberately checks MEMBERSHIP only -- if
-    the ring is hosted locally the fire will succeed, and if the
-    local master is not the leader the raft group forwards the
-    proposal to whoever is.  The gate rules out the hard failure
-    mode (not-a-member) while letting the softer "I'm a follower, I
-    will forward" case succeed.
+    [A8] Leader-forwarding note: this runner must be invoked on the
+    ring's Raft LEADER.  The publish daemon's ``ring_set`` handler
+    at ``salt/channel/server.py`` rejects non-leader proposals with
+    a WARN and returns (no forward-to-leader plumbing exists in
+    ``salt/cluster/consensus/``).  A follower founding voter passes
+    this preflight today because the leader state is not persisted
+    deterministically on every heartbeat, so a reliable "I'm the
+    leader" check cannot be made from the runner subprocess without
+    daemon IPC; the softer "I'm a founding voter" check is the best
+    gate currently available.  A full fix either implements
+    proposer-forwarding in the daemon's ``ring_set`` handler or
+    adds a persisted leader lease the runner can consult.  TODO:
+    track in a design follow-up.
+
+    This gate still catches the HARD failure mode (``ring_set``
+    invoked on a master that isn't a ring member at all), which is
+    the dominant operator footgun.
     """
     import salt.cluster  # pylint: disable=import-outside-toplevel
     from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
@@ -1137,8 +1147,31 @@ def _assert_ring_hosted_locally_or_raise(ring_name):
         raise ValueError(
             f"cluster.ring_set: this master ({node_id!r}) is not a founding "
             f"voter of ring {ring_name!r} (voters={voters}).  Run "
-            f"'salt-run cluster.members' on a ring member to find the "
+            # [A10] the right runner to find the leader is cluster.rings
+            # (ring-aware), not cluster.members (cluster voter set).
+            f"'salt-run cluster.rings' on a ring member to find the "
             f"current leader, and invoke cluster.ring_set from that master."
+        )
+    # [A8] Best-effort leader check: the ring's own state file carries
+    # the most recently observed leader for the current term.  If the
+    # runner subprocess can see it on disk AND it names a different
+    # master, reject -- the daemon handler would just log "not leader"
+    # and no-op, so failing loud here is operator-friendlier.
+    # Leader observation is NOT persisted on every heartbeat, so a
+    # stale leader_id can still slip through on a very recently
+    # elected leader -- that case still succeeds today (no false
+    # negative), and the daemon handler's silent-skip remains the
+    # ultimate guard.
+    ring_storage = SaltStorage(node_id, __opts__, ring_id=ring_name)
+    ring_state = ring_storage.load_state()
+    observed_leader = ring_state.get("leader_id")
+    if observed_leader and observed_leader != node_id:
+        raise ValueError(
+            f"cluster.ring_set: this master ({node_id!r}) is a founding "
+            f"voter of ring {ring_name!r} but is not its leader "
+            f"(last observed leader: {observed_leader!r}).  Followers do "
+            f"NOT forward proposals; invoke cluster.ring_set from the "
+            f"leader.  Run 'salt-run cluster.rings' to confirm."
         )
 
 

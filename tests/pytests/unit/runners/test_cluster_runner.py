@@ -552,6 +552,62 @@ def test_ring_set_rejects_on_unknown_ring(_runner_opts, monkeypatch):
     assert fired == []
 
 
+def test_ring_set_rejects_on_non_leader_voter(_runner_opts, monkeypatch):
+    """
+    [A8 regression]  P1.4 claimed the raft group would forward
+    proposals to the leader so a follower could still invoke
+    ``ring_set`` and have it committed.  No such forwarding exists
+    (the daemon handler at ``salt/channel/server.py`` logs 'not
+    leader' and silently returns on followers).  A8 adds a best-
+    effort leader-check: if this master's on-disk ring state
+    records a DIFFERENT leader than itself, reject -- the daemon
+    handler would just silently no-op anyway.
+
+    The check uses the persisted ``leader_id`` from the ring's
+    state.p; stale/missing data defaults to no reject, so the
+    pre-existing "softer" code path still works for a very
+    recently elected leader that has not yet persisted.
+    """
+    from salt.cluster.consensus.storage import SaltStorage
+
+    _runner_opts["cluster_id"] = "test_cluster"
+    node_id = _runner_opts["id"]
+    # Seed the registry with this master as a founding voter.
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    # Persist a leader_id on the ring state pointing at a DIFFERENT
+    # founding voter.  This simulates "I'm a follower, I know who
+    # the leader is."
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    ring_storage.save_state(term=5, voted_for="m2", leader_id="m2")
+
+    fired = _intercept_event_bus(monkeypatch)
+    with pytest.raises(ValueError, match="is not its leader"):
+        cluster_runner.ring_set(name="jobs", replicas=3)
+    assert fired == []
+
+
+def test_ring_set_allows_leader(_runner_opts, monkeypatch):
+    """
+    [A8 negative control]  When the persisted ``leader_id`` names
+    THIS master, the preflight passes and the event fires.
+    """
+    from salt.cluster.consensus.storage import SaltStorage
+
+    _runner_opts["cluster_id"] = "test_cluster"
+    node_id = _runner_opts["id"]
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    ring_storage.save_state(term=5, voted_for=node_id, leader_id=node_id)
+
+    fired = _intercept_event_bus(monkeypatch)
+    cluster_runner.ring_set(name="jobs", replicas=3)
+    assert fired == [("cluster/runner/ring_set", {"ring_id": "jobs", "replicas": 3})]
+
+
 def test_ring_set_decodes_bytes_registry_entry(_runner_opts, monkeypatch):
     """
     [A7 regression]  ``LogEntry.cmd`` is typed as ``bytes`` and the
