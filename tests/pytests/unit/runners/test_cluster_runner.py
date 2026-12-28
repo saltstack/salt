@@ -552,6 +552,63 @@ def test_ring_set_rejects_on_unknown_ring(_runner_opts, monkeypatch):
     assert fired == []
 
 
+def test_ring_set_decodes_bytes_registry_entry(_runner_opts, monkeypatch):
+    """
+    [A7 regression]  ``LogEntry.cmd`` is typed as ``bytes`` and the
+    service's ``_seed_membership_from_log`` defensively decodes
+    bytes-cmd entries.  The ring_set preflight did NOT mirror that
+    decode: a bytes RING_REGISTRY entry would silently early-return
+    in ``RingRegistryStateMachine.apply`` (non-dict guard), leaving
+    the registry view empty.  Then the preflight would raise
+    ``ValueError: ring '...' is not active in the cluster registry``
+    on a master whose on-disk log clearly carried the entry -- just
+    in bytes form.
+
+    A7 mirrors the decode in the preflight so a bytes-cmd entry is
+    applied as a decoded dict and the preflight succeeds.
+    """
+    import json
+
+    from salt.cluster.consensus.raft.log import LogEntry, LogEntryType
+    from salt.cluster.consensus.storage import SaltStorage
+
+    _runner_opts["cluster_id"] = "test_cluster"
+
+    # Seed the cluster log with a BYTES-encoded RING_REGISTRY entry
+    # (same shape _seed_membership_from_log defensively decodes).
+    node_id = _runner_opts["id"]
+    cluster_storage = SaltStorage(node_id, _runner_opts, ring_id="cluster")
+    registry_cmd = {
+        "ring_id": "jobs",
+        "founding_voters": [node_id, "m2", "m3"],
+        "status": "active",
+    }
+    cluster_storage.append_log(
+        LogEntry(
+            term=1,
+            index=0,
+            cmd=json.dumps(registry_cmd).encode("utf-8"),
+            type=LogEntryType.RING_REGISTRY,
+        )
+    )
+    # Ring storage: minimal (the preflight only consults registry).
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    ring_storage.append_log(
+        LogEntry(
+            term=1,
+            index=0,
+            cmd={"voters": [node_id, "m2", "m3"], "learners": []},
+            type=LogEntryType.CONFIG,
+        )
+    )
+
+    fired = _intercept_event_bus(monkeypatch)
+    # Pre-A7: raised ValueError('not active in the cluster registry').
+    # Post-A7: decodes bytes, finds the entry, preflight succeeds.
+    cluster_runner.ring_set(name="jobs", replicas=3)
+    assert fired == [("cluster/runner/ring_set", {"ring_id": "jobs", "replicas": 3})]
+
+
 def test_ring_set_accepts_master_suffixed_opts_id(_runner_opts, monkeypatch, tmp_path):
     """
     [A1 regression]  ``apply_master_config`` appends ``_master`` to

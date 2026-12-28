@@ -209,11 +209,16 @@ def rings():
                 if ring_commit_bound >= 0 and ring_entry.index > ring_commit_bound:
                     continue
                 cmd = ring_entry.cmd
-                if isinstance(cmd, (bytes, bytearray, memoryview)):
+                if isinstance(cmd, (bytes, bytearray, memoryview, str)):
                     import json  # pylint: disable=import-outside-toplevel
 
+                    raw = (
+                        bytes(cmd).decode("utf-8")
+                        if isinstance(cmd, (bytes, bytearray, memoryview))
+                        else cmd
+                    )
                     try:
-                        cmd = json.loads(bytes(cmd).decode("utf-8"))
+                        cmd = json.loads(raw)
                     except (ValueError, UnicodeDecodeError):
                         continue
                 if ring_entry.type == LogEntryType.RING_CONFIG:
@@ -1101,7 +1106,24 @@ def _assert_ring_hosted_locally_or_raise(ring_name):
     )
     for entry in log_.entries:
         if entry.type == LogEntryType.RING_REGISTRY:
-            registry_sm.apply(entry.cmd, index=entry.index)
+            # [A7] Mirror RaftService._seed_membership_from_log's
+            # bytes-cmd defensive decode AND the str-cmd variant
+            # produced by SaltStorage._decode_entry (which UTF-8
+            # decodes bytes to str before caching via LogEntry.info).
+            cmd = entry.cmd
+            if isinstance(cmd, (bytes, bytearray, memoryview, str)):
+                import json  # pylint: disable=import-outside-toplevel
+
+                raw = (
+                    bytes(cmd).decode("utf-8")
+                    if isinstance(cmd, (bytes, bytearray, memoryview))
+                    else cmd
+                )
+                try:
+                    cmd = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+            registry_sm.apply(cmd, index=entry.index)
     entry = registry_sm.get(ring_name)
     if not entry or entry.get("status") != RING_STATUS_ACTIVE:
         raise ValueError(

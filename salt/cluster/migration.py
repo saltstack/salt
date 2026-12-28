@@ -29,6 +29,57 @@ log = logging.getLogger(__name__)
 SHED_STATUS_FILENAME = "cluster-shed-status.json"
 
 
+def _decode_log_cmd(cmd):
+    """
+    [A7] Mirror the bytes-cmd decode shape used by
+    :meth:`salt.cluster.consensus.service.RaftService._seed_membership_from_log`.
+
+    LogEntry's ``cmd`` is typed as ``bytes`` in
+    ``salt/cluster/consensus/raft/log.py``; snapshot restore + round
+    trips can legitimately carry a bytes-json payload, and the
+    service's own seed path decodes.  Pre-A7 the shed / ring_set
+    replays passed the raw bytes straight to the state machines'
+    ``apply`` method, which silently early-returns on non-dict
+    (RingRegistry / RingConfig) or raises TypeError
+    (MembershipStateMachine's ``list(cmd)``).  Either silent
+    misapply or a hard abort on a well-formed on-disk entry --
+    exactly what the commit-bound guard was supposed to prevent
+    going the OTHER way.
+
+    Returns the decoded dict on success, or None if the bytes blob
+    doesn't decode cleanly (caller should ``continue``).
+    """
+    if isinstance(cmd, (bytes, bytearray, memoryview)):
+        try:
+            import json  # pylint: disable=import-outside-toplevel
+
+            return json.loads(bytes(cmd).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            log.debug(
+                "migration: could not decode bytes log entry cmd (%r): %s",
+                bytes(cmd)[:64],
+                exc,
+            )
+            return None
+    if isinstance(cmd, str):
+        # ``SaltStorage._decode_entry`` round-trips LogEntry.cmd
+        # through ``info()`` which UTF-8 decodes bytes to str before
+        # caching, so the loaded entry sees ``cmd: str`` for every
+        # bytes-shaped on-disk payload.  Decode the JSON here too.
+        try:
+            import json  # pylint: disable=import-outside-toplevel
+
+            return json.loads(cmd)
+        except (ValueError, UnicodeDecodeError) as exc:
+            log.debug(
+                "migration: could not decode str log entry cmd (%r): %s",
+                cmd[:64],
+                exc,
+            )
+            return None
+    return cmd
+
+
 def perform_shed(
     opts,
     ring,
@@ -99,8 +150,11 @@ def perform_shed(
     for entry in cluster_storage.load_log():
         if cluster_commit_bound >= 0 and entry.index > cluster_commit_bound:
             continue
+        cmd = _decode_log_cmd(entry.cmd)
+        if cmd is None:
+            continue
         if entry.type == LogEntryType.RING_REGISTRY:
-            registry_sm.apply(entry.cmd, index=entry.index)
+            registry_sm.apply(cmd, index=entry.index)
     registry_entry = registry_sm.get(ring)
     if not registry_entry or registry_entry.get("status") != RING_STATUS_ACTIVE:
         return {
@@ -154,10 +208,13 @@ def perform_shed(
     for entry in ring_storage.load_log():
         if ring_commit_bound >= 0 and entry.index > ring_commit_bound:
             continue
+        cmd = _decode_log_cmd(entry.cmd)
+        if cmd is None:
+            continue
         if entry.type == LogEntryType.CONFIG:
-            ring_membership_sm.apply(entry.cmd, index=entry.index)
+            ring_membership_sm.apply(cmd, index=entry.index)
         elif entry.type == LogEntryType.RING_CONFIG:
-            ring_config_sm.apply(entry.cmd, index=entry.index)
+            ring_config_sm.apply(cmd, index=entry.index)
     voters = ring_membership_sm.current_voters() or registry_entry.get(
         "founding_voters", []
     )
