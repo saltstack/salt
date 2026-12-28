@@ -372,6 +372,74 @@ async def test_ring_dispatch_empty_ring_broadcasts(opts):
 
 
 # ---------------------------------------------------------------------------
+# Batched ring dispatch: one bad item must NOT kill the whole batch
+# [P2.1 regression]
+# ---------------------------------------------------------------------------
+
+
+async def test_batched_ring_dispatch_skips_item_that_raises_get_replicas(opts):
+    """
+    [P2.1 regression]  The batched dispatcher wraps pair-unpack in
+    try/except but used to NOT wrap the ``ring.get_replicas(key)``
+    call -- a single key that raised (e.g., ``None`` hashing, any
+    unhashable) would propagate out of the loop and kill the whole
+    batch's fan-out.  Fix: skip the bad item, keep going.
+    """
+    opts4 = dict(opts)
+    channel = _make_channel(opts4)
+    nodes = ["master-A", "master-B", "master-C"]
+    ring = _make_ring_with_spied_methods(nodes, replicas=2)
+
+    real_get_replicas = ring.get_replicas.side_effect
+
+    def _flaky_get_replicas(key):
+        if key == "bad-key":
+            raise TypeError("simulated: xxhash cannot buffer this key")
+        return real_get_replicas(key)
+
+    ring.get_replicas = MagicMock(side_effect=_flaky_get_replicas)
+
+    # One normal key + one bad key in the batch.  Find a normal key
+    # whose replica set excludes self so we get a verifiable publish.
+    good_key = None
+    for candidate in [f"minion-{i}" for i in range(500)]:
+        rep = real_get_replicas(candidate)
+        if "master-A" not in rep:
+            good_key = candidate
+            break
+    assert good_key is not None
+
+    payload = {
+        "bank": "grains",
+        "items": [["bad-key", {"v": "bad"}], [good_key, {"v": "good"}]],
+        "expires": None,
+        "originating_master": "master-A",
+        "write_kind": "ring",
+        "batch": True,
+    }
+
+    with patch(
+        "salt.cache._cluster_replicator._get_resource_index_ring",
+        return_value=ring,
+    ), patch(
+        "salt.cluster.node_id",
+        return_value="master-A",
+    ):
+        # Must not raise despite the bad item.
+        await channel._run_delegate_cache_write_ring(payload, batched=True)
+
+    # The good key's fan-out happened -- at least one publish fired.
+    assert channel.publish_cache_write.await_count >= 1
+    # Every publish batch must contain ONLY the good key (bad-key was
+    # skipped, not partially-batched).
+    for call in channel.publish_cache_write.await_args_list:
+        kwargs = call.kwargs
+        batch_items = kwargs.get("batch_items") or []
+        for pair in batch_items:
+            assert pair[0] == good_key, f"bad-key leaked into a batch: {batch_items!r}"
+
+
+# ---------------------------------------------------------------------------
 # Flush ring dispatch: bank-wide (key=None) must broadcast, not TypeError
 # [P0.1 regression]
 # ---------------------------------------------------------------------------

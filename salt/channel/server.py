@@ -3063,7 +3063,23 @@ class MasterPubServerChannel:
                     key, data = pair
                 except (TypeError, ValueError):
                     continue
-                replicas = ring.get_replicas(key)
+                # [P2.1] Wrap the ring lookup too.  A bad key (e.g.
+                # ``None`` - xxhash can't buffer it, same root as the
+                # P0.1 flush-ring crash, or any unhashable) would have
+                # raised partway through the loop and sunk the entire
+                # batch's fan-out.  Log + skip the bad item and keep
+                # dispatching the remainder.
+                try:
+                    replicas = ring.get_replicas(key)
+                except Exception:  # pylint: disable=broad-except
+                    log.warning(
+                        "cache-replicate: skipping batched item for %s/%r "
+                        "-- ring.get_replicas raised",
+                        bank,
+                        key,
+                        exc_info=True,
+                    )
+                    continue
                 if not replicas:
                     unresolved.append([key, data])
                 else:
