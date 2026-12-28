@@ -962,7 +962,7 @@ def ring_set(name=None, members=None, replicas=None):
                      ``None`` keeps the existing value.
     :param replicas: Integer >= 1.  ``None`` keeps the existing value.
 
-    Must be invoked on a master that is a leader of the named ring's
+    Must be invoked on a master that is a member of the named ring's
     Raft group.  Operators typically discover this by checking
     ``cluster.members`` first to find the ring's current leader.
 
@@ -974,12 +974,78 @@ def ring_set(name=None, members=None, replicas=None):
     """
     if not name:
         raise ValueError("cluster.ring_set requires a non-empty 'name'")
+    # [P1.4] Pre-flight the ring membership + locally-hosted view so an
+    # invocation on a wrong master fails LOUD instead of silently
+    # succeeding via the fire-and-forget event path.
+    #
+    # Pre-fix: ring_set returned a "fan-out initiated" success envelope
+    # from _fire_cluster_event unconditionally; the publish-daemon
+    # handler then logged a warning and returned when svc._nodes did
+    # not host the ring.  Operator thought they bumped replicas but
+    # nothing happened.  See adv-operator Finding H2.
+    _assert_ring_hosted_locally_or_raise(name)
     payload = {"ring_id": name}
     if members is not None:
         payload["members"] = members
     if replicas is not None:
         payload["replicas"] = int(replicas)
     return _fire_cluster_event("cluster/runner/ring_set", payload)
+
+
+def _assert_ring_hosted_locally_or_raise(ring_name):
+    """
+    Raise ValueError if the named ring is not active in the cluster
+    registry OR this master is not a founding voter of it.
+
+    Supporting invariant for :func:`ring_set` (and future runners that
+    must proposerequire a ring member to issue the call).  Uses the same
+    log-replay shape as :func:`rings` / :func:`members` so the check
+    runs purely in the runner subprocess with no daemon IPC.
+
+    Leader-election state is NOT persisted deterministically on every
+    heartbeat, so this gate deliberately checks MEMBERSHIP only -- if
+    the ring is hosted locally the fire will succeed, and if the
+    local master is not the leader the raft group forwards the
+    proposal to whoever is.  The gate rules out the hard failure
+    mode (not-a-member) while letting the softer "I'm a follower, I
+    will forward" case succeed.
+    """
+    from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
+        RING_STATUS_ACTIVE,
+        Log,
+        LogEntryType,
+        RingRegistryStateMachine,
+    )
+    from salt.cluster.consensus.storage import (  # pylint: disable=import-outside-toplevel
+        SaltStorage,
+    )
+
+    node_id = __opts__.get("id") or __opts__.get("interface") or "unknown"
+    registry_sm = RingRegistryStateMachine()
+    storage = SaltStorage(node_id, __opts__)
+    log_ = Log(
+        storage=storage,
+        state_machines={"ring_registry_sm": registry_sm},
+    )
+    for entry in log_.entries:
+        if entry.type == LogEntryType.RING_REGISTRY:
+            registry_sm.apply(entry.cmd, index=entry.index)
+    entry = registry_sm.get(ring_name)
+    if not entry or entry.get("status") != RING_STATUS_ACTIVE:
+        raise ValueError(
+            f"cluster.ring_set: ring {ring_name!r} is not active in the "
+            f"cluster registry on this master.  Run 'salt-run cluster.rings' "
+            f"to see active rings; create the ring with cluster.ring_create "
+            f"first."
+        )
+    voters = entry.get("founding_voters") or []
+    if node_id not in voters:
+        raise ValueError(
+            f"cluster.ring_set: this master ({node_id!r}) is not a founding "
+            f"voter of ring {ring_name!r} (voters={voters}).  Run "
+            f"'salt-run cluster.members' on a ring member to find the "
+            f"current leader, and invoke cluster.ring_set from that master."
+        )
 
 
 # Filename constants matching ``salt.returners.local_cache``.  Kept

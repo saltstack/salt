@@ -438,6 +438,9 @@ def test_route_set_rejects_resource_grains_ring_routing(_runner_opts, monkeypatc
 
 def test_ring_set_fires_event_with_partial_update(_runner_opts, monkeypatch):
     _runner_opts["cluster_id"] = "test_cluster"
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[_runner_opts["id"]]
+    )
     fired = _intercept_event_bus(monkeypatch)
     cluster_runner.ring_set(name="jobs", members="voters")
     assert fired == [
@@ -450,9 +453,48 @@ def test_ring_set_fires_event_with_partial_update(_runner_opts, monkeypatch):
 
 def test_ring_set_fires_event_with_replicas(_runner_opts, monkeypatch):
     _runner_opts["cluster_id"] = "test_cluster"
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[_runner_opts["id"]]
+    )
     fired = _intercept_event_bus(monkeypatch)
     cluster_runner.ring_set(name="jobs", replicas=2)
     assert fired == [("cluster/runner/ring_set", {"ring_id": "jobs", "replicas": 2})]
+
+
+def test_ring_set_rejects_on_non_member_master(_runner_opts, monkeypatch):
+    """
+    [P1.4 regression]  ring_set must fail LOUD when invoked on a
+    master that is not a founding voter of the named ring.  Pre-fix
+    the runner returned 'fan-out initiated' from _fire_cluster_event
+    unconditionally; the publish daemon then logged a warning and
+    silently no-op'd.  Operator believed they bumped replicas but
+    nothing happened.
+    """
+    _runner_opts["cluster_id"] = "test_cluster"
+    # Ring exists but this master ("127.0.0.1") is NOT in the founding
+    # voters.
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=["other-master-1", "other-master-2"]
+    )
+    fired = _intercept_event_bus(monkeypatch)
+    with pytest.raises(ValueError, match="not a founding voter"):
+        cluster_runner.ring_set(name="jobs", replicas=2)
+    # Event MUST NOT have fired.
+    assert fired == []
+
+
+def test_ring_set_rejects_on_unknown_ring(_runner_opts, monkeypatch):
+    """
+    [P1.4 regression]  ring_set must fail LOUD when the named ring
+    does not exist in the registry (typo, never created, destroyed
+    later).  Pre-fix the runner returned success unconditionally.
+    """
+    _runner_opts["cluster_id"] = "test_cluster"
+    # No RING_REGISTRY entry seeded.
+    fired = _intercept_event_bus(monkeypatch)
+    with pytest.raises(ValueError, match="not active in the cluster registry"):
+        cluster_runner.ring_set(name="nonexistent", replicas=2)
+    assert fired == []
 
 
 # ---------------------------------------------------------------------------
