@@ -223,6 +223,52 @@ def filter_non_founder_cluster_aes_from_join_reply(inner, opts):
     return inner, False
 
 
+def _dispatch_background_task(coro, name=None):
+    """
+    Schedule *coro* as a fire-and-forget asyncio task with a
+    done-callback that logs any uncaught exception.
+
+    Replaces bare ``asyncio.create_task(...)`` plus the ``# noqa: RUF006``
+    suppression at every dispatch site in this module.  The default
+    event-loop behaviour is to attach an "exception was never
+    retrieved" warning to the task's future and only surface it when
+    the garbage collector runs -- which hides every exception in a
+    silent dispatcher (``_run_delegate_cache_*`` etc.) behind GC
+    timing.
+
+    [P2.3] fix: attach a done-callback so a raising coroutine always
+    produces an exception log line at ERROR level with the task
+    name, instead of a GC-timed warning that may never fire in a
+    long-lived publish-daemon process.
+
+    :param coro: Coroutine to schedule.
+    :param name: Optional task name for the log line; falls back to
+                 ``coro.__qualname__`` if not supplied.
+    """
+    task = asyncio.create_task(coro, name=name)
+
+    def _log_exception(fut):
+        try:
+            if fut.cancelled():
+                return
+            exc = fut.exception()
+        except Exception:  # pylint: disable=broad-except
+            # The future may have been garbage-collected mid-call
+            # (never seen in practice, but belt-and-braces).
+            return
+        if exc is not None:
+            log.error(
+                "background task %r raised %s: %s",
+                fut.get_name(),
+                type(exc).__name__,
+                exc,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    task.add_done_callback(_log_exception)
+    return task
+
+
 class ReqServerChannel:
     """
     ReqServerChannel handles request/reply messages from ReqChannels.
@@ -6168,8 +6214,9 @@ class MasterPubServerChannel:
             # ``_run_delegate_cache_write`` which picks between
             # N-of-N replicate (encrypted peer-publish) and 1-of-N
             # ring delegation based on the payload's ``write_kind``.
-            asyncio.create_task(  # noqa: RUF006
-                self._run_delegate_cache_write(_decode_data())
+            _dispatch_background_task(
+                self._run_delegate_cache_write(_decode_data()),
+                name="delegate_cache_write",
             )
             return
         if tag == "cluster/runner/delegate_cache_flush":
@@ -6180,8 +6227,9 @@ class MasterPubServerChannel:
             # N-of-N replicate and ring-replica fan-out based on the
             # payload's ``write_kind`` (the ``_maybe_replicate_flush``
             # facade already consulted the routing table).
-            asyncio.create_task(  # noqa: RUF006
-                self._run_delegate_cache_flush(_decode_data())
+            _dispatch_background_task(
+                self._run_delegate_cache_flush(_decode_data()),
+                name="delegate_cache_flush",
             )
             return
         if tag == "cluster/runner/delegate_resource_register_write":
@@ -6191,8 +6239,9 @@ class MasterPubServerChannel:
             # carries ``{minion_id, resources, originating_master}``
             # and is fanned out N-of-N to every peer master via an
             # encrypted ``cluster/peer/delegate-resource-register-write``.
-            asyncio.create_task(  # noqa: RUF006
-                self._run_delegate_resource_register_write(_decode_data())
+            _dispatch_background_task(
+                self._run_delegate_resource_register_write(_decode_data()),
+                name="delegate_resource_register_write",
             )
             return
         if tag in (
