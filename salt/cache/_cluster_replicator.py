@@ -1173,6 +1173,53 @@ def fire_delegate_cache_write_many(opts, bank, items, expires=None):
     fire_peer_cache_write_many(opts, bank, items, expires=expires, write_kind="ring")
 
 
+def _fire_flush_event(opts, write_kind, bank, key):
+    """
+    Common implementation: fire ``cluster/runner/delegate_cache_flush``
+    with the given write_kind.  The master's publish daemon intercepts
+    the event and either fans it out to every peer (``replicate``) or
+    routes it to the ring replicas (``ring``).
+
+    Separate tag from writes so the publish daemon can dispatch flush
+    independently of the write-path handshake-barrier logic without
+    piggy-backing on the write payload schema.
+    """
+    payload = {
+        "bank": bank,
+        "key": key,
+        "write_kind": write_kind,
+        "originating_master": opts.get("id"),
+    }
+    _fire_payload(opts, payload, tag="cluster/runner/delegate_cache_flush")
+
+
+def fire_peer_cache_flush(opts, bank, key):
+    """
+    Fan a cache flush out to every peer master (N-of-N replication).
+
+    Called by :meth:`salt.cache.Cache.flush` when the per-bank routing
+    resolves to ``"replicate"`` (the default).  Mirrors
+    :func:`fire_peer_cache_write` but for flushes.
+
+    The single seam tests patch to observe flush fan-out intent
+    without a real event bus.
+    """
+    _fire_flush_event(opts, "replicate", bank, key)
+
+
+def fire_delegate_cache_flush(opts, bank, key):
+    """
+    Route a cache flush to the ring replica set (1-of-N / N-of-M
+    delegation depending on the ring's ``replicas`` factor).
+
+    Called by :meth:`salt.cache.Cache.flush` when the per-bank routing
+    resolves to ``"ring"``.  The publish daemon's dispatch
+    (``_run_delegate_cache_flush``) consults the ring and publishes a
+    per-replica flush event to every non-self replica.
+    """
+    _fire_flush_event(opts, "ring", bank, key)
+
+
 def _partition_resources_by_ring(ring, resources):
     """
     Split a ``{resource_type: [resource_id, ...]}`` dict by ring owner.
@@ -1472,6 +1519,59 @@ def _handle_delegate_cache_write(opts, payload):
     except Exception:  # pylint: disable=broad-except
         log.exception(
             "cache-replicate: failed to apply replicated write for %s/%s",
+            bank,
+            key,
+        )
+        return False
+
+
+def _handle_delegate_cache_flush(opts, payload):
+    """
+    Apply a peer-originated cache flush locally.
+
+    Mirrors :func:`_handle_delegate_cache_write` but for flushes.  Two
+    loop-safety guards:
+
+    1. Drop the event if ``originating_master`` matches this master's
+       ``opts["id"]`` -- bus bounce-back must not become a flush.
+    2. Pass ``_already_replicated=True`` to :meth:`salt.cache.Cache.flush`
+       so the peer-side flush does NOT re-broadcast the flush event
+       to every peer again.
+
+    Idempotency comes from the cache driver's flush semantics --
+    duplicate deliveries converge to the same final state (the entry
+    is gone).  A flush for a bank/key that doesn't exist is a no-op
+    for every driver, so a race against a concurrent write on this
+    master is at worst "the write wins and the flush is a no-op" --
+    the same race that exists for the originator's local flush+write
+    ordering.
+
+    :param opts:    Master opts dict (must contain ``id``).
+    :param payload: Decoded event payload with keys ``originating_master``,
+                    ``bank``, optional ``key`` (None => full-bank flush).
+    :returns:       ``True`` if the flush was applied, ``False`` if
+                    dropped (loop-guard or malformed payload).
+    """
+    if payload.get("originating_master") == opts.get("id"):
+        return False
+    bank = payload.get("bank")
+    if not bank:
+        log.warning(
+            "cache-replicate: incoming flush event missing bank; dropping %r", payload
+        )
+        return False
+    key = payload.get("key")
+    try:
+        cache = _get_peer_apply_cache(opts)
+    except Exception:  # pylint: disable=broad-except
+        log.exception("cache-replicate: failed to obtain shared Cache for flush apply")
+        return False
+    try:
+        cache.flush(bank, key=key, _already_replicated=True)
+        return True
+    except Exception:  # pylint: disable=broad-except
+        log.exception(
+            "cache-replicate: failed to apply replicated flush for %s/%s",
             bank,
             key,
         )

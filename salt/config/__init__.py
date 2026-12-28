@@ -256,6 +256,21 @@ VALID_OPTS = immutabletypes.freeze(
         # False``) don't need the fan-out -- they already see each
         # other's writes on disk / in mmap.
         "cluster_cache_replication": (bool, type(None)),
+        # Master switch for cluster cache *flush* replication at the
+        # :class:`salt.cache.Cache` facade.  When True (the default) a
+        # ``cache.flush(bank, key)`` call on a clustered master fans
+        # out the flush to peers using the same per-bank routing table
+        # as writes (``replicate`` -> every peer, ``ring`` -> every
+        # replica of the key, ``none`` -> local-only).  When False
+        # flushes stay local -- today's pre-flush-replication
+        # behaviour.  Independent from ``cluster_cache_replication``
+        # because flushes have an outsized destructive effect (one
+        # local flush, no fan-out = silently stale peer copies) that
+        # some operators may prefer to control separately from the
+        # per-write fan-out.  The shed path never fans flushes out
+        # regardless of this knob -- see
+        # ``salt.cluster.migration.perform_shed``.
+        "cluster_cache_flush_replication": bool,
         # Per-bank routing mode for cache writes on a clustered master.
         # The value is a dict ``{bank_name: "ring" | "replicate" |
         # "none"}``.  Banks (or bank prefixes -- longest-prefix match
@@ -2143,6 +2158,12 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         # Operators can force True/False explicitly in the master
         # config.
         "cluster_cache_replication": None,
+        # Default-True so flush replication just works on a clustered
+        # isolated-FS deployment without an opt-in.  Operators that
+        # want to keep the pre-flush-replication behaviour (flushes
+        # stay local, peers converge on next write or next shed) can
+        # set this False in master config.
+        "cluster_cache_flush_replication": True,
         # Per-bank routing dict; ``"jobs": "ring"`` default is merged
         # in ``apply_master_config`` so operator overrides can still
         # expand or override it.  See ``cluster_cache_replication``.

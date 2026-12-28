@@ -2456,6 +2456,93 @@ class MasterPubServerChannel:
                     pusher.pull_host,
                 )
 
+    async def publish_cache_flush(
+        self,
+        bank,
+        key,
+        originating_master,
+        target_master=None,
+    ):
+        """
+        Fan a cache flush out to every cluster peer -- or deliver it to
+        a single named peer.
+
+        Mirrors :meth:`publish_cache_write` but for flushes: wraps the
+        flush in a cluster_aes-encrypted
+        ``cluster/peer/delegate-cache-flush`` event and pushes it to
+        every peer's pool channel (or just the one named by
+        *target_master*).  The handshake gate + pending-queue reuse
+        logic is identical to writes.
+
+        ``key`` may be ``None`` for a full-bank flush.
+        """
+        try:
+            cluster_aes_value = salt.master.SMaster.secrets["cluster_aes"][
+                "secret"
+            ].value
+            crypticle = salt.crypt.Crypticle(self.opts, cluster_aes_value)
+        except Exception:  # pylint: disable=broad-except
+            log.exception("cache-replicate: cluster_aes unavailable for flush")
+            return
+        import salt.cache._cluster_replicator as _crep_fp  # pylint: disable=import-outside-toplevel
+
+        cluster_aes_fp = _crep_fp.secret_fingerprint(cluster_aes_value)
+        payload = {
+            "bank": bank,
+            "key": key,
+            "originating_master": originating_master,
+        }
+        if target_master is not None:
+            payload["target_master"] = target_master
+        event = salt.utils.event.SaltEvent.pack(
+            salt.utils.event.tagify("delegate-cache-flush", "peer", "cluster"),
+            crypticle.dumps(payload),
+        )
+        if target_master is None:
+            targets = list(self.pushers)
+        else:
+            targets = [p for p in self.pushers if p.pull_host == target_master]
+            if not targets:
+                log.warning(
+                    "cache-replicate: no pusher for flush target_master %s; "
+                    "dropping %s/%s (known peers: %s)",
+                    target_master,
+                    bank,
+                    key,
+                    [p.pull_host for p in self.pushers],
+                )
+                return
+        import salt.cache._cluster_replicator as _crep  # pylint: disable=import-outside-toplevel
+
+        discover_replies = getattr(self, "_discover_replies", None) or set()
+        peer_keys = getattr(self, "peer_keys", None) or {}
+        pending_event = _crep.PendingEvent(
+            kind="flush",
+            event=event,
+            tag="cluster/peer/delegate-cache-flush",
+            bank=bank,
+            key=str(key),
+            cluster_aes_fp=cluster_aes_fp,
+        )
+        targets, _skipped = _crep.filter_joined_pushers(
+            targets,
+            discover_replies,
+            peer_keys,
+            self.opts,
+            context="delegate-cache-flush",
+            pending_event=pending_event,
+        )
+        for pusher in targets:
+            try:
+                await _crep.publish_with_latch(pusher.pull_host, pusher, event)
+            except Exception:  # pylint: disable=broad-except
+                log.exception(
+                    "cache-replicate: failed to send flush %s/%s to %s",
+                    bank,
+                    key,
+                    pusher.pull_host,
+                )
+
     async def publish_resource_register_write(
         self,
         minion_id,
@@ -3018,6 +3105,101 @@ class MasterPubServerChannel:
                 originating_master,
                 target_master=replica,
             )
+
+    async def _run_delegate_cache_flush(self, payload):
+        """
+        Dispatch a local ``cluster/runner/delegate_cache_flush`` event.
+
+        The cache facade (``salt/cache/__init__.py:Cache.flush``) fires
+        a single event that carries a ``write_kind`` describing the
+        desired cross-master routing:
+
+        * ``"replicate"`` -> :meth:`publish_cache_flush` (every peer).
+        * ``"ring"``      -> fan to every non-self replica of the key
+                             via :meth:`HashRing.get_replicas`.
+
+        Unknown kinds are logged and dropped.
+        """
+        write_kind = payload.get("write_kind", "replicate")
+        if write_kind == "replicate":
+            await self.publish_cache_flush(
+                payload.get("bank"),
+                payload.get("key"),
+                payload.get("originating_master"),
+            )
+        elif write_kind == "ring":
+            await self._run_delegate_cache_flush_ring(payload)
+        else:
+            log.warning(
+                "cache-replicate: unknown flush write_kind %r; dropping", write_kind
+            )
+
+    async def _run_delegate_cache_flush_ring(self, payload):
+        """
+        Route a ``write_kind="ring"`` cache flush to the replica set.
+
+        Parallels :meth:`_run_delegate_cache_write_ring` but for
+        flushes.  Resolves the replica set via
+        :meth:`HashRing.get_replicas` and publishes a flush event to
+        every non-self replica.  Empty-ring fallback broadcasts (same
+        as the write-side) so a flush issued before the ring is up is
+        not silently lost.
+
+        A flush with ``key=None`` is a bank-wide drop.
+        :meth:`get_replicas` accepts any hashable, so ``None`` returns
+        a well-defined replica set.  Operators who issue bank-wide
+        flushes under ring routing may prefer ``replicate`` mode to
+        hit every peer deterministically.
+        """
+        import salt.cache._cluster_replicator  # pylint: disable=import-outside-toplevel
+        import salt.cluster  # pylint: disable=import-outside-toplevel
+
+        bank = payload.get("bank")
+        originating_master = payload.get("originating_master")
+        key = payload.get("key")
+        ring = salt.cache._cluster_replicator._get_resource_index_ring()
+        if ring is None or not ring.nodes():
+            log.debug(
+                "cache-replicate: ring unavailable for flush %s/%s; broadcasting",
+                bank,
+                key,
+            )
+            await self.publish_cache_flush(bank, key, originating_master)
+            return
+        self_node = salt.cluster.node_id(self.opts) if self.opts.get("id") else None
+        replicas = ring.get_replicas(key)
+        if not replicas:
+            await self.publish_cache_flush(bank, key, originating_master)
+            return
+        for replica in replicas:
+            if replica == self_node:
+                continue
+            await self.publish_cache_flush(
+                bank,
+                key,
+                originating_master,
+                target_master=replica,
+            )
+
+    def _handle_delegate_cache_flush(self, payload):
+        """
+        Peer-side handler for ``cluster/peer/delegate-cache-flush``.
+
+        Thin wrapper over
+        :func:`salt.cache._cluster_replicator._handle_delegate_cache_flush`.
+
+        Flushes do not participate in the state-sync catch-up barrier
+        (writes do, because a late snapshot chunk can overwrite a fresh
+        delta).  A flush applied before the matching state-sync
+        snapshot finishes would be reverted by the snapshot anyway, so
+        gating the flush behind the barrier would just delay the
+        inevitable; letting it through keeps the code path simpler.
+        """
+        import salt.cache._cluster_replicator  # pylint: disable=import-outside-toplevel
+
+        return salt.cache._cluster_replicator._handle_delegate_cache_flush(
+            self.opts, payload
+        )
 
     async def _run_shed_unowned_all(self, request_payload):
         """
@@ -4750,6 +4932,32 @@ class MasterPubServerChannel:
                 loop = asyncio.get_event_loop()
                 loop.run_in_executor(None, self._handle_delegate_cache_write, payload)
                 return
+            if tag.startswith("cluster/peer/delegate-cache-flush"):
+                # Cross-master cache-flush replication arrival: another
+                # master's ``salt.cache.Cache.flush`` call fanned out a
+                # flush.  Decrypt (cluster_aes) and apply the flush
+                # locally with the ``_already_replicated`` flag set so
+                # the peer-side ``Cache.flush`` does NOT re-broadcast.
+                try:
+                    cluster_aes_secret = salt.master.SMaster.secrets["cluster_aes"][
+                        "secret"
+                    ].value
+                    crypticle = salt.crypt.Crypticle(self.opts, cluster_aes_secret)
+                    payload = crypticle.loads(data)
+                except Exception:  # pylint: disable=broad-except
+                    import salt.cache._cluster_replicator as _crep  # pylint: disable=import-outside-toplevel
+
+                    _crep.log_decrypt_failure(
+                        tag,
+                        self.opts,
+                        locals().get("cluster_aes_secret"),
+                        source_peer=None,
+                        extra={"handler": "delegate-cache-flush"},
+                    )
+                    return
+                loop = asyncio.get_event_loop()
+                loop.run_in_executor(None, self._handle_delegate_cache_flush, payload)
+                return
             if tag.startswith("cluster/peer/delegate-resource-register-write"):
                 # Cross-master resource-registry replication arrival:
                 # another master's ``__register_resources_sync`` fanned
@@ -5856,6 +6064,18 @@ class MasterPubServerChannel:
             # ring delegation based on the payload's ``write_kind``.
             asyncio.create_task(  # noqa: RUF006
                 self._run_delegate_cache_write(_decode_data())
+            )
+            return
+        if tag == "cluster/runner/delegate_cache_flush":
+            # Default cross-master cache-flush replication: the
+            # ``salt.cache.Cache`` facade fired this event after a
+            # local ``flush()``.  Dispatch via
+            # ``_run_delegate_cache_flush`` which picks between
+            # N-of-N replicate and ring-replica fan-out based on the
+            # payload's ``write_kind`` (the ``_maybe_replicate_flush``
+            # facade already consulted the routing table).
+            asyncio.create_task(  # noqa: RUF006
+                self._run_delegate_cache_flush(_decode_data())
             )
             return
         if tag == "cluster/runner/delegate_resource_register_write":
