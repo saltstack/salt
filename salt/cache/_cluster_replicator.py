@@ -1022,11 +1022,17 @@ atexit.register(_shutdown_peer_apply_executors)
 # bounded by the small number of operator-configured banks.  Different
 # banks (or different originators) run in parallel; same-bank-same-key
 # from a given originator serialises FIFO.
-_CACHE_APPLY_EXECUTORS = {}
+# [A15] OrderedDict for LRU eviction.  The dict never evicted before A15,
+# so stale originators (a master renamed or evicted from the cluster) or
+# a bug that generates unsanitised bank names leaked a persistent thread
+# per (originator, bank) forever.  Default cap 1024 covers any realistic
+# N-masters x operator-banks fan-out (e.g., 7 masters x 20 banks = 140).
+_CACHE_APPLY_EXECUTORS = collections.OrderedDict()
 _CACHE_APPLY_EXECUTORS_GUARD = threading.Lock()
+_CACHE_APPLY_EXECUTORS_DEFAULT_MAX = 1024
 
 
-def _get_cache_apply_executor(originating_master, bank):
+def _get_cache_apply_executor(originating_master, bank, max_entries=None):
     """
     Return the dedicated single-worker executor for peer-side cache
     write/flush apply keyed on (originating_master, bank).
@@ -1035,24 +1041,46 @@ def _get_cache_apply_executor(originating_master, bank):
     each get their own executor and run in parallel; same-originator-
     same-bank traffic serialises FIFO so the originator's write-then-
     flush ordering is preserved on the peer.
+
+    [A15] Dict is LRU-capped at ``max_entries`` (default 1024); the
+    oldest entry is shutdown and evicted on insert overflow so a
+    stale-originator leak cannot grow worker threads without bound.
+    Each access bumps the entry's position to most-recently-used so a
+    hot (originator, bank) pair stays in the dict.
     """
     # Normalise the key so a missing originator or bank still produces a
     # stable tuple -- a payload without originating_master falls into a
     # single serialised stream rather than every invocation sharing the
     # default executor with no ordering.
     exec_key = (originating_master or "", bank or "")
+    cap = max_entries if max_entries is not None else _CACHE_APPLY_EXECUTORS_DEFAULT_MAX
+    evicted = []
     with _CACHE_APPLY_EXECUTORS_GUARD:
         executor = _CACHE_APPLY_EXECUTORS.get(exec_key)
-        if executor is None:
-            # Bank names may contain '/' and other characters that the
-            # thread-name prefix normalises; truncate to keep the
-            # prefix readable.
-            prefix = f"cache-apply-{(bank or 'default')[:16]}"
-            executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix=prefix,
-            )
-            _CACHE_APPLY_EXECUTORS[exec_key] = executor
+        if executor is not None:
+            # Touch: bump to MRU so hot keys stay resident.
+            _CACHE_APPLY_EXECUTORS.move_to_end(exec_key)
+            return executor
+        # Bank names may contain '/' and other characters that the
+        # thread-name prefix normalises; truncate to keep the
+        # prefix readable.
+        prefix = f"cache-apply-{(bank or 'default')[:16]}"
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix=prefix,
+        )
+        _CACHE_APPLY_EXECUTORS[exec_key] = executor
+        # LRU eviction: shed oldest until size <= cap.
+        while len(_CACHE_APPLY_EXECUTORS) > cap:
+            _, stale = _CACHE_APPLY_EXECUTORS.popitem(last=False)
+            evicted.append(stale)
+    # Shutdown evicted executors OUTSIDE the lock -- shutdown() may
+    # block if a submitted task is still running.
+    for stale in evicted:
+        try:
+            stale.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # pylint: disable=broad-except
+            pass
     return executor
 
 

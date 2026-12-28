@@ -699,6 +699,72 @@ async def test_replicas_1_collapses_to_single_peer_publish(originator_opts):
 # ---------------------------------------------------------------------------
 
 
+def test_cache_apply_executor_evicts_oldest_on_lru_overflow(peer_opts_b):
+    """
+    [A15 regression]  Pre-A15 ``_CACHE_APPLY_EXECUTORS`` was a plain
+    dict that never evicted.  A stale (originator, bank) pair (e.g.,
+    a master renamed or evicted from the cluster) or a bug that
+    generated unsanitised bank names leaked a persistent single-
+    worker ThreadPoolExecutor -- one real OS thread -- per unique
+    pair forever.
+
+    A15 made the dict an LRU-capped OrderedDict.  Inserting entries
+    beyond the cap evicts the oldest one (and shuts its executor
+    down with cancel_futures=True).  Hot keys stay resident via a
+    move_to_end bump on access.
+    """
+    # Clear the module-level state so the test is deterministic.
+    replicator._CACHE_APPLY_EXECUTORS.clear()
+    # Cap at 3 so the test is small.  Insert 4 -> oldest evicted.
+    e1 = replicator._get_cache_apply_executor("m1", "bank1", max_entries=3)
+    e2 = replicator._get_cache_apply_executor("m2", "bank1", max_entries=3)
+    e3 = replicator._get_cache_apply_executor("m3", "bank1", max_entries=3)
+    assert set(replicator._CACHE_APPLY_EXECUTORS) == {
+        ("m1", "bank1"),
+        ("m2", "bank1"),
+        ("m3", "bank1"),
+    }
+    # Fourth entry triggers eviction of the oldest ("m1", "bank1").
+    e4 = replicator._get_cache_apply_executor("m4", "bank1", max_entries=3)
+    assert (
+        "m1",
+        "bank1",
+    ) not in replicator._CACHE_APPLY_EXECUTORS, (
+        "oldest entry must be evicted on LRU overflow"
+    )
+    assert set(replicator._CACHE_APPLY_EXECUTORS) == {
+        ("m2", "bank1"),
+        ("m3", "bank1"),
+        ("m4", "bank1"),
+    }
+    # The evicted executor was shut down -- submit() raises
+    # RuntimeError on a shut-down ThreadPoolExecutor.
+    with pytest.raises(RuntimeError):
+        e1.submit(lambda: None)
+    # Live executors still work.
+    for ex in (e2, e3, e4):
+        ex.submit(lambda: None).result(timeout=5)
+
+
+def test_cache_apply_executor_touch_promotes_to_mru(peer_opts_b):
+    """
+    [A15 regression]  Each access of an existing executor bumps it
+    to most-recently-used so a HOT entry never gets evicted ahead of
+    an idle one.  If we access m1 after inserting m2/m3, then insert
+    m4 at a cap of 3, the evicted one should be m2 (not m1).
+    """
+    replicator._CACHE_APPLY_EXECUTORS.clear()
+    replicator._get_cache_apply_executor("m1", "bank", max_entries=3)
+    replicator._get_cache_apply_executor("m2", "bank", max_entries=3)
+    replicator._get_cache_apply_executor("m3", "bank", max_entries=3)
+    # Touch m1 -> becomes MRU.
+    replicator._get_cache_apply_executor("m1", "bank", max_entries=3)
+    # Insert m4 -> cap forces an eviction; m2 (now LRU) goes.
+    replicator._get_cache_apply_executor("m4", "bank", max_entries=3)
+    assert ("m2", "bank") not in replicator._CACHE_APPLY_EXECUTORS
+    assert ("m1", "bank") in replicator._CACHE_APPLY_EXECUTORS
+
+
 def test_cache_apply_executor_preserves_write_flush_order(peer_opts_b):
     """
     [P1.1 regression - helper FIFO invariant]  Submit a slow write and
