@@ -4927,6 +4927,41 @@ def apply_master_config(overrides=None, defaults=None):
     # the merge rule has a single source of truth.
     opts["cluster_cache_routing"] = get_cluster_cache_routing(opts)
 
+    # [A6] Validate that the merged routing map does NOT route
+    # ``resource_grains`` to a ring.  Pre-A6 the runner-side gate in
+    # ``cluster.route_set`` caught the obvious footgun but an
+    # operator who put the identical routing in master.conf as
+    # ``cluster_cache_routing: {resource_grains: ring}`` (or any
+    # longest-prefix-matching entry like ``{resource: ring}``)
+    # bypassed the gate entirely.  Result: the grain cache goes
+    # N-way but the backing resource-registry stays 1-of-N -- split
+    # durability.  Resolve through the SAME helper the cache
+    # dispatcher uses (longest-prefix match) so the gate catches the
+    # LPM case too.
+    try:
+        from salt.cache import (  # pylint: disable=import-outside-toplevel
+            _resolve_bank_routing,
+        )
+        from salt.utils.resource_registry import (  # pylint: disable=import-outside-toplevel
+            RESOURCE_GRAINS_BANK,
+        )
+    except ImportError:  # pragma: no cover - minimal-install safety
+        pass
+    else:
+        resolved = _resolve_bank_routing(
+            opts["cluster_cache_routing"], RESOURCE_GRAINS_BANK
+        )
+        if resolved == "ring":
+            log.warning(
+                "cluster_cache_routing: %r resolves to 'ring' for the "
+                "'%s' bank -- this produces split durability (grain cache "
+                "N-way, backing resource-registry 1-of-N) and will be "
+                "refused by cluster.route_set.  Remove the entry or "
+                "change the mode to 'replicate'.",
+                dict(opts["cluster_cache_routing"]),
+                RESOURCE_GRAINS_BANK,
+            )
+
     # Enabling open mode requires that the value be set to True, and
     # nothing else!
     opts["open_mode"] = opts["open_mode"] is True

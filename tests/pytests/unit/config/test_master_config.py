@@ -158,3 +158,44 @@ def test_mminion_config_computes_grains_when_caller_omits_them(tmp_path):
         opts = salt.config.mminion_config(str(conf_file), overrides)
     assert loader_grains.call_count == 1
     assert opts["grains"] is sentinel
+
+
+def test_apply_master_config_warns_on_resource_grains_ring_route(caplog):
+    """
+    [A6 regression]  Pre-A6 the runner-side gate in
+    ``cluster.route_set`` caught an operator typing
+    ``salt-run cluster.route_set data_type=resource_grains ring=...``
+    but operators who wrote the same routing directly in master.conf
+    bypassed the gate entirely.  Result: split durability (grain
+    cache N-way, backing resource-registry 1-of-N).
+
+    A6 adds a startup WARN at apply_master_config time when the
+    merged ``cluster_cache_routing`` resolves ``resource_grains``
+    through the same longest-prefix helper the dispatcher uses.
+    """
+    defaults = salt.config.DEFAULT_MASTER_OPTS.copy()
+    overrides = {"cluster_cache_routing": {"resource_grains": "ring"}}
+    caplog.set_level(logging.WARNING, logger="salt.config")
+    opts = salt.config.apply_master_config(overrides, defaults)
+    # The merge keeps the explicit entry.
+    assert opts["cluster_cache_routing"].get("resource_grains") == "ring"
+    # A WARN names both the routing map and the bank.
+    assert any(
+        "resource_grains" in rec.message and "ring" in rec.message
+        for rec in caplog.records
+    ), f"no A6 WARN captured; records={[r.message for r in caplog.records]!r}"
+
+
+def test_apply_master_config_no_warn_on_unrelated_route(caplog):
+    """
+    [A6 negative control]  A routing table whose entries do NOT
+    resolve ``resource_grains`` to ``ring`` must NOT warn.
+    """
+    defaults = salt.config.DEFAULT_MASTER_OPTS.copy()
+    overrides = {"cluster_cache_routing": {"jobs": "ring"}}
+    caplog.set_level(logging.WARNING, logger="salt.config")
+    salt.config.apply_master_config(overrides, defaults)
+    assert not any(
+        "resource_grains" in rec.message and "ring" in rec.message
+        for rec in caplog.records
+    ), f"spurious A6 WARN: {[r.message for r in caplog.records]!r}"
