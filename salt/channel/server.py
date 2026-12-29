@@ -3048,11 +3048,38 @@ class MasterPubServerChannel:
         # via ``_barrier_kind`` -- route each to the matching handler
         # in FIFO order so the originator's write-then-flush ordering
         # is preserved on this peer.
+        # [R3.4] Resolve TTL at drain time so an idle bank whose
+        # queue sat past the TTL (because A9's enqueue-side trim only
+        # runs on NEW enqueues, head-only) cannot clobber the
+        # state-sync snapshot that was just installed into the bank.
+        # This mirrors ``drain_pending_for_peer`` in the per-peer
+        # pending queue (salt/cache/_cluster_replicator.py).  Pre-R3.4
+        # a one-hour-stale queued write would replay over the
+        # authoritative sync chunk; now it is dropped with a
+        # coalesced WARN.
+        ttl = _CACHE_BANK_BARRIER_DEFAULT_TTL
+        try:
+            opts_ttl = self.opts.get("cluster_cache_barrier_ttl")
+            if opts_ttl is not None:
+                ttl = float(opts_ttl) or ttl
+        except (TypeError, ValueError):
+            pass
+        now = time.monotonic()
+        drained = 0
+        dropped_ttl = 0
         for queued_payload in queue:
             if isinstance(queued_payload, dict):
+                # [R3.4] TTL check BEFORE popping the sentinel so we
+                # know the entry's enqueue age.  Skip (do not replay)
+                # if it is older than TTL.
+                enqueued_at = queued_payload.get("_enqueued_at")
+                if isinstance(enqueued_at, (int, float)) and now - enqueued_at > ttl:
+                    dropped_ttl += 1
+                    continue
                 # [A9] pop the enqueue-timestamp sentinel so the
                 # downstream handler never sees it; TTL enforcement
-                # already ran at enqueue time.
+                # already ran at enqueue time (plus R3.4's drain-time
+                # check above).
                 queued_payload.pop("_enqueued_at", None)
             kind = (
                 queued_payload.pop("_barrier_kind", "write")
@@ -3068,6 +3095,7 @@ class MasterPubServerChannel:
                     salt.cache._cluster_replicator._handle_delegate_cache_write(
                         self.opts, queued_payload
                     )
+                drained += 1
             except Exception:  # pylint: disable=broad-except
                 log.exception(
                     "state-sync barrier: failed to replay queued "
@@ -3075,12 +3103,21 @@ class MasterPubServerChannel:
                     kind,
                     bank,
                 )
-        if queue:
+        if dropped_ttl:
+            # Reuse the coalesced-WARN helper so the drain-skip signal
+            # shares the 30-second rate-limit with the enqueue-skip
+            # signal (an operator sees "dropped N (TTL)" lines without
+            # distinguishing enqueue vs drain -- the actionable fact
+            # is "TTL is biting" not "which side it ran on").
+            _log_cache_bank_barrier_overflow(session_id, bank, dropped_ttl, 0, drained)
+        if drained or dropped_ttl:
             log.info(
-                "state-sync %s/%s barrier released; drained %d queued deltas",
+                "state-sync %s/%s barrier released; drained %d queued deltas "
+                "(dropped %d past TTL)",
                 session_id,
                 bank,
-                len(queue),
+                drained,
+                dropped_ttl,
             )
 
     def _drain_cache_bank_barrier(self, session_id):

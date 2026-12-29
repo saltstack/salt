@@ -421,3 +421,63 @@ def test_barrier_queue_default_cap_applies_when_opts_missing(opts):
         ch._queue_cache_bank_delta_locked("grains", {"k": "v1"})
     # Just enqueued -- queue length 1, well under the 10_000 default.
     assert len(ch._cache_bank_barriers["sess-1"]["grains"]) == 1
+
+
+def test_barrier_drain_skips_entries_past_ttl(opts, monkeypatch, caplog):
+    """
+    [R3.4 regression]  A9's enqueue-side TTL trim only runs on NEW
+    enqueues, head-only.  An IDLE bank whose queue sat past the TTL
+    (e.g., an hour of silence followed by state-sync releasing the
+    barrier) replays the stale writes -- clobbering the
+    authoritative snapshot the state-sync chunk just installed.
+
+    R3.4 adds a drain-time TTL filter.  Entries whose
+    ``_enqueued_at`` is older than ``cluster_cache_barrier_ttl``
+    are SKIPPED (not replayed) and a coalesced WARN fires.
+
+    Test shape: seed a queue with three entries aged past TTL + one
+    fresh entry.  Call ``_release_cache_bank_barrier`` and assert
+    the fresh entry is replayed but the stale entries are NOT.
+    """
+    import logging as _logging
+
+    import salt.channel.server as _server
+
+    opts = dict(opts)
+    opts["cluster_cache_barrier_ttl"] = 1.0  # 1s TTL
+    ch = _make_channel(opts)
+
+    # Freeze a reference "now" for the queue.  Entries will be stamped
+    # with ``_enqueued_at`` relative to this frozen origin.
+    now = 1000.0
+    # Three stale writes (2s old at drain time) and one fresh write.
+    stale_a = {"bank": "grains", "key": "stale-a", "_enqueued_at": now}
+    stale_b = {"bank": "grains", "key": "stale-b", "_enqueued_at": now}
+    stale_c = {"bank": "grains", "key": "stale-c", "_enqueued_at": now}
+    fresh = {"bank": "grains", "key": "fresh", "_enqueued_at": now + 1.5}
+    ch._cache_bank_barriers["sess-1"] = {"grains": [stale_a, stale_b, stale_c, fresh]}
+
+    # Make time.monotonic() return now + 2.0 during drain so stale_*
+    # are 2s old (past 1s TTL) and fresh is 0.5s old (under TTL).
+    monkeypatch.setattr(_server.time, "monotonic", lambda: now + 2.0)
+
+    seen = []
+
+    def _handler(_opts, payload):
+        seen.append(payload.get("key"))
+
+    # Reset coalesce state so our WARN fires.
+    _server._CACHE_BANK_BARRIER_LOG_LAST.clear()
+    caplog.set_level(_logging.WARNING, logger="salt.channel.server")
+    with patch.object(_crep, "_handle_delegate_cache_write", side_effect=_handler):
+        ch._release_cache_bank_barrier("sess-1", "grains")
+
+    # Only the fresh entry replayed.
+    assert seen == [
+        "fresh"
+    ], f"stale queue entries past TTL must NOT replay; got handler keys={seen}"
+    # Coalesced WARN reports 3 TTL drops.
+    matching = [rec for rec in caplog.records if "dropped 3" in rec.message]
+    assert (
+        matching
+    ), f"expected drain-time TTL coalesced WARN; got {[r.message for r in caplog.records]!r}"
