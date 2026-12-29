@@ -627,6 +627,54 @@ def test_add_repo_key_ascii_armored_asc_keeps_armor_68464(tmp_path):
     assert dest.read_text() == armored_payload
 
 
+def test_add_repo_key_text_aptkey_false_asc(tmp_path):
+    keydir = tmp_path / "keyrings"
+    keydir.mkdir()
+    armored = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nkey\n"
+
+    with patch("salt.utils.path.which", MagicMock(return_value=None)):
+        assert aptpkg.add_repo_key(
+            text=armored,
+            aptkey=False,
+            keydir=keydir,
+            keyfile="example.asc",
+        )
+
+    keyfile = keydir / "example.asc"
+    assert keyfile.read_text(encoding="utf-8") == armored
+    assert keyfile.stat().st_mode & 0o777 == 0o644
+
+
+def test_add_repo_key_text_aptkey_false_gpg(tmp_path):
+    keydir = tmp_path / "keyrings"
+    keydir.mkdir()
+    armored = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nkey\n"
+    calls = []
+
+    def fake_call_apt(command, **kwargs):
+        calls.append((command, kwargs))
+        output = pathlib.Path(command[command.index("--output") + 1])
+        output.write_bytes(b"binary-key")
+        return {"retcode": 0, "stdout": "", "stderr": ""}
+
+    with patch("salt.utils.path.which", MagicMock(return_value=None)), patch(
+        "salt.modules.aptpkg._call_apt", side_effect=fake_call_apt
+    ):
+        assert aptpkg.add_repo_key(
+            text=armored,
+            aptkey=False,
+            keydir=keydir,
+            keyfile="example.gpg",
+        )
+
+    command, kwargs = calls[0]
+    assert command[0] == "gpg"
+    assert "--dearmor" in command
+    assert kwargs["stdin"] == armored
+    assert (keydir / "example.gpg").read_bytes() == b"binary-key"
+    assert (keydir / "example.gpg").stat().st_mode & 0o777 == 0o644
+
+
 def test_add_repo_key_copied_key_is_world_readable(tmp_path):
     """
     Regression test for #66731.
