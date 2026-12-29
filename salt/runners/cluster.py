@@ -158,6 +158,12 @@ def rings():
                     "founding_voters": [str, ...],
                     "status":          "active" | "destroyed",
                     "replicas":        int,  # committed replica factor
+                    # [R3.2] last leader observed by this master for the
+                    # ring; ``None`` if no leader has been seen yet (or
+                    # if the per-ring state file is missing).  Operators
+                    # directed here by ``cluster.ring_set`` preflight
+                    # errors use this to find the master to retry on.
+                    "leader_id":       str | None,
                 },
                 ...
             },
@@ -206,10 +212,21 @@ def rings():
     enriched = {}
     for ring_id, entry in registry_sm.rings().items():
         ring_replicas = 1
+        # [R3.2] default to None so a missing / corrupted per-ring
+        # state file does not break the overall answer shape -- the
+        # error message that directs operators here promises a
+        # ``leader_id`` field and must still ship one.
+        ring_leader_id = None
         try:
             ring_storage = SaltStorage(node_id, __opts__, ring_id=ring_id)
             ring_state = ring_storage.load_state()
             ring_commit_bound = ring_state.get("commit_index", -1)
+            # [R3.2] ``load_state`` is already read above for the
+            # commit_index bound; surface its ``leader_id`` directly.
+            # The preflight at ``_assert_ring_hosted_locally_or_raise``
+            # reads from the same on-disk shape, so the two surfaces
+            # agree.
+            ring_leader_id = ring_state.get("leader_id")
             ring_config_sm = RingConfigStateMachine()
             for ring_entry in ring_storage.load_log():
                 if ring_commit_bound >= 0 and ring_entry.index > ring_commit_bound:
@@ -239,6 +256,7 @@ def rings():
             )
         new_entry = dict(entry)
         new_entry["replicas"] = ring_replicas
+        new_entry["leader_id"] = ring_leader_id
         enriched[ring_id] = new_entry
 
     return {

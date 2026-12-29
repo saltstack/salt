@@ -110,6 +110,57 @@ def test_rings_surfaces_committed_replicas_factor(_runner_opts):
     assert result["rings"]["jobs"]["replicas"] == 3
 
 
+def test_rings_surfaces_leader_id_from_per_ring_state(_runner_opts):
+    """
+    [R3.2 regression]  A8's ``ring_set`` preflight directs the operator
+    to ``cluster.rings`` to find the per-ring leader when the master
+    they invoked on is a founder but not the leader.  Pre-R3.2
+    ``cluster.rings`` did NOT surface ``leader_id`` -- the operator
+    was redirected to a runner that could not answer the question, and
+    had to either SSH to disk or fire ``ring_set`` at every voter.
+
+    ``leader_id`` is already persisted on-disk at ``state.p`` by every
+    ring's own Raft log (``SaltStorage.save_state(leader_id=...)``)
+    and read by the preflight itself.  R3.2 extends the runner's
+    return shape to include it.
+    """
+    node_id = _runner_opts["id"]
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    # Persist a leader_id into the ring's state file.  This is the
+    # same shape the preflight reads from.
+    ring_storage.save_state(term=5, voted_for=None, leader_id="m2")
+
+    result = cluster_runner.rings()
+    ring_entry = result["rings"]["jobs"]
+    assert "leader_id" in ring_entry, (
+        f"cluster.rings must surface leader_id per ring; got keys "
+        f"{sorted(ring_entry)}"
+    )
+    assert ring_entry["leader_id"] == "m2"
+
+
+def test_rings_leader_id_none_when_never_observed(_runner_opts):
+    """
+    [R3.2 regression]  When no leader has been observed yet (fresh
+    ring, no ``save_state(leader_id=...)`` call), the field must
+    still be present and set to ``None`` -- callers always get the
+    documented shape.
+    """
+    node_id = _runner_opts["id"]
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    # No save_state call -- leader_id has never been persisted.
+
+    result = cluster_runner.rings()
+    ring_entry = result["rings"]["jobs"]
+    assert "leader_id" in ring_entry
+    assert ring_entry["leader_id"] is None
+
+
 def test_ring_set_validates_required_name():
     """
     ``cluster.ring_set`` requires a ring name — every per-ring
