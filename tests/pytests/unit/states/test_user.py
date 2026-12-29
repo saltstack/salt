@@ -231,6 +231,32 @@ def test_absent():
         assert user.absent("salt") == ret
 
 
+def test_absent_without_local_support():
+    """
+    Test that a user can be removed if user.delete does not support local,
+    for example on FreeBSD
+    """
+
+    def delete(name, remove=False, force=False):
+        return True
+
+    with patch.dict(
+        user.__salt__,
+        {
+            "user.info": MagicMock(return_value={"uid": 1}),
+            "user.delete": delete,
+            "group.info": MagicMock(return_value={}),
+        },
+    ), patch.dict(user.__opts__, {"test": False}), patch(
+        "salt.utils.platform.is_windows", MagicMock(return_value=False)
+    ), patch(
+        "salt.utils.user.get_group_list", MagicMock(return_value=["salt"])
+    ):
+        ret = user.absent("salt")
+    assert ret["result"] is True
+    assert ret["changes"] == {"salt group": "removed", "salt": "removed"}
+
+
 def test_changes():
     """
     Test salt.states.user._changes

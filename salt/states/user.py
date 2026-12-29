@@ -1274,10 +1274,10 @@ def absent(name, purge=False, force=False, local=False):
             ret["comment"] = f"User {name} set for removal"
             return ret
         beforegroups = set(salt.utils.user.get_group_list(name))
-        if salt.utils.platform.is_windows():
-            del_args = {}
-        else:
-            del_args = {"local": local}
+        del_args = {}
+        # Only the Linux modules support local
+        if local and not salt.utils.platform.is_windows():
+            del_args["local"] = local
         ret["result"] = __salt__["user.delete"](name, purge, force, **del_args)
         aftergroups = {g for g in beforegroups if __salt__["group.info"](g)}
         if ret["result"]:
