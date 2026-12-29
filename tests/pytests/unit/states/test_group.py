@@ -137,3 +137,21 @@ def test_absent_with_local():
         else:
             group_info_mock.assert_called_once_with("salt", root="/")
             group_delete_mock.assert_called_once_with("salt", local=True)
+
+
+def test_absent_without_local_support():
+    """
+    Test that a group can be removed if group.delete does not support local,
+    for example on FreeBSD
+    """
+
+    def delete(name):
+        return True
+
+    with patch.dict(
+        group.__salt__,
+        {"group.delete": delete, "group.info": MagicMock(return_value={"gid": 1})},
+    ), patch("salt.utils.platform.is_windows", MagicMock(return_value=False)):
+        ret = group.absent("salt")
+    assert ret["result"] is True
+    assert ret["changes"] == {"salt": ""}

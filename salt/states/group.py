@@ -340,10 +340,10 @@ def absent(name, local=False):
             ret["result"] = None
             ret["comment"] = f"Group {name} is set for removal"
             return ret
-        if salt.utils.platform.is_windows():
-            del_args = {}
-        else:
-            del_args = {"local": local}
+        del_args = {}
+        # Only the Linux modules support local
+        if local and not salt.utils.platform.is_windows():
+            del_args["local"] = local
         ret["result"] = __salt__["group.delete"](name, **del_args)
         if ret["result"]:
             ret["changes"] = {name: ""}
