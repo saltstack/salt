@@ -1070,13 +1070,47 @@ def _get_cache_apply_executor(originating_master, bank, max_entries=None):
             thread_name_prefix=prefix,
         )
         _CACHE_APPLY_EXECUTORS[exec_key] = executor
-        # LRU eviction: shed oldest until size <= cap.
+        # LRU eviction: shed oldest until size <= cap.  Collect the
+        # evicted key alongside the executor so [R3.3] can log the
+        # (originator, bank) + pending-task count out-of-band before
+        # ``shutdown(cancel_futures=True)`` silently cancels every
+        # queued-but-not-yet-started peer-apply task.
         while len(_CACHE_APPLY_EXECUTORS) > cap:
-            _, stale = _CACHE_APPLY_EXECUTORS.popitem(last=False)
-            evicted.append(stale)
+            stale_key, stale = _CACHE_APPLY_EXECUTORS.popitem(last=False)
+            evicted.append((stale_key, stale))
     # Shutdown evicted executors OUTSIDE the lock -- shutdown() may
     # block if a submitted task is still running.
-    for stale in evicted:
+    for stale_key, stale in evicted:
+        # [R3.3] Resource-exhaustion signal.  When an (originator, bank)
+        # pair gets evicted via LRU, every task still queued on its
+        # single-worker executor is silently cancelled by
+        # ``cancel_futures=True`` -- the Future is discarded at the
+        # dispatch site so operators have zero visibility of the loss.
+        # Sample the ThreadPoolExecutor's internal work queue BEFORE
+        # calling shutdown so the count reflects what will actually be
+        # dropped.  SimpleQueue.qsize() is approximate but good enough
+        # for a WARN threshold signal; the raised log level + the
+        # (originator, bank) key is the actionable bit -- the operator
+        # should raise ``_CACHE_APPLY_EXECUTORS_DEFAULT_MAX`` or
+        # investigate why so many hot (originator, bank) pairs exist.
+        pending = 0
+        try:
+            work_queue = getattr(stale, "_work_queue", None)
+            if work_queue is not None:
+                qsize = getattr(work_queue, "qsize", None)
+                if callable(qsize):
+                    pending = int(qsize())
+        except Exception:  # pylint: disable=broad-except
+            pending = 0
+        log.warning(
+            "cache-apply: LRU-evicting executor for originator=%r bank=%r; "
+            "cancel_futures=True will drop ~%d queued peer-apply task(s). "
+            "Raise cluster_cache_apply_executor_cap or audit hot (originator, "
+            "bank) churn.",
+            stale_key[0],
+            stale_key[1],
+            pending,
+        )
         try:
             stale.shutdown(wait=False, cancel_futures=True)
         except Exception:  # pylint: disable=broad-except

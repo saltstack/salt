@@ -765,6 +765,69 @@ def test_cache_apply_executor_touch_promotes_to_mru(peer_opts_b):
     assert ("m1", "bank") in replicator._CACHE_APPLY_EXECUTORS
 
 
+def test_cache_apply_executor_warns_on_lru_eviction_with_pending(peer_opts_b, caplog):
+    """
+    [R3.3 regression]  When the LRU cap is exceeded the oldest
+    executor gets ``shutdown(cancel_futures=True)``; every queued but
+    not-yet-started peer-apply task is silently cancelled, and the
+    discarded Future at the dispatch site gives the operator zero
+    visibility of the drop.
+
+    R3.3 emits a WARN before the shutdown that names the evicted
+    (originator, bank) pair and the pending-task count sampled from
+    the ThreadPoolExecutor's internal ``_work_queue``.  Operators who
+    see repeated WARNs here should raise
+    ``_CACHE_APPLY_EXECUTORS_DEFAULT_MAX`` or audit why so many
+    (originator, bank) pairs are churning.
+    """
+    import logging as _logging
+    import threading as _threading
+
+    replicator._CACHE_APPLY_EXECUTORS.clear()
+    caplog.set_level(_logging.WARNING, logger="salt.cache._cluster_replicator")
+
+    # Grab the evict-candidate executor and block its single worker on
+    # a gate so we can enqueue follow-up tasks that will still be
+    # pending at shutdown time.
+    gate = _threading.Event()
+    e1 = replicator._get_cache_apply_executor("m1", "bank1", max_entries=3)
+    e1.submit(gate.wait)  # occupies the worker
+    # Three pending tasks stacked behind the gate on e1's work queue.
+    e1.submit(lambda: None)
+    e1.submit(lambda: None)
+    e1.submit(lambda: None)
+    # Fill to cap with other keys...
+    replicator._get_cache_apply_executor("m2", "bank1", max_entries=3)
+    replicator._get_cache_apply_executor("m3", "bank1", max_entries=3)
+    # ... then one more insert triggers LRU eviction of ("m1", "bank1").
+    try:
+        replicator._get_cache_apply_executor("m4", "bank1", max_entries=3)
+
+        # A WARN was logged for the eviction, naming the originator,
+        # the bank, and a non-zero pending count.
+        matching = [
+            rec
+            for rec in caplog.records
+            if "LRU-evicting" in rec.message
+            and "'m1'" in rec.message
+            and "'bank1'" in rec.message
+        ]
+        assert len(matching) == 1, (
+            f"expected one R3.3 LRU-eviction WARN naming ('m1', 'bank1'); "
+            f"got {[(r.levelname, r.message) for r in caplog.records]!r}"
+        )
+        # The WARN should report a non-zero pending count (the three
+        # queued tasks behind the gate).
+        warn_msg = matching[0].message
+        assert (
+            "drop ~3" in warn_msg or "drop ~2" in warn_msg
+        ), f"expected pending count of ~3 queued tasks in WARN; got {warn_msg!r}"
+    finally:
+        # Let the gate drop so the shut-down executor's worker can
+        # exit cleanly.
+        gate.set()
+
+
 def test_cache_apply_executor_preserves_write_flush_order(peer_opts_b):
     """
     [P1.1 regression - helper FIFO invariant]  Submit a slow write and
