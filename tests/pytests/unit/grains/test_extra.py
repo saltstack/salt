@@ -28,3 +28,18 @@ def test_static_grains_file_conflicting_keys(tmp_path):
     ), patch("salt.grains.extra.__opts__", {"conf_file": str(tmp_path / "minion")}):
         static_grains = extra.config()
         assert "no_conflict_here" in static_grains
+
+
+@pytest.mark.parametrize("shell", ("/sbin/nologin", "/bin/false"))
+def test_shell_grain_ignores_noninteractive_shells(monkeypatch, shell):
+    monkeypatch.setattr(salt.utils.platform, "is_windows", lambda: False)
+    monkeypatch.setenv("SHELL", shell)
+
+    assert extra.shell() == {"shell": "/bin/sh"}
+
+
+def test_shell_grain_keeps_interactive_shell(monkeypatch):
+    monkeypatch.setattr(salt.utils.platform, "is_windows", lambda: False)
+    monkeypatch.setenv("SHELL", "/bin/bash")
+
+    assert extra.shell() == {"shell": "/bin/bash"}

@@ -27,7 +27,15 @@ def shell():
         env_var = "SHELL"
         default = "/bin/sh"
 
-    return {"shell": os.environ.get(env_var, default)}
+    shell = os.environ.get(env_var) or default
+    if not salt.utils.platform.is_windows() and os.path.basename(shell) in {
+        "false",
+        "nologin",
+    }:
+        # Service accounts commonly use a non-interactive shell. It cannot run
+        # Salt's ``cmd.run`` commands, so do not expose it as the system shell.
+        shell = default
+    return {"shell": shell}
 
 
 def config():
