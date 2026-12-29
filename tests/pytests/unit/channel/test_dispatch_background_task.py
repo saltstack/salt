@@ -383,6 +383,63 @@ def test_schedule_pending_flush_wraps_flush_pending_for_peer(monkeypatch):
     )
 
 
+def test_every_dispatch_background_task_call_site_has_name_kwarg():
+    """
+    [R3.7 regression] Every ``_dispatch_background_task(...)`` call
+    site in ``salt/channel/server.py`` must pass an explicit
+    ``name=`` kwarg so the ``_log_exception`` done-callback has a
+    grep-friendly task name instead of asyncio's ``Task-N`` autoname.
+    Operators who grep the master log for a specific handler by
+    name need every site to be named.
+
+    Rather than snapshot each site's current ``name=`` value (which
+    makes a rename brittle), parse the file via ``ast`` and assert
+    every call to ``_dispatch_background_task`` contains a ``name=``
+    keyword argument.  A new call site added without ``name=`` fails
+    this test loudly; the failure message prints the line number so
+    the author can fix it.
+    """
+    import ast
+    import pathlib
+
+    import salt.channel.server as server_mod
+
+    src = pathlib.Path(server_mod.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    missing = []
+    seen = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        # Match both ``_dispatch_background_task(...)`` (free function)
+        # and any ``foo._dispatch_background_task(...)`` attribute
+        # access shape -- the helper lives at module level so the
+        # first shape is what the code uses, but guard the attribute
+        # shape too for future refactors.
+        name = None
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute):
+            name = func.attr
+        if name != "_dispatch_background_task":
+            continue
+        seen += 1
+        has_name = any(kw.arg == "name" for kw in node.keywords)
+        if not has_name:
+            missing.append(node.lineno)
+    assert seen >= 10, (
+        f"expected >=10 _dispatch_background_task call sites in "
+        f"salt/channel/server.py; found {seen}.  Did the structure "
+        f"change?"
+    )
+    assert not missing, (
+        f"_dispatch_background_task call(s) without name= kwarg at "
+        f"salt/channel/server.py line(s) {missing!r}; add an explicit "
+        f"name= so the helper's log line is grep-friendly."
+    )
+
+
 async def test_handle_pool_publish_wraps_handle_collect_request(monkeypatch):
     """
     [R3.5 regression] The ``cluster/peer/collect-request`` branch in
