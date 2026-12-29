@@ -605,6 +605,12 @@ def test_ring_set_rejects_on_non_member_master(_runner_opts, monkeypatch):
     unconditionally; the publish daemon then logged a warning and
     silently no-op'd.  Operator believed they bumped replicas but
     nothing happened.
+
+    [R3.6 regression]  A10 changed the error message to point
+    operators at ``cluster.rings`` (not the ring-blind
+    ``cluster.members``).  Pre-R3.6 no test asserted the substring
+    so an attacker could silently revert the redirect.  This test
+    now pins the ``cluster.rings`` substring too.
     """
     _runner_opts["cluster_id"] = "test_cluster"
     # Ring exists but this master ("127.0.0.1") is NOT in the founding
@@ -613,8 +619,20 @@ def test_ring_set_rejects_on_non_member_master(_runner_opts, monkeypatch):
         _runner_opts, ring="jobs", voters=["other-master-1", "other-master-2"]
     )
     fired = _intercept_event_bus(monkeypatch)
-    with pytest.raises(ValueError, match="not a founding voter"):
+    with pytest.raises(ValueError, match="not a founding voter") as exc:
         cluster_runner.ring_set(name="jobs", replicas=2)
+    # [R3.6] A10 directs the operator at cluster.rings (which carries
+    # founding_voters + leader_id per ring) rather than the ring-blind
+    # cluster.members.
+    assert "cluster.rings" in str(exc.value), (
+        f"A10's cluster.rings redirect is missing from the error "
+        f"message: {str(exc.value)!r}"
+    )
+    # And NOT at cluster.members (which was the pre-A10 misdirect).
+    assert "cluster.members" not in str(exc.value), (
+        f"A10 removed the cluster.members redirect; it must not be "
+        f"re-added: {str(exc.value)!r}"
+    )
     # Event MUST NOT have fired.
     assert fired == []
 
