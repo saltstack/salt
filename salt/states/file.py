@@ -423,6 +423,13 @@ def _http_ftp_check(source):
     return any([s.lower().startswith(("http:", "https:", "ftp:")) for s in source])
 
 
+def _local_source_check(source):
+    """Check whether source or sources contains an existing local file."""
+    if isinstance(source, str):
+        return os.path.isfile(source)
+    return any(isinstance(item, str) and os.path.isfile(item) for item in source)
+
+
 def _get_accumulator_filepath():
     """
     Return accumulator data path.
@@ -2720,7 +2727,7 @@ def managed(
                     - source: https://launchpad.net/tomdroid/beta/0.7.3/+download/tomdroid-src-0.7.3.tar.gz
                     - source_hash: md5=79eef25f9b0b2c642c62b7f737d4f53f
 
-            source_hash is ignored if the file hosted is not on a HTTP, HTTPS or FTP server.
+            Checksums can also be used with an existing local source file.
 
         Known issues:
             If the remote server URL has the hash file as an apparent
@@ -3390,7 +3397,12 @@ def managed(
             "'contents_grains' is permitted",
         )
 
-    if source is not None and not _http_ftp_check(source) and source_hash:
+    if (
+        source is not None
+        and not _http_ftp_check(source)
+        and not _local_source_check(source)
+        and source_hash
+    ):
         log.warning("source_hash is only used with 'http', 'https' or 'ftp'")
 
     # If no source is specified, set replace to False, as there is nothing
@@ -6645,7 +6657,12 @@ def blockreplace(
     if not name:
         return _error(ret, "Must provide name to file.blockreplace")
 
-    if source is not None and not _http_ftp_check(source) and source_hash:
+    if (
+        source is not None
+        and not _http_ftp_check(source)
+        and not _local_source_check(source)
+        and source_hash
+    ):
         log.warning("source_hash is only used with 'http', 'https' or 'ftp'")
 
     if sources is None:
@@ -7149,7 +7166,12 @@ def append(
     if not name:
         return _error(ret, "Must provide name to file.append")
 
-    if source is not None and not _http_ftp_check(source) and source_hash:
+    if (
+        source is not None
+        and not _http_ftp_check(source)
+        and not _local_source_check(source)
+        and source_hash
+    ):
         log.warning("source_hash is only used with 'http', 'https' or 'ftp'")
 
     name = os.path.expanduser(name)
@@ -7479,7 +7501,12 @@ def prepend(
     if not name:
         return _error(ret, "Must provide name to file.prepend")
 
-    if source is not None and not _http_ftp_check(source) and source_hash:
+    if (
+        source is not None
+        and not _http_ftp_check(source)
+        and not _local_source_check(source)
+        and source_hash
+    ):
         log.warning("source_hash is only used with 'http', 'https' or 'ftp'")
 
     if sources is None:
