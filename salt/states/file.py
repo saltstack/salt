@@ -3418,7 +3418,7 @@ def managed(
             list_contents = []
             for nextp in contents_pillar:
                 nextc = __salt__["pillar.get"](
-                    nextp, __NOT_FOUND, delimiter=contents_delimiter, unmask=True
+                    nextp, __NOT_FOUND, delimiter=contents_delimiter
                 )
                 if nextc is __NOT_FOUND:
                     return _error(ret, f"Pillar {nextp} does not exist")
@@ -3426,7 +3426,7 @@ def managed(
             use_contents = os.linesep.join(list_contents)
         else:
             use_contents = __salt__["pillar.get"](
-                contents_pillar, __NOT_FOUND, delimiter=contents_delimiter, unmask=True
+                contents_pillar, __NOT_FOUND, delimiter=contents_delimiter
             )
             if use_contents is __NOT_FOUND:
                 return _error(ret, f"Pillar {contents_pillar} does not exist")
@@ -8871,10 +8871,7 @@ def serialize(
         return _error(ret, "Only one of 'dataset' and 'dataset_pillar' is permitted")
 
     if dataset_pillar:
-        # Since 3008, pillar.get masks scalar string values by default; pass
-        # unmask=True so the real values are serialized into the file instead
-        # of the redaction placeholder, matching file.managed contents_pillar.
-        dataset = __salt__["pillar.get"](dataset_pillar, unmask=True)
+        dataset = __salt__["pillar.get"](dataset_pillar)
 
     if dataset is None:
         return _error(ret, "Neither 'dataset' nor 'dataset_pillar' was defined")
@@ -9368,10 +9365,7 @@ def decode(
     elif encoded_data:
         content = encoded_data
     elif contents_pillar:
-        # Since 3008, pillar.get masks scalar string values by default; pass
-        # unmask=True so the decoded data written to the file is the real
-        # value rather than the redaction placeholder.
-        content = __salt__["pillar.get"](contents_pillar, False, unmask=True)
+        content = __salt__["pillar.get"](contents_pillar, False)
         if content is False:
             raise CommandExecutionError("Pillar data not found.")
     else:

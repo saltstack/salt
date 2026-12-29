@@ -28,22 +28,23 @@ def configure_loader_modules():
     }
 
 
-def _masking_pillar_get(key, default=None, **kwargs):
+def _pillar_get(key, default=None, **kwargs):
     """
-    Mimic 3008 pillar.get masking: scalar strings are redacted unless the
-    caller passes unmask=True.
+    Fake pillar.get that returns real values and asserts that the deprecated
+    unmask kwarg is not passed.
     """
-    value = GPG_PILLAR.get(key, default)
-    if kwargs.get("unmask"):
-        return salt.utils.secret.expose(value)
-    return salt.utils.secret.serial(value)
+    assert "unmask" not in kwargs, (
+        "the unmask kwarg is deprecated and must not be passed by"
+        " Salt's own call sites"
+    )
+    return GPG_PILLAR.get(key, default)
 
 
-def test_make_repo_unmasks_gpg_pillar_values(tmp_path):
+def test_make_repo_gets_real_gpg_pillar_values(tmp_path):
     """
-    make_repo must read the gpg key filenames and passphrase with
-    unmask=True, otherwise gpg-preset-passphrase and gpg.import_key
-    get fed the redact placeholder.
+    make_repo must read the gpg key filenames and passphrase as real values
+    so gpg-preset-passphrase and gpg.import_key get fed the real data, and
+    it must not pass pillar.get's deprecated unmask kwarg.
     """
     repodir = tmp_path / "repo"
     repodir.mkdir()
@@ -66,7 +67,7 @@ def test_make_repo_unmasks_gpg_pillar_values(tmp_path):
     )
     retcode_mock = MagicMock(return_value=0)
     salt_dunder = {
-        "pillar.get": _masking_pillar_get,
+        "pillar.get": _pillar_get,
         "gpg.import_key": import_key_mock,
         "gpg.list_keys": list_keys_mock,
         "cmd.retcode": retcode_mock,
