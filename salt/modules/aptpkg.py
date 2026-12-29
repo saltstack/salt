@@ -2343,8 +2343,31 @@ def add_repo_key(
     elif text:
         log.debug("Received value: %s", text)
 
-        cmd.extend(["add", "-"])
-        kwargs.update({"stdin": text})
+        if not aptkey:
+            if not keyfile:
+                log.error(
+                    "You must define the name of the key file to save the key. "
+                    "See keyfile argument"
+                )
+                return False
+            keyring_file = keydir / keyfile
+            if str(keyfile).lower().endswith(".asc"):
+                with salt.utils.files.fopen(str(keyring_file), "w") as key_fp:
+                    key_fp.write(text)
+                os.chmod(str(keyring_file), 0o644)
+                return True
+            cmd = [
+                "gpg",
+                "--batch",
+                "--yes",
+                "--dearmor",
+                "--output",
+                str(keyring_file),
+            ]
+            kwargs["stdin"] = text
+        else:
+            cmd.extend(["add", "-"])
+            kwargs["stdin"] = text
     elif keyserver:
         if not keyid:
             error_msg = f"No keyid or keyid too short for keyserver: {keyserver}"
@@ -2815,12 +2838,26 @@ def mod_repo(repo, saltenv="base", aptkey=True, **kwargs):
 
     elif "key_text" in kwargs:
         key_text = kwargs["key_text"]
-        cmd = ["apt-key", "add", "-"]
-        out = __salt__["cmd.run_stdout"](
-            cmd, stdin=key_text, python_shell=False, **kwargs
-        )
-        if not out.upper().startswith("OK"):
-            raise CommandExecutionError(f"Error: failed to add key:\n{key_text}")
+        if not aptkey:
+            key_file = kwargs["signedby"]
+            if not key_file:
+                raise SaltInvocationError(
+                    "A signed-by path is required when aptkey is False and key_text is used"
+                )
+            if not add_repo_key(
+                text=key_text,
+                aptkey=False,
+                keydir=key_file.parent,
+                keyfile=key_file.name,
+            ):
+                raise CommandExecutionError("Error: failed to add key text")
+        else:
+            cmd = ["apt-key", "add", "-"]
+            out = __salt__["cmd.run_stdout"](
+                cmd, stdin=key_text, python_shell=False, **kwargs
+            )
+            if not out.upper().startswith("OK"):
+                raise CommandExecutionError(f"Error: failed to add key:\n{key_text}")
 
     if "comps" in kwargs:
         kwargs["comps"] = [comp.strip() for comp in kwargs["comps"].split(",")]
