@@ -64,3 +64,20 @@ def test_run_batch_matched_minions_success_exits_zero():
     fake_batch.run.return_value = iter([({"m1": {}}, 0)])
     fake_batch.minions = ["m1"]
     assert _run_batch_exit_code(fake_batch) == 0
+
+
+def test_is_empty_state_return():
+    ret = {
+        "ret": {
+            "no_|-states_|-states_|-None": {
+                "comment": "No states found for this minion"
+            }
+        },
+        "retcode": 2,
+    }
+    assert SaltCMD._is_empty_state_return(ret)
+
+
+def test_is_empty_state_return_rejects_regular_state_result():
+    ret = {"ret": {"state": {"comment": "State failed"}}, "retcode": 1}
+    assert not SaltCMD._is_empty_state_return(ret)
