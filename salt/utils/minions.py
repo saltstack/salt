@@ -693,7 +693,7 @@ class CkMinions:
 
         acc = set(matched)
         extra = []
-        # Filled on first use: this reads the cached grains of every minion.
+        # Filled on first use: this may read the cached grains of every minion.
         # A list may name many IDs unknown to this master, such as the
         # minions of other masters behind a master of masters.
         cached_ids = None
