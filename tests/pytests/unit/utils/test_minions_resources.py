@@ -28,8 +28,10 @@ import threading
 
 import pytest
 
+import salt.cache
 import salt.utils.minions
 import salt.utils.resource_registry
+from salt.exceptions import SaltCacheError
 from salt.utils.minions import (
     RESOURCE_INDEX_SCHEMA_VERSION,
     _build_resource_index,
@@ -521,6 +523,148 @@ def test_check_glob_minions_bare_resource_from_grains_cache_empty_registry(opts)
         ck = salt.utils.minions.CkMinions(opts)
         result = ck._check_glob_minions("m2-dummy2", greedy=True)
     assert "m2-dummy2" in result["minions"]
+
+
+def test_check_list_minions_reads_cached_grains_once_per_call(opts):
+    """
+    A list target may name many IDs this master has no key for, such as the
+    minions of other masters behind a master of masters. Resolving them must
+    not read the cached grains of every minion once per ID.
+    """
+    opts["minion_data_cache"] = True
+    cache = salt.cache.factory(opts)
+    cache.store("grains", "m1", {"os": "Debian"})
+    cache.store("grains", "m2", {"salt_resources": {"dummy": ["m2-dummy2"]}})
+    cache.store("grains", "m3", {"os": "Debian"})
+    ck = salt.utils.minions.CkMinions(opts)
+    others = [f"other-{i}" for i in range(4)]
+
+    with patch.object(ck.cache, "fetch", wraps=ck.cache.fetch) as fetch:
+        result = ck.check_minions(["m2-dummy2", *others], tgt_type="list")
+
+    assert result["minions"] == ["m2-dummy2"]
+    assert result["missing"] == others
+    assert fetch.call_count == 3
+
+
+def test_check_list_minions_known_ids_do_not_read_cached_grains(ck_with_resources):
+    """
+    Accepted keys and registered resources need no look at the cached grains.
+    """
+    ck = ck_with_resources
+    ck.opts["minion_data_cache"] = True
+    accepted = {ck.key.ACC: ["minion"]}
+
+    with patch.object(ck.key, "list_match", return_value=accepted), patch.object(
+        ck.cache, "list", wraps=ck.cache.list
+    ) as list_:
+        result = ck.check_minions(["minion", "dummy-02"], tgt_type="list")
+
+    assert result["minions"] == ["minion", "dummy-02"]
+    assert result["missing"] == []
+    list_.assert_not_called()
+
+
+def test_check_list_minions_skips_unusable_resource_ids_in_cached_grains(opts):
+    """
+    A resource ID in cached grains which cannot be the ID of a target must
+    not hide the resources of the other minions.
+    """
+    opts["minion_data_cache"] = True
+    cache = salt.cache.factory(opts)
+    cache.store("grains", "m1", {"salt_resources": {"dummy": [{"id": "x"}]}})
+    cache.store("grains", "m2", {"salt_resources": {"dummy": ["m2-dummy2"]}})
+    ck = salt.utils.minions.CkMinions(opts)
+
+    # The unusable ID comes first, whatever the order of the directory listing.
+    with patch.object(ck.cache, "list", return_value=["m1", "m2"]):
+        result = ck.check_minions(["m2-dummy2", "other"], tgt_type="list")
+
+    assert result["minions"] == ["m2-dummy2"]
+    assert result["missing"] == ["other"]
+
+
+@pytest.mark.parametrize("target, tgt_type", [(["other"], "list"), ("other", "glob")])
+def test_unknown_id_reads_unchanged_grains_only_once(opts, target, tgt_type):
+    """
+    Grains without resources are not read again for the next target, until the
+    minion stores them again. A resource which is new in them must be found.
+    """
+    opts["minion_data_cache"] = True
+    cache = salt.cache.factory(opts)
+    for mid in ("m1", "m2", "m3"):
+        cache.store("grains", mid, {"os": "Debian"})
+    ck = salt.utils.minions.CkMinions(opts)
+
+    def fetched():
+        with patch.object(ck.cache, "fetch", wraps=ck.cache.fetch) as fetch:
+            result = ck.check_minions(target, tgt_type=tgt_type)
+        return result["minions"], [call.args[1] for call in fetch.call_args_list]
+
+    minions, first = fetched()
+    assert minions == []
+    assert sorted(first) == ["m1", "m2", "m3"]
+    assert fetched() == ([], [])
+
+    cache.store("grains", "m2", {"os": "Debian"})
+    assert fetched() == ([], ["m2"])
+
+    cache.store("grains", "m2", {"salt_resources": {"dummy": ["other"]}})
+    assert fetched() == (["other"], ["m2"])
+    # Grains with resources are not remembered.
+    assert fetched() == (["other"], ["m2"])
+
+    cache.store("grains", "m2", {"os": "Debian"})
+    assert fetched() == ([], ["m2"])
+    cache.flush("grains", "m2")
+    assert fetched() == ([], [])
+
+
+def test_unknown_id_reads_grains_again_after_a_failed_read(opts):
+    """
+    Grains which could not be read are not taken for grains without resources.
+    """
+    opts["minion_data_cache"] = True
+    cache = salt.cache.factory(opts)
+    cache.store("grains", "m1", {"salt_resources": {"dummy": ["other"]}})
+    ck = salt.utils.minions.CkMinions(opts)
+
+    with patch.object(ck.cache, "fetch", side_effect=SaltCacheError("unreadable")):
+        assert ck.check_minions(["other"], tgt_type="list")["minions"] == []
+    assert ck.check_minions(["other"], tgt_type="list")["minions"] == ["other"]
+
+
+def test_unknown_id_ignores_localfs_files_with_another_driver(opts):
+    """
+    The files which localfs left behind say nothing about the grains which
+    another cache driver holds.
+    """
+    opts["minion_data_cache"] = True
+    salt.cache.factory(opts).store("grains", "m1", {"os": "Debian"})
+    opts["cache"] = "mmap_cache"
+    cache = salt.cache.factory(opts)
+    cache.store("grains", "m1", {"os": "Debian"})
+    ck = salt.utils.minions.CkMinions(opts)
+    assert ck.check_minions(["other"], tgt_type="list")["minions"] == []
+
+    cache.store("grains", "m1", {"salt_resources": {"dummy": ["other"]}})
+    assert ck.check_minions(["other"], tgt_type="list")["minions"] == ["other"]
+
+
+def test_unknown_id_reads_all_grains_with_memcache(opts):
+    """
+    MemCache may return grains older than the file, so the state of the file
+    says nothing about what was read.
+    """
+    opts["minion_data_cache"] = True
+    opts["memcache_expire_seconds"] = 60
+    salt.cache.factory(opts).store("grains", "m1", {"os": "Debian"})
+    ck = salt.utils.minions.CkMinions(opts)
+
+    for _ in range(2):
+        with patch.object(ck.cache, "fetch", wraps=ck.cache.fetch) as fetch:
+            ck.check_minions(["other"], tgt_type="list")
+        assert fetch.call_count == 1
 
 
 # ---------------------------------------------------------------------------

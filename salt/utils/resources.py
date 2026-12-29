@@ -26,6 +26,7 @@ Resource module ``discover(opts)`` contract::
 """
 
 import logging
+import os
 
 log = logging.getLogger(__name__)
 
@@ -112,7 +113,8 @@ def bare_resource_ids_from_decl(decl):
     Supports ``{rtype: [id, ...]}`` (post-discovery) and
     ``{rtype: {"resource_ids": [...]}}`` (legacy-shaped) layouts.
     Used by the grains-cache fallback in
-    :func:`bare_resource_id_in_minion_data_cache`.
+    :func:`bare_resource_id_in_minion_data_cache` and
+    :func:`bare_resource_ids_in_minion_data_cache`.
     """
     if not isinstance(decl, dict):
         return []
@@ -125,6 +127,100 @@ def bare_resource_ids_from_decl(decl):
             if isinstance(ids, list):
                 out.extend(ids)
     return out
+
+
+#: ``{cachedir: {minion_id: signature}}`` of the ``localfs`` grains files in
+#: which this process found no resources. See :func:`_cached_resource_ids`.
+#: There is no lock: a race costs one more read.
+_NO_RESOURCES = {}
+
+
+def _grains_file_signature(cachedir, minion_id):
+    """
+    Return a value which changes when ``localfs`` stores the grains of
+    ``minion_id`` again, or ``None`` if there is no such file.
+
+    Every store renames a new file into place, so the inode differs from that
+    of the file it replaces, even when both stores fall into one tick of the
+    clock.
+    """
+    try:
+        stat = os.stat(os.path.join(cachedir, "grains", f"{minion_id}.p"))
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def _cached_resource_ids(opts, cache=None):
+    """
+    Yield the bare resource IDs in the cached grains of each minion which has
+    any.
+
+    Minions whose grains cannot be read are skipped.
+
+    Most minions manage no resources, and reading their grains only to find
+    that out is what makes this expensive. With the ``localfs`` driver a file
+    in which there were none is not read again until it is written again. Other
+    drivers have no signature as cheap as that, and ``MemCache`` may return
+    grains older than the file, so there all grains are read every time.
+    """
+    if not opts.get("minion_data_cache"):
+        return
+    try:
+        import salt.cache  # noqa: PLC0415
+
+        grains_cache = cache if cache is not None else salt.cache.factory(opts)
+        g_keys = grains_cache.list("grains") or []
+    except Exception as exc:  # pylint: disable=broad-except
+        log.debug("Listing the cached grains failed: %s", exc, exc_info=True)
+        return
+    cachedir = None
+    no_resources = {}
+    # Not isinstance: MemCache is a subclass.
+    if type(grains_cache) is salt.cache.Cache and grains_cache.driver == "localfs":
+        cachedir = grains_cache.cachedir
+        no_resources = _NO_RESOURCES.setdefault(cachedir, no_resources)
+        for mid in set(no_resources).difference(g_keys):
+            no_resources.pop(mid, None)
+    for mid in g_keys:
+        signature = None
+        if cachedir is not None:
+            # Taken before the read. If the grains are stored in between, the
+            # signature is outdated and the next call reads them again.
+            signature = _grains_file_signature(cachedir, mid)
+            if signature is not None and no_resources.get(mid) == signature:
+                continue
+        try:
+            data = grains_cache.fetch("grains", mid) or {}
+        except Exception:  # pylint: disable=broad-except
+            continue
+        if not isinstance(data, dict):
+            continue
+        ids = bare_resource_ids_from_decl(data.get("salt_resources"))
+        if ids:
+            no_resources.pop(mid, None)
+            yield ids
+        elif signature is not None:
+            no_resources[mid] = signature
+
+
+def bare_resource_ids_in_minion_data_cache(opts, cache=None):
+    """
+    Return the set of bare resource IDs in the cached grains of all minions.
+
+    This may read the grains of every minion. To look up several IDs, use it
+    once instead of :func:`bare_resource_id_in_minion_data_cache` per ID.
+    IDs which are not strings are left out.
+
+    :rtype: set[str]
+    """
+    # Grains hold what the minion sent. An unhashable ID must not raise here.
+    return {
+        rid
+        for ids in _cached_resource_ids(opts, cache)
+        for rid in ids
+        if isinstance(rid, str)
+    }
 
 
 def bare_resource_id_in_minion_data_cache(opts, resource_id, cache=None):
@@ -146,31 +242,6 @@ def bare_resource_id_in_minion_data_cache(opts, resource_id, cache=None):
         :class:`salt.utils.minions.CkMinions` already constructs one).
         A new default cache is created when ``cache`` is omitted.
     """
-    if not opts.get("minion_data_cache") or not resource_id:
+    if not resource_id:
         return False
-    try:
-        import salt.cache  # noqa: PLC0415
-
-        grains_cache = cache if cache is not None else salt.cache.factory(opts)
-        try:
-            g_keys = grains_cache.list("grains")
-        except Exception:  # pylint: disable=broad-except
-            g_keys = []
-        for mid in g_keys:
-            try:
-                data = grains_cache.fetch("grains", mid) or {}
-            except Exception:  # pylint: disable=broad-except
-                continue
-            if not isinstance(data, dict):
-                continue
-            ids = bare_resource_ids_from_decl(data.get("salt_resources"))
-            if resource_id in ids:
-                return True
-    except Exception as exc:  # pylint: disable=broad-except
-        log.debug(
-            "bare_resource_id_in_minion_data_cache(%r) failed: %s",
-            resource_id,
-            exc,
-            exc_info=True,
-        )
-    return False
+    return any(resource_id in ids for ids in _cached_resource_ids(opts, cache))
