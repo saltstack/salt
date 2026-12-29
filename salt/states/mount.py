@@ -1191,6 +1191,11 @@ def fstab_present(
         to guess based on fstype.  In general, ``auto`` matches on
         name for recognized special devices and device otherwise.
 
+        For filesystems whose device field is shared by multiple mounts, such
+        as OverlayFS entries that all use ``overlay``, set ``match_on`` to
+        ``name`` to match by the mount point (``fs_file``) and keep the entries
+        separate. The default ``auto`` behavior is unchanged.
+
     not_change
         By default, if the entry is found in the fstab file but is
         different from the expected content (like different options),
