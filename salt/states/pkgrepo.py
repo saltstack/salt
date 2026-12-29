@@ -314,6 +314,11 @@ def managed(name, ppa=None, copr=None, aptkey=True, **kwargs):
 
         .. versionadded:: 2018.3.0
 
+        When managing an APT repository with ``aptkey: False``, include a
+        ``signed-by`` path in the repository definition. Salt writes the key
+        text to that keyring; use an ``.asc`` suffix for armored text or a
+        ``.gpg`` suffix for a dearmored keyring.
+
         .. note::
 
             Use either ``keyid``/``keyserver``, ``key_url``, or ``key_text`` but
