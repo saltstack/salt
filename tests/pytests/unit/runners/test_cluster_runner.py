@@ -1143,16 +1143,22 @@ def test_rings_surfaces_active_and_destroyed_entries(_runner_opts):
     # factor from the per-ring Raft log's RingConfigStateMachine.
     # Rings that have never had ``cluster.ring_set replicas=N``
     # committed report 1 (pre-N-way default).
+    # [R3.2] Each ring entry also carries ``leader_id`` -- the last
+    # observed leader persisted on-disk (``None`` when no leader has
+    # been observed yet, which is the case for these freshly-seeded
+    # rings with no ``save_state(leader_id=...)`` call).
     assert result["rings"] == {
         "jobs": {
             "founding_voters": ["m1", "m2", "m3"],
             "status": "active",
             "replicas": 1,
+            "leader_id": None,
         },
         "events": {
             "founding_voters": ["m1", "m2"],
             "status": "destroyed",
             "replicas": 1,
+            "leader_id": None,
         },
     }
     assert result["active_rings"] == ["jobs"]
