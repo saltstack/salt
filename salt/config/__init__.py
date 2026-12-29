@@ -50,6 +50,19 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
+# [R3.1] ``apply_master_config`` runs on every salt-run / salt-key /
+# salt-call invocation, not just master startup.  A6 (resource_grains
+# routed to ring) and A12 (stale flush-replication combo) landed as
+# plain log.warning() calls -- the fix reports and changelog described
+# them as "one-time startup" but in practice they re-emit on every
+# subprocess that loads master.conf.  This module-level set records
+# which config fingerprints have already emitted the WARN in the
+# current process; when an operator changes the config the fingerprint
+# changes and the WARN fires again (desired).  Keys are
+# ``("a6", cluster_id, cluster_cache_routing_repr)`` or
+# ``("a12", cluster_id, replication, flush_replication)``.
+_WARNED_ROUTING_ONCE: set = set()
+
 _DFLT_REFSPECS = ["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"]
 DEFAULT_INTERVAL = 60
 DEFAULT_HASH_TYPE = "sha256"
@@ -4962,15 +4975,28 @@ def apply_master_config(overrides=None, defaults=None):
             opts["cluster_cache_routing"], RESOURCE_GRAINS_BANK
         )
         if resolved == "ring":
-            log.warning(
-                "cluster_cache_routing: %r resolves to 'ring' for the "
-                "'%s' bank -- this produces split durability (grain cache "
-                "N-way, backing resource-registry 1-of-N) and will be "
-                "refused by cluster.route_set.  Remove the entry or "
-                "change the mode to 'replicate'.",
-                dict(opts["cluster_cache_routing"]),
-                RESOURCE_GRAINS_BANK,
+            # [R3.1] gate on a module-level warned-once set so the WARN
+            # does not spam on every salt-run / salt-key / salt-call
+            # invocation (apply_master_config re-runs for each).  Key
+            # includes the routing dict's sorted-repr so an operator who
+            # edits the config will see the WARN again on the NEXT
+            # subprocess that picks up the change.
+            fp = (
+                "a6",
+                opts.get("cluster_id"),
+                repr(sorted(opts["cluster_cache_routing"].items())),
             )
+            if fp not in _WARNED_ROUTING_ONCE:
+                _WARNED_ROUTING_ONCE.add(fp)
+                log.warning(
+                    "cluster_cache_routing: %r resolves to 'ring' for the "
+                    "'%s' bank -- this produces split durability (grain cache "
+                    "N-way, backing resource-registry 1-of-N) and will be "
+                    "refused by cluster.route_set.  Remove the entry or "
+                    "change the mode to 'replicate'.",
+                    dict(opts["cluster_cache_routing"]),
+                    RESOURCE_GRAINS_BANK,
+                )
 
     # [A12] Pre-P1.2 operators could set a legal
     # cluster_cache_replication=False + cluster_cache_flush_replication=True
@@ -4983,13 +5009,26 @@ def apply_master_config(overrides=None, defaults=None):
         opts.get("cluster_cache_replication") is False
         and opts.get("cluster_cache_flush_replication") is True
     ):
-        log.warning(
-            "cluster_cache_replication=False suppresses flush replication "
-            "too; peer flushes will not fan out from this master even "
-            "though cluster_cache_flush_replication is True.  Set both "
-            "knobs explicitly if you want local-only writes with "
-            "convergent flushes (see changelog upgrade note for guidance)."
+        # [R3.1] gate on a module-level warned-once set so the WARN
+        # does not spam on every salt-run / salt-key / salt-call
+        # invocation.  Key is the offending knob combo; if the operator
+        # flips either knob in master.conf the fingerprint changes and
+        # the WARN fires again on the NEXT subprocess.
+        fp = (
+            "a12",
+            opts.get("cluster_id"),
+            opts.get("cluster_cache_replication"),
+            opts.get("cluster_cache_flush_replication"),
         )
+        if fp not in _WARNED_ROUTING_ONCE:
+            _WARNED_ROUTING_ONCE.add(fp)
+            log.warning(
+                "cluster_cache_replication=False suppresses flush replication "
+                "too; peer flushes will not fan out from this master even "
+                "though cluster_cache_flush_replication is True.  Set both "
+                "knobs explicitly if you want local-only writes with "
+                "convergent flushes (see changelog upgrade note for guidance)."
+            )
 
     # Enabling open mode requires that the value be set to True, and
     # nothing else!

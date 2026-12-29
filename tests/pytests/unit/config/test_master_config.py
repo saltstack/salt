@@ -173,6 +173,13 @@ def test_apply_master_config_warns_on_resource_grains_ring_route(caplog):
     merged ``cluster_cache_routing`` resolves ``resource_grains``
     through the same longest-prefix helper the dispatcher uses.
     """
+    # [R3.1] reset the per-process once-set so a prior test's WARN
+    # does not suppress this one.
+    # Reset module-level dedup state if present (pre-R3.1 the attr
+    # doesn't exist; the WARN will then fire on every call and the
+    # length-1 assertion below fails -- the exact pre-fix behaviour
+    # we want to catch).
+    getattr(salt.config, "_WARNED_ROUTING_ONCE", set()).clear()
     defaults = salt.config.DEFAULT_MASTER_OPTS.copy()
     overrides = {"cluster_cache_routing": {"resource_grains": "ring"}}
     caplog.set_level(logging.WARNING, logger="salt.config")
@@ -198,6 +205,13 @@ def test_apply_master_config_warns_on_stale_flush_replication_combo(caplog):
     adds a one-time startup WARN so the operator discovers the
     semantic shift from their master log on first restart.
     """
+    # [R3.1] reset the per-process once-set so a prior test's WARN
+    # does not suppress this one.
+    # Reset module-level dedup state if present (pre-R3.1 the attr
+    # doesn't exist; the WARN will then fire on every call and the
+    # length-1 assertion below fails -- the exact pre-fix behaviour
+    # we want to catch).
+    getattr(salt.config, "_WARNED_ROUTING_ONCE", set()).clear()
     defaults = salt.config.DEFAULT_MASTER_OPTS.copy()
     overrides = {
         "cluster_cache_replication": False,
@@ -223,3 +237,123 @@ def test_apply_master_config_no_warn_on_unrelated_route(caplog):
         "resource_grains" in rec.message and "ring" in rec.message
         for rec in caplog.records
     ), f"spurious A6 WARN: {[r.message for r in caplog.records]!r}"
+
+
+def test_apply_master_config_warns_once_on_resource_grains_ring_route(caplog):
+    """
+    [R3.1 regression]  ``apply_master_config`` is invoked by every
+    salt-run / salt-key / salt-call / salt-master subprocess.  Pre-R3.1
+    both the A6 (resource_grains routed to ring) and A12 (stale
+    flush-replication combo) WARNs emitted on every invocation --
+    the "one-time startup WARN" claim in the fix report and changelog
+    was false.
+
+    R3.1 gates each WARN on a module-level fingerprint set.  The same
+    offending config must emit the WARN at most once per process.
+    When the config changes, the fingerprint changes and the WARN
+    re-fires (verified by a separate test).
+    """
+    # Reset module state so a prior test in this file does not mask
+    # the first-call WARN.
+    # Reset module-level dedup state if present (pre-R3.1 the attr
+    # doesn't exist; the WARN will then fire on every call and the
+    # length-1 assertion below fails -- the exact pre-fix behaviour
+    # we want to catch).
+    getattr(salt.config, "_WARNED_ROUTING_ONCE", set()).clear()
+    defaults = salt.config.DEFAULT_MASTER_OPTS.copy()
+    overrides = {"cluster_cache_routing": {"resource_grains": "ring"}}
+    caplog.set_level(logging.WARNING, logger="salt.config")
+
+    # Three consecutive invocations with the identical offending opts
+    # (simulating salt-run, salt-key, salt-call).
+    for _ in range(3):
+        salt.config.apply_master_config(overrides.copy(), defaults.copy())
+
+    # Exactly ONE WARN total across the 3 invocations.
+    matching = [
+        rec
+        for rec in caplog.records
+        if "resource_grains" in rec.message and "ring" in rec.message
+    ]
+    assert len(matching) == 1, (
+        f"A6 WARN should emit once across 3 invocations; got {len(matching)}: "
+        f"{[r.message for r in matching]!r}"
+    )
+
+
+def test_apply_master_config_rewarns_when_routing_changes(caplog):
+    """
+    [R3.1 regression]  When an operator edits master.conf, the WARN
+    must re-fire on the next invocation so they notice the new
+    offending config.  Keyed on sorted repr of the routing dict.
+    """
+    # Reset module-level dedup state if present (pre-R3.1 the attr
+    # doesn't exist; the WARN will then fire on every call and the
+    # length-1 assertion below fails -- the exact pre-fix behaviour
+    # we want to catch).
+    getattr(salt.config, "_WARNED_ROUTING_ONCE", set()).clear()
+    defaults = salt.config.DEFAULT_MASTER_OPTS.copy()
+    caplog.set_level(logging.WARNING, logger="salt.config")
+
+    # Pass 1a + 1b: same offending routing invoked twice (simulating
+    # two salt-run invocations with the same master.conf).
+    for _ in range(2):
+        salt.config.apply_master_config(
+            {"cluster_cache_routing": {"resource_grains": "ring"}},
+            defaults.copy(),
+        )
+    # Pass 2a + 2b: DIFFERENT offending routing (operator added a
+    # second bank-level entry but did not fix the resource_grains
+    # one).  The merged routing dict's sorted repr now differs from
+    # pass 1 so the fingerprint changes and the WARN fires once for
+    # the new config.
+    for _ in range(2):
+        salt.config.apply_master_config(
+            {
+                "cluster_cache_routing": {
+                    "resource_grains": "ring",
+                    "jobs": "replicate",
+                }
+            },
+            defaults.copy(),
+        )
+
+    matching = [
+        rec
+        for rec in caplog.records
+        if "resource_grains" in rec.message and "ring" in rec.message
+    ]
+    # Post-fix: exactly 2 WARNs (one per distinct fingerprint, each
+    # fingerprint invoked twice).  Pre-fix: 4 WARNs (one per call).
+    assert len(matching) == 2, (
+        f"A6 WARN should re-fire on config change once per fingerprint; "
+        f"got {len(matching)}: {[r.message for r in matching]!r}"
+    )
+
+
+def test_apply_master_config_warns_once_on_stale_flush_replication_combo(caplog):
+    """
+    [R3.1 regression]  A12 stale-combo WARN must also be gated by
+    the module-level warned-once set.  Three invocations with the
+    identical combo emit the WARN once.
+    """
+    # Reset module-level dedup state if present (pre-R3.1 the attr
+    # doesn't exist; the WARN will then fire on every call and the
+    # length-1 assertion below fails -- the exact pre-fix behaviour
+    # we want to catch).
+    getattr(salt.config, "_WARNED_ROUTING_ONCE", set()).clear()
+    defaults = salt.config.DEFAULT_MASTER_OPTS.copy()
+    overrides = {
+        "cluster_cache_replication": False,
+        "cluster_cache_flush_replication": True,
+    }
+    caplog.set_level(logging.WARNING, logger="salt.config")
+    for _ in range(3):
+        salt.config.apply_master_config(overrides.copy(), defaults.copy())
+    matching = [
+        rec for rec in caplog.records if "suppresses flush replication" in rec.message
+    ]
+    assert len(matching) == 1, (
+        f"A12 WARN should emit once across 3 invocations; got {len(matching)}: "
+        f"{[r.message for r in matching]!r}"
+    )
