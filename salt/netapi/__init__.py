@@ -6,6 +6,7 @@ import copy
 import inspect
 import logging
 import os
+import socket
 import time
 
 import salt.auth
@@ -165,6 +166,16 @@ class NetapiClient:
         # At worse, it will error 500.
         if salt.utils.platform.is_windows():
             return True
+
+        if self.opts.get("ipc_mode") == "tcp":
+            # The master leaves no files in sock_dir in this mode, it listens on
+            # tcp_master_publish_pull instead of publish_pull.ipc.
+            address = ("127.0.0.1", self.opts["tcp_master_publish_pull"])
+            try:
+                with socket.create_connection(address, timeout=5):
+                    return True
+            except OSError:
+                return False
 
         if self.opts["transport"] == "tcp":
             ipc_file = "publish_pull.ipc"
