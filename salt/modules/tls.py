@@ -1103,11 +1103,7 @@ def get_extensions(cert_type):
         cert_type = "server"
 
     try:
-        # unmask=True: extension values are written into CSRs/certificates,
-        # so the real strings are needed, not the masked placeholders.
-        ext["common"] = __salt__["pillar.get"](
-            "tls.extensions:common", False, unmask=True
-        )
+        ext["common"] = __salt__["pillar.get"]("tls.extensions:common", False)
     except NameError as err:
         log.debug(err)
 
@@ -1121,9 +1117,7 @@ def get_extensions(cert_type):
         }
 
     try:
-        ext["server"] = __salt__["pillar.get"](
-            "tls.extensions:server", False, unmask=True
-        )
+        ext["server"] = __salt__["pillar.get"]("tls.extensions:server", False)
     except NameError as err:
         log.debug(err)
 
@@ -1137,9 +1131,7 @@ def get_extensions(cert_type):
         }
 
     try:
-        ext["client"] = __salt__["pillar.get"](
-            "tls.extensions:client", False, unmask=True
-        )
+        ext["client"] = __salt__["pillar.get"]("tls.extensions:client", False)
     except NameError as err:
         log.debug(err)
 
@@ -1155,9 +1147,7 @@ def get_extensions(cert_type):
     # possible user-defined profile or a typo
     if cert_type not in ext:
         try:
-            ext[cert_type] = __salt__["pillar.get"](
-                f"tls.extensions:{cert_type}", unmask=True
-            )
+            ext[cert_type] = __salt__["pillar.get"](f"tls.extensions:{cert_type}")
         except NameError as e:
             log.debug(
                 "pillar, tls:extensions:%s not available or "

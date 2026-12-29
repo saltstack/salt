@@ -16,37 +16,38 @@ def configure_loader_modules():
     return {x509_v2: {"__salt__": {}, "__opts__": {}}}
 
 
-def _pillar_get(masked_pillar):
-    """Build a fake pillar.get that mirrors salt.modules.pillar.get masking."""
+def _pillar_get(pillar):
+    """
+    Build a fake pillar.get that returns real values and asserts that the
+    deprecated unmask kwarg is not passed.
+    """
 
-    def _get(key, default=None, unmask=None, **kwargs):
-        value = masked_pillar.get(key, default if default is not None else {})
-        if unmask:
-            return salt.utils.secret.expose(value)
-        return salt.utils.secret.serial(value)
+    def _get(key, default=None, **kwargs):
+        assert "unmask" not in kwargs, (
+            "the unmask kwarg is deprecated and must not be passed by"
+            " Salt's own call sites"
+        )
+        return pillar.get(key, default)
 
     return _get
 
 
-def test_get_signing_policy_unmasks_pillar_values():
+def test_get_signing_policy_gets_real_pillar_values():
     """
-    Regression test for issue #69253: _get_signing_policy must request
-    unmasked pillar values, otherwise scalar string values get replaced
-    by the redaction placeholder and signing fails.
+    Regression test for issue #69253: _get_signing_policy must receive real
+    pillar values, and it must not pass pillar.get's deprecated unmask kwarg.
     """
     policy = {
         "signing_private_key": "/etc/pki/ca.key",
         "signing_cert": "/etc/pki/ca.crt",
         "keyUsage": "critical, cRLSign, keyCertSign",
     }
-    masked_pillar = salt.utils.secret.hide(
-        {"x509_signing_policies": {"mypolicy": policy}}
-    )
+    pillar = {"x509_signing_policies": {"mypolicy": policy}}
 
     config_get = MagicMock(return_value={})
     with patch.dict(
         x509_v2.__salt__,
-        {"pillar.get": _pillar_get(masked_pillar), "config.get": config_get},
+        {"pillar.get": _pillar_get(pillar), "config.get": config_get},
     ):
         result = x509_v2._get_signing_policy("mypolicy")
 

@@ -43,29 +43,29 @@ def test_file_serialize_tmp_dir_system_temp(tmp_path):
         mock_mkstemp.assert_called_with(suffix="", dir=None)
 
 
-def _pillar_get(masked_pillar):
+def _pillar_get(pillar):
     """
-    A fake pillar.get that mirrors salt.modules.pillar.get masking: it hands
-    back redacted values unless the caller passes unmask=True.
+    A fake pillar.get that returns real values and asserts that the
+    deprecated unmask kwarg is not passed.
     """
 
-    def _get(key, default=None, unmask=None, **kwargs):
-        value = masked_pillar.get(key, default if default is not None else {})
-        if unmask:
-            return salt.utils.secret.expose(value)
-        return salt.utils.secret.serial(value)
+    def _get(key, default=None, **kwargs):
+        assert "unmask" not in kwargs, (
+            "the unmask kwarg is deprecated and must not be passed by"
+            " Salt's own call sites"
+        )
+        return pillar.get(key, default)
 
     return _get
 
 
-def test_serialize_dataset_pillar_unmasks_pillar_values(tmp_path):
+def test_serialize_dataset_pillar_gets_real_pillar_values(tmp_path):
     """
     Regression test for issue #69709: file.serialize with dataset_pillar must
-    request unmasked pillar values, otherwise scalar string values are written
-    to the managed file as the redaction placeholder instead of the real data.
+    write the real pillar values to the managed file, and it must not pass
+    pillar.get's deprecated unmask kwarg.
     """
     dataset = {"db_password": "hunter2", "api_key": "abcdef123456", "port": 5432}
-    masked_pillar = salt.utils.secret.hide({"app_config": dataset})
 
     captured = {}
 
@@ -78,14 +78,13 @@ def test_serialize_dataset_pillar_unmasks_pillar_values(tmp_path):
     with patch.dict(
         filestate.__salt__,
         {
-            "pillar.get": _pillar_get(masked_pillar),
+            "pillar.get": _pillar_get({"app_config": dataset}),
             "file.manage_file": fake_manage_file,
         },
     ):
         filestate.serialize(str(target), dataset_pillar="app_config", serializer="yaml")
 
     written = captured["contents"]
-    assert salt.utils.secret.REDACT_PLACEHOLDER not in written
     assert "hunter2" in written
     assert "abcdef123456" in written
 
@@ -94,9 +93,9 @@ def test_serialize_direct_dataset_bypasses_pillar_get_69709(tmp_path):
     """
     Guard against overcorrection of the issue #69709 fix: when a 'dataset'
     argument is supplied directly (the non-pillar path), file.serialize must
-    not start routing the data through pillar.get at all, with or without
-    unmask=True. The dataset must be serialized exactly as given. This test
-    passes both with and without the fix applied.
+    not start routing the data through pillar.get at all. The dataset must
+    be serialized exactly as given. This test passes both with and without
+    the fix applied.
     """
     dataset = {"db_password": "hunter2", "port": 5432}
     captured = {}

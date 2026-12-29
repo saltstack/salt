@@ -148,6 +148,11 @@ def test_contents_pillar_doesnt_add_more_newlines():
         # likely as simple as updating the 2nd index below.
         assert returner.call_args[0][-5] == pillar_value
 
+        # pillar.get must be called with just the path, the default, and the
+        # delimiter: passing the deprecated unmask kwarg would emit a
+        # DeprecationWarning on 3008.7 and later.
+        pillar_mock.assert_called_with("foo:bar", filestate.__NOT_FOUND, delimiter=":")
+
 
 # 'exists' function tests: 1
 def test_exists():
@@ -621,28 +626,29 @@ def test_recurse_test_mode_user_group_not_present():
         assert "is not available" not in ret["comment"]
 
 
-def _masking_pillar_get(masked_pillar):
-    """A fake pillar.get that masks scalar strings unless unmask=True."""
+def _pillar_get(pillar):
+    """
+    A fake pillar.get that returns real values and asserts that the
+    deprecated unmask kwarg is not passed.
+    """
 
-    def _get(key, default=None, unmask=None, **kwargs):
-        value = masked_pillar.get(key, default)
-        if value is default:
-            return default
-        if unmask:
-            return salt.utils.secret.expose(value)
-        return salt.utils.secret.serial(value)
+    def _get(key, default=None, **kwargs):
+        assert "unmask" not in kwargs, (
+            "the unmask kwarg is deprecated and must not be passed by"
+            " Salt's own call sites"
+        )
+        return pillar.get(key, default)
 
     return _get
 
 
-def test_decode_contents_pillar_unmasks_pillar_values(tmp_path):
+def test_decode_contents_pillar_gets_real_pillar_values(tmp_path):
     """
     Regression test for issue #69709: file.decode with contents_pillar must
-    request unmasked pillar values, otherwise the redaction placeholder is
-    decoded and written to the file instead of the real data.
+    write the real pillar value to the file, and it must not pass
+    pillar.get's deprecated unmask kwarg.
     """
     secret = "c3VwZXItc2VjcmV0LWtleQ=="  # base64, a scalar string in pillar
-    masked_pillar = salt.utils.secret.hide({"encoded_blob": secret})
     captured = {}
 
     def fake_decodefile(content, name, *args, **kwargs):
@@ -652,7 +658,7 @@ def test_decode_contents_pillar_unmasks_pillar_values(tmp_path):
     with patch.dict(
         filestate.__salt__,
         {
-            "pillar.get": _masking_pillar_get(masked_pillar),
+            "pillar.get": _pillar_get({"encoded_blob": secret}),
             "file.file_exists": MagicMock(return_value=False),
             "hashutil.base64_decodefile": fake_decodefile,
             "hashutil.digest_file": MagicMock(return_value="deadbeef"),
@@ -667,18 +673,17 @@ def test_decode_contents_pillar_unmasks_pillar_values(tmp_path):
 def test_decode_contents_pillar_missing_key_still_errors_69709(tmp_path):
     """
     Guard against overcorrection of the issue #69709 fix: file.decode passes
-    False as the positional default to pillar.get (now alongside unmask=True),
-    and a missing pillar key must still return that default untouched so the
-    'Pillar data not found.' error is raised instead of writing anything to
-    disk. This test passes both with and without the fix applied.
+    False as the positional default to pillar.get, and a missing pillar key
+    must still return that default untouched so the 'Pillar data not found.'
+    error is raised instead of writing anything to disk. This test passes
+    both with and without the fix applied.
     """
-    masked_pillar = salt.utils.secret.hide({})  # pillar key does not exist
     decodefile = MagicMock()
 
     with patch.dict(
         filestate.__salt__,
         {
-            "pillar.get": _masking_pillar_get(masked_pillar),
+            "pillar.get": _pillar_get({}),  # pillar key does not exist
             "file.file_exists": MagicMock(return_value=False),
             "hashutil.base64_decodefile": decodefile,
         },

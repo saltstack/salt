@@ -1189,24 +1189,18 @@ def test_get_user_gnupghome_respects_shell_env_setup(user, envvar):
 
 
 @pytest.fixture
-def masking_pillar_mock():
+def pillar_get_mock():
     """
-    Fake pillar.get that behaves like the 3008 masking machinery: scalar
-    string values come back redacted unless the caller passes unmask=True.
+    Fake pillar.get returning the real passphrase. A MagicMock so tests can
+    also assert that Salt's own call sites no longer pass the deprecated
+    unmask kwarg.
     """
-
-    def _pillar_get(key, default=None, **kwargs):
-        if kwargs.get("unmask"):
-            return salt.utils.secret.expose(GPG_TEST_KEY_PASSPHRASE)
-        return salt.utils.secret.serial(GPG_TEST_KEY_PASSPHRASE)
-
-    return MagicMock(side_effect=_pillar_get)
+    return MagicMock(return_value=GPG_TEST_KEY_PASSPHRASE)
 
 
-def test_create_key_unmasks_pillar_passphrase(masking_pillar_mock, tmp_path):
+def test_create_key_gets_pillar_passphrase(pillar_get_mock, tmp_path):
     """
-    gpg.create_key must pass the real pillar passphrase to gen_key_input,
-    not the masking placeholder.
+    gpg.create_key must pass the real pillar passphrase to gen_key_input.
     """
     user_info = MagicMock(
         return_value={"name": "salt", "home": str(tmp_path), "uid": 1000, "gid": 1000}
@@ -1217,22 +1211,22 @@ def test_create_key_unmasks_pillar_passphrase(masking_pillar_mock, tmp_path):
         with patch.dict(
             gpg.__salt__,
             {
-                "pillar.get": masking_pillar_mock,
+                "pillar.get": pillar_get_mock,
                 "config.option": MagicMock(return_value="salt"),
                 "user.info": user_info,
             },
         ):
             ret = gpg.create_key(use_passphrase=True, gnupghome=str(tmp_path))
     assert ret["res"] is True
+    pillar_get_mock.assert_called_with("gpg_passphrase")
     passed = create.return_value.gen_key_input.call_args.kwargs["passphrase"]
     assert passed == GPG_TEST_KEY_PASSPHRASE
     assert passed != salt.utils.secret.REDACT_PLACEHOLDER
 
 
-def test_delete_key_unmasks_pillar_passphrase(masking_pillar_mock):
+def test_delete_key_gets_pillar_passphrase(pillar_get_mock):
     """
-    gpg.delete_key must pass the real pillar passphrase to delete_keys,
-    not the masking placeholder.
+    gpg.delete_key must pass the real pillar passphrase to delete_keys.
     """
     fingerprint = "F" * 40
     key = {"fingerprint": fingerprint}
@@ -1241,54 +1235,55 @@ def test_delete_key_unmasks_pillar_passphrase(masking_pillar_mock):
         with patch.object(gpg, "get_key", return_value=key), patch.object(
             gpg, "get_secret_key", return_value=key
         ):
-            with patch.dict(gpg.__salt__, {"pillar.get": masking_pillar_mock}):
+            with patch.dict(gpg.__salt__, {"pillar.get": pillar_get_mock}):
                 ret = gpg.delete_key(fingerprint=fingerprint, delete_secret=True)
     assert ret["res"] is True
+    pillar_get_mock.assert_called_with("gpg_passphrase")
     create.return_value.delete_keys.assert_any_call(
         fingerprint, True, passphrase=GPG_TEST_KEY_PASSPHRASE
     )
 
 
-def test_export_key_unmasks_pillar_passphrase(masking_pillar_mock):
+def test_export_key_gets_pillar_passphrase(pillar_get_mock):
     """
-    gpg.export_key must pass the real pillar passphrase to export_keys,
-    not the masking placeholder.
+    gpg.export_key must pass the real pillar passphrase to export_keys.
     """
     with patch("salt.modules.gpg._create_gpg") as create:
         create.return_value.export_keys.return_value = "exported key data"
-        with patch.dict(gpg.__salt__, {"pillar.get": masking_pillar_mock}):
+        with patch.dict(gpg.__salt__, {"pillar.get": pillar_get_mock}):
             ret = gpg.export_key(keyids="ABCDEF01", secret=True, use_passphrase=True)
     assert ret["res"] is True
+    pillar_get_mock.assert_called_with("gpg_passphrase")
     create.return_value.export_keys.assert_called_once_with(
         ["ABCDEF01"], True, passphrase=GPG_TEST_KEY_PASSPHRASE
     )
 
 
-def test_sign_unmasks_pillar_passphrase(masking_pillar_mock):
+def test_sign_gets_pillar_passphrase(pillar_get_mock):
     """
-    gpg.sign must pass the real pillar passphrase to gnupg's sign,
-    not the masking placeholder.
+    gpg.sign must pass the real pillar passphrase to gnupg's sign.
     """
     with patch("salt.modules.gpg._create_gpg") as create:
         create.return_value.sign.return_value.data = b"signed"
-        with patch.dict(gpg.__salt__, {"pillar.get": masking_pillar_mock}):
+        with patch.dict(gpg.__salt__, {"pillar.get": pillar_get_mock}):
             ret = gpg.sign(keyid="ABCDEF01", text="foo", use_passphrase=True)
     assert ret == b"signed"
+    pillar_get_mock.assert_called_with("gpg_passphrase")
     create.return_value.sign.assert_called_once_with(
         "foo", keyid="ABCDEF01", passphrase=GPG_TEST_KEY_PASSPHRASE
     )
 
 
-def test_encrypt_unmasks_pillar_passphrase(masking_pillar_mock):
+def test_encrypt_gets_pillar_passphrase(pillar_get_mock):
     """
     gpg.encrypt with sign=True must pass the real pillar passphrase to
-    gnupg's encrypt, not the masking placeholder.
+    gnupg's encrypt.
     """
     with patch("salt.modules.gpg._create_gpg") as create:
         result = create.return_value.encrypt.return_value
         result.ok = True
         result.data = b"encrypted"
-        with patch.dict(gpg.__salt__, {"pillar.get": masking_pillar_mock}):
+        with patch.dict(gpg.__salt__, {"pillar.get": pillar_get_mock}):
             ret = gpg.encrypt(
                 text="foo",
                 recipients="person@example.com",
@@ -1296,23 +1291,24 @@ def test_encrypt_unmasks_pillar_passphrase(masking_pillar_mock):
                 use_passphrase=True,
             )
     assert ret["res"] is True
+    pillar_get_mock.assert_called_with("gpg_passphrase")
     passed = create.return_value.encrypt.call_args.kwargs["passphrase"]
     assert passed == GPG_TEST_KEY_PASSPHRASE
     assert passed != salt.utils.secret.REDACT_PLACEHOLDER
 
 
-def test_decrypt_unmasks_pillar_passphrase(masking_pillar_mock):
+def test_decrypt_gets_pillar_passphrase(pillar_get_mock):
     """
-    gpg.decrypt must pass the real pillar passphrase to gnupg's decrypt,
-    not the masking placeholder.
+    gpg.decrypt must pass the real pillar passphrase to gnupg's decrypt.
     """
     with patch("salt.modules.gpg._create_gpg") as create:
         result = create.return_value.decrypt.return_value
         result.ok = True
         result.data = b"decrypted"
-        with patch.dict(gpg.__salt__, {"pillar.get": masking_pillar_mock}):
+        with patch.dict(gpg.__salt__, {"pillar.get": pillar_get_mock}):
             ret = gpg.decrypt(text="foo", use_passphrase=True)
     assert ret["res"] is True
+    pillar_get_mock.assert_called_with("gpg_passphrase")
     create.return_value.decrypt.assert_called_once_with(
         "foo", passphrase=GPG_TEST_KEY_PASSPHRASE
     )
