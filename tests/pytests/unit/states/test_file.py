@@ -24,6 +24,18 @@ def fake_remove():
         yield fake_remove_mod
 
 
+@pytest.mark.parametrize("source_count", (1, 2))
+def test_local_source_check(tmp_path, source_count):
+    sources = []
+    for index in range(source_count):
+        source = tmp_path / f"source-{index}"
+        source.write_text("content", encoding="utf-8")
+        sources.append(str(source))
+
+    source_arg = sources[0] if source_count == 1 else sources
+    assert file._local_source_check(source_arg)
+
+
 # TODO: This file.absent test should be a functional test instead. For now this is probably good enough -W. Werner, 2020-09-15
 @pytest.mark.parametrize("mock_mod", ["os.path.isfile", "os.path.isdir"])
 def test_file_absent_should_use_force_mode_for_file_remove(fake_remove, mock_mod):
