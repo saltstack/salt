@@ -117,6 +117,21 @@ def pillar_repo(tmp_path_factory):
     shutil.rmtree(repo_root, ignore_errors=True)
 
 
+@pytest.fixture(scope="module")
+def pillar_repo_second(tmp_path_factory):
+    """Second pillar repo under a disjoint top-level key so a test can
+    distinguish between served sources."""
+    repo_root = tmp_path_factory.mktemp("repo-pillar-2")
+    yield _make_bare_repo(
+        repo_root,
+        {
+            "top.sls": "base:\n  '*':\n    - payload\n",
+            "payload.sls": "live_reload_pillar_second_key: ok2\n",
+        },
+    )
+    shutil.rmtree(repo_root, ignore_errors=True)
+
+
 def _wait_for(predicate, timeout=20, interval=0.5):
     """Poll ``predicate`` until it returns truthy or ``timeout`` elapses."""
     deadline = time.monotonic() + timeout
@@ -387,3 +402,113 @@ def test_remove_git_pillar_remote_live(master, include_dir, pillar_repo):
     if os.path.isdir(git_pillar_cache):
         hash_dirs = [e for e in os.listdir(git_pillar_cache) if e.endswith("=")]
         assert hash_dirs == [], f"orphan git_pillar hash dirs survived: {hash_dirs}"
+
+
+def test_multi_entry_sibling_clones_survive(
+    master, include_dir, pillar_repo, pillar_repo_second
+):
+    """Regression for #71207 review (#4):
+    ``clear_old_remotes`` must sweep orphans against the union of every
+    live ``- git:`` entry's remotes, not just the entry currently being
+    compiled. Pre-fix, when the pillar compiler walked entry B it would
+    see entry A's clones as orphans and delete them.
+
+    Two sibling ``- git:`` entries, two different pillar repos, compile
+    pillar once; both clones must remain on disk and both pillar
+    sources must still be served.
+    """
+    start_pid = master.pid
+    _write_snippet(
+        include_dir,
+        f"ext_pillar:\n"
+        f"  - git:\n"
+        f"    - master {pillar_repo}\n"
+        f"  - git:\n"
+        f"    - master {pillar_repo_second}\n",
+    )
+    run = master.salt_run_cli()
+
+    def _compile():
+        return run.run("pillar.show_pillar").data or {}
+
+    # Both pillar sources must appear in the compiled pillar.
+    merged = _wait_for(
+        lambda: (
+            _compile().get("live_reload_pillar_key") == "ok"
+            and _compile().get("live_reload_pillar_second_key") == "ok2"
+        ),
+        timeout=60,
+    )
+    assert merged, (
+        "pillar compile did not serve both sibling git entries: " f"got {_compile()!r}"
+    )
+
+    # Both clones must be on disk — the key regression: compiling entry B
+    # must not sweep entry A's hash dir.
+    git_pillar_cache = os.path.join(master.config["cachedir"], "git_pillar")
+    assert os.path.isdir(
+        git_pillar_cache
+    ), "git_pillar cache dir missing — compile never fetched"
+    hash_dirs = [e for e in os.listdir(git_pillar_cache) if e.endswith("=")]
+    assert (
+        len(hash_dirs) >= 2
+    ), f"expected at least 2 sibling hash dirs to survive, got {hash_dirs!r}"
+    assert master.pid == start_pid, "master was restarted"
+
+
+def test_broken_include_does_not_nuke_existing_clones(master, include_dir, pillar_repo):
+    """Regression for #71207 review (#6):
+    A half-written (syntactically invalid) include file must NOT make
+    the live-reload path see ``gitfs_remotes: []`` / ``ext_pillar: []``
+    by default and then sweep existing clones as orphans. Pre-fix,
+    ``fresh_master_opts`` would yaml-load the broken file, catch the
+    YAMLError silently, and return a fresh opts dict with no remotes —
+    which ``clear_old_remotes`` then treated as "every existing clone
+    is an orphan, delete them all".
+
+    Post-fix the live-reload refuses to apply when any watched include
+    fails YAML parsing; the previous good state persists until the
+    operator fixes the file.
+    """
+    start_pid = master.pid
+    _write_snippet(
+        include_dir,
+        f"ext_pillar:\n  - git:\n    - master {pillar_repo}\n",
+    )
+    run = master.salt_run_cli()
+    _wait_for(
+        lambda: (run.run("pillar.show_pillar").data or {}).get("live_reload_pillar_key")
+        == "ok",
+        timeout=30,
+    )
+
+    # Capture the hash dir so we can assert it survives.
+    git_pillar_cache = os.path.join(master.config["cachedir"], "git_pillar")
+    assert os.path.isdir(git_pillar_cache)
+    before_hash_dirs = sorted(
+        e for e in os.listdir(git_pillar_cache) if e.endswith("=")
+    )
+    assert before_hash_dirs, (
+        "no clones on disk after initial compile — can't test broken-include "
+        "resilience without them"
+    )
+
+    # Now corrupt the include. A dangling ``[`` is an obvious YAMLError.
+    _write_snippet(include_dir, "ext_pillar:\n  - git:\n    - [broken yaml\n")
+
+    # Drive a pillar compile. It should return successfully (either the
+    # old good pillar or an empty-but-clean result), NOT crash.
+    for _ in range(5):
+        time.sleep(1)
+        ret = run.run("pillar.show_pillar")
+        assert (
+            ret.returncode == 0
+        ), f"pillar compile crashed on broken include YAML: {ret}"
+
+    # The clone must still be on disk — the key regression.
+    after_hash_dirs = sorted(e for e in os.listdir(git_pillar_cache) if e.endswith("="))
+    assert after_hash_dirs == before_hash_dirs, (
+        f"broken include triggered an orphan sweep. Before: {before_hash_dirs}, "
+        f"after: {after_hash_dirs}"
+    )
+    assert master.pid == start_pid, "master was restarted"
