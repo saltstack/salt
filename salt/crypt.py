@@ -2412,7 +2412,9 @@ class AsyncAuth:
             # references it-- this forces a reference while we return to the caller
             auth = object.__new__(cls)
             auth.__singleton_init__(opts, io_loop=io_loop)
-            loop_instance_map[key] = auth
+            # The key contains the mtime of minion.pem, which
+            # __singleton_init__ creates on the first start of a minion.
+            loop_instance_map[cls.__key(opts)] = auth
         else:
             log.debug("Re-using AsyncAuth for %s", key)
         return auth

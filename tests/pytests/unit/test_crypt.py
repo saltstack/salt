@@ -658,6 +658,53 @@ async def test_authenticate_missing_creds_attribute_67947(minion_root, io_loop, 
     assert auth._creds["session"] == session
 
 
+async def test_async_auth_is_singleton_when_keys_are_generated_70578(
+    minion_root, io_loop
+):
+    """
+    Regression test for https://github.com/saltstack/salt/issues/70578
+
+    The singleton key contains the mtime of ``minion.pem``. On the first start
+    of a minion that file is created by the first ``AsyncAuth``, so the same
+    minion got a second instance later on. When the connection to the master
+    was lost only one of them was invalidated, and the minion subscribed again
+    with the credentials of the other one, which a restarted master rejects.
+    """
+    pki_dir = minion_root / "etc" / "salt" / "pki"
+    opts = {
+        "id": "minion",
+        "__role": "minion",
+        "pki_dir": str(pki_dir),
+        "master_uri": "tcp://127.0.0.1:4505",
+        "keysize": 2048,
+        "acceptance_wait_time": 0,
+        "acceptance_wait_time_max": 0,
+        "keys.cache_driver": "localfs_key",
+        "permissive_pki_access": False,
+    }
+    creds = {
+        "aes": crypt.Crypticle.generate_key_string(),
+        "session": crypt.Crypticle.generate_key_string(),
+    }
+
+    async def mock_sign_in(*args, **kwargs):
+        return creds
+
+    assert not (pki_dir / "minion.pem").exists()
+    pub_auth = crypt.AsyncAuth(opts, io_loop)
+    assert (pki_dir / "minion.pem").exists()
+    pub_auth.sign_in = mock_sign_in
+    with patch.dict(crypt.AsyncAuth.creds_map):
+        await pub_auth.authenticate()
+
+        req_auth = crypt.AsyncAuth(opts, io_loop)
+        assert req_auth is pub_auth
+        assert req_auth.authenticated
+
+        pub_auth.invalidate()
+        assert not crypt.AsyncAuth(opts, io_loop).authenticated
+
+
 async def test_authenticate_returns_distinct_futures_per_caller_70642(
     minion_root, io_loop
 ):
