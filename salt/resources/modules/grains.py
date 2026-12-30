@@ -42,10 +42,19 @@ Pillar is off-limits
 --------------------
 
 This module MUST NOT read, write, refresh, or otherwise touch pillar. Resource
-registry data is not pillar data. After every mutation this module fires
-``saltutil.refresh_resources`` so the minion re-ships the updated salt resource grains to
-the master; it does NOT call ``saltutil.refresh_pillar`` or
-``saltutil.refresh_grains``.
+registry data is not pillar data.
+
+Master sync is deferred
+-----------------------
+
+Mutations are strictly local: the write lands in the on-disk overlay and
+future ``grains.get`` calls see it immediately (``grains.get`` reads the
+overlay from disk every call). The master's view of resource grains is
+refreshed only on the next explicit ``saltutil.refresh_resources``, the
+scheduled discovery tick, or a RaaS resource batch with
+``discover=True``. This matches how stock ``salt.modules.grains.setval``
+behaves against a plain minion: the master's minion-data cache is picked
+up on a later refresh, not synchronously from the write.
 
 Reserved keys
 -------------
@@ -268,35 +277,6 @@ def _ensure_overlay_parent(opts, resource_type, resource_id):
         ) from exc
 
 
-def _refresh_resources():
-    """
-    Fire ``saltutil.refresh_resources`` on the managing minion so it
-    re-ships updated salt resource grains to the master.  Deliberately
-    avoids ``refresh_pillar`` and ``refresh_grains`` -- resource
-    registry data is not pillar data.
-
-    ``saltutil.refresh_resources`` is a *managing-minion* function, so
-    the lookup goes through the ``__minion__`` escape-hatch loader (the
-    managing minion's module loader, packed into every resource
-    execution module by :func:`salt.loader.resource_modules`), NOT
-    through ``__salt__`` (the resource execution loader, which is
-    deny-by-default and only contains resource-scoped modules).
-    """
-    dunder_minion = globals().get("__minion__") or {}
-    refresher = dunder_minion.get("saltutil.refresh_resources")
-    if refresher is None:
-        log.debug(
-            "saltutil.refresh_resources unavailable on managing minion "
-            "loader; salt resource grains overlay persisted but minion "
-            "will re-ship only on next natural refresh"
-        )
-        return
-    try:
-        refresher()
-    except Exception as exc:  # pylint: disable=broad-except
-        log.warning("saltutil.refresh_resources failed: %s", exc)
-
-
 # ---------------------------------------------------------------------------
 # Public (mutating) functions
 # ---------------------------------------------------------------------------
@@ -307,9 +287,15 @@ def setval(key, val, destructive=False):
     Set a single grain key in this salt resource's overlay.
 
     When ``destructive`` is ``True`` and ``val`` is ``None`` (or omitted), the
-    key is removed from the overlay. After a successful mutation this function
-    fires ``saltutil.refresh_resources`` so the minion re-ships updated salt resource
-    grains to the master.
+    key is removed from the overlay. The write is strictly local: the
+    new value is persisted to the resource's on-disk overlay and future
+    ``grains.get`` calls (including ones inside the same state run) see
+    it immediately. This function does NOT re-ship resource grains to
+    the master -- that happens on the next explicit
+    ``saltutil.refresh_resources`` / scheduled discovery / RaaS batch
+    with ``discover=True``, matching stock minion ``grains.setval``
+    behaviour where the master's data cache only picks a change up
+    on a later refresh, not synchronously from the write.
 
     The return shape matches :func:`salt.modules.grains.setval` -- the dict
     of keys this call wrote (or removed) is returned, NOT the full merged
@@ -349,11 +335,9 @@ def setval(key, val, destructive=False):
         if destructive and val is None:
             overlay.pop(key, None)
             _save_overlay(opts, rtype, rid, overlay)
-            _refresh_resources()
             return {}
         overlay[key] = val
         _save_overlay(opts, rtype, rid, overlay)
-    _refresh_resources()
     return {key: val}
 
 
@@ -363,8 +347,8 @@ def setvals(grains, destructive=False):
 
     ``grains`` is a mapping of key -> value. When ``destructive`` is ``True``,
     entries whose value is ``None`` are removed from the overlay rather than
-    written. After a successful mutation this function fires
-    ``saltutil.refresh_resources``.
+    written. Writes are local only; see :func:`setval` for the master-sync
+    model (deferred to the next explicit ``saltutil.refresh_resources``).
 
     Reserved keys (:data:`RESERVED_KEYS`) appearing anywhere in ``grains``
     cause the whole call to be rejected with
@@ -411,7 +395,6 @@ def setvals(grains, destructive=False):
                 overlay[key] = val
                 written[key] = val
         _save_overlay(opts, rtype, rid, overlay)
-    _refresh_resources()
     return written
 
 
@@ -427,8 +410,9 @@ def append(key, val, convert=False, delimiter=":"):
     appending; when it is a scalar and ``convert=False``, a
     :exc:`salt.exceptions.SaltInvocationError` is raised.
 
-    Appending a value already present in the list is a no-op. After a
-    successful mutation this function fires ``saltutil.refresh_resources``.
+    Appending a value already present in the list is a no-op. Writes are
+    local only; see :func:`setval` for the master-sync model (deferred to
+    the next explicit ``saltutil.refresh_resources``).
 
     The return shape matches :func:`salt.modules.grains.append` -- a dict
     of the single key that was appended to, with the full post-append list
@@ -482,8 +466,8 @@ def append(key, val, convert=False, delimiter=":"):
             new_list = [val]
         elif isinstance(existing, list):
             if val in existing:
-                # Dedup: already present. Match stock grains.append behaviour
-                # and the module docstring -- no write, no refresh.
+                # Dedup: already present. Match stock grains.append
+                # behaviour and the module docstring -- no write.
                 return {key: existing}
             new_list = existing
             new_list.append(val)
@@ -499,7 +483,6 @@ def append(key, val, convert=False, delimiter=":"):
                 raise SaltInvocationError(f"The key {key} is not a valid list")
         parent[leaf_key] = new_list
         _save_overlay(opts, rtype, rid, overlay)
-    _refresh_resources()
     return {key: new_list}
 
 
@@ -513,8 +496,8 @@ def delval(key, destructive=False):
     stock grains module). When ``destructive`` is ``True`` the key is removed
     from the overlay entirely.
 
-    After a successful mutation this function fires
-    ``saltutil.refresh_resources``.
+    Writes are local only; see :func:`setval` for the master-sync model
+    (deferred to the next explicit ``saltutil.refresh_resources``).
 
     Reserved keys (:data:`RESERVED_KEYS`) are rejected.
 
@@ -547,11 +530,9 @@ def delval(key, destructive=False):
         if destructive:
             overlay.pop(key, None)
             _save_overlay(opts, rtype, rid, overlay)
-            _refresh_resources()
             return {}
         overlay[key] = None
         _save_overlay(opts, rtype, rid, overlay)
-    _refresh_resources()
     return {key: None}
 
 

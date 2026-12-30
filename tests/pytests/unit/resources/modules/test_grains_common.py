@@ -279,16 +279,18 @@ def test_append_duplicate_is_noop(grains_module, tmp_path):
     assert grains_module.get("roles") == ["web"]
 
 
-def test_setval_does_not_refresh_pillar_or_grains(grains_module):
+def test_setval_does_not_trigger_any_refresh(grains_module):
     """
-    ``setval`` must fire ``saltutil.refresh_resources`` ONLY. Resource
-    registry data is not pillar data; the common grains module must
-    never trigger ``refresh_pillar`` or ``refresh_grains``.
+    Mutations are strictly local: the write lands in the on-disk
+    overlay, and master sync is deferred to the next explicit
+    ``saltutil.refresh_resources`` / scheduled discovery / RaaS batch
+    with ``discover=True``.
 
-    ``saltutil.refresh_resources`` is looked up on the managing-minion
-    loader (``__minion__``), not the resource execution loader
-    (``__salt__``) which is deny-by-default and does not carry stock
-    saltutil verbs.
+    This mirrors stock ``salt.modules.grains.setval`` behaviour (the
+    master's minion-data cache is picked up on a later refresh, not
+    synchronously from the write) and prevents a single state.apply
+    that touches N resource-grain keys from triggering N full
+    resource-registration round-trips to the master.
     """
     refresh_pillar = MagicMock()
     refresh_grains = MagicMock()
@@ -302,7 +304,7 @@ def test_setval_does_not_refresh_pillar_or_grains(grains_module):
         grains_module.setval("owner", "alice")
     assert refresh_pillar.call_count == 0
     assert refresh_grains.call_count == 0
-    assert refresh_resources.call_count == 1
+    assert refresh_resources.call_count == 0
 
 
 def test_module_has_no_virtual_gate(opts):
