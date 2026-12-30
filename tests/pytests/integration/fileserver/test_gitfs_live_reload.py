@@ -169,6 +169,21 @@ def master(salt_factories, include_dir, tmp_path_factory):
         yield factory
 
 
+@pytest.fixture(scope="module")
+def minion(master):
+    """A minion attached to the live-reload master. Needed to exercise
+    the running master's MWorker code path for ``cp.list_master`` -
+    ``salt-run`` runs as a fresh subprocess reading the config from
+    disk and does NOT prod the running master's workers (Brian's #71207
+    review #8). A minion request goes through the master's ReqServer
+    and into an MWorker, exercising the ``_gitfs()`` code path on a
+    worker with its own frozen ``__opts__``.
+    """
+    factory = master.salt_minion_daemon(random_string("live-reload-minion-"))
+    with factory.started():
+        yield factory
+
+
 # -- gitfs tests -----------------------------------------------------------
 
 
@@ -206,6 +221,47 @@ def test_add_gitfs_remote_live(master, include_dir, bare_repo_a):
     run = master.salt_run_cli()
     found = _wait_for(lambda: "foo.sls" in _file_list(run))
     assert found, "foo.sls not served after remote added"
+    assert master.pid == start_pid, "master was restarted"
+
+
+def test_running_master_mworker_serves_new_remote(
+    master, minion, include_dir, bare_repo_a
+):
+    """Regression for #71207 review (#8). ``salt-run`` runs as a fresh
+    subprocess that reads the config off disk, so the sibling tests
+    above do not actually exercise the running master's workers. A
+    minion request, by contrast, goes through the master's ReqServer
+    into an MWorker whose ``__opts__`` is frozen at fork time -- the
+    exact code path the ``_gitfs()`` live-reload patch protects.
+
+    Setup: empty ``gitfs_remotes`` baseline. Write a new remote into
+    the include file. Ask the minion to list files served by the
+    gitfs backend via ``cp.list_master`` (that call goes through the
+    running master). The new remote's content must appear.
+    """
+    start_pid = master.pid
+    _write_snippet(
+        include_dir,
+        f"gitfs_remotes:\n  - {bare_repo_a}\n",
+    )
+    # First prod the master to run its scheduled fileserver.update so
+    # the background fetcher picks up the new remote (covers the #1
+    # fix: FileserverUpdate buckets refill). Run this via salt-run to
+    # kick the update deterministically.
+    master.salt_run_cli().run("fileserver.update", "backend=gitfs")
+    # Now query via the MINION -- that call transits the running
+    # master's ReqServer -> MWorker -> _gitfs().
+    salt = master.salt_cli()
+
+    def _mworker_file_list():
+        res = salt.run("cp.list_master", minion_tgt=minion.id)
+        return res.data or []
+
+    files = _wait_for(lambda: "foo.sls" in _mworker_file_list())
+    assert files, (
+        "foo.sls not served to minion via MWorker after remote added; "
+        "the running master's workers did not pick up the live-reload"
+    )
     assert master.pid == start_pid, "master was restarted"
 
 

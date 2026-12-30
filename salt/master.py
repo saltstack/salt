@@ -859,6 +859,89 @@ class FileserverUpdate(salt.utils.process.SignalHandlingProcess):
 
         self.fileserver = salt.fileserver.Fileserver(self.opts)
         self.fill_buckets()
+        # Fingerprint of the subset of opts we last filled buckets against.
+        # Used by :meth:`maybe_refresh_opts` to detect a live-reload-driven
+        # change to the fileserver backend list / per-backend intervals.
+        self._last_fileserver_opts = self._fileserver_opts_fingerprint()
+
+    def _fileserver_opts_fingerprint(self):
+        """Return the opts subset that drives bucket composition.
+
+        Concretely: the list of backends and every ``*_update_interval``
+        key. A change in any of these means ``fill_buckets`` would now
+        produce a different plan.
+        """
+        snap = {
+            "fileserver_backend": list(self.opts.get("fileserver_backend") or []),
+            "gitfs_remotes": list(self.opts.get("gitfs_remotes") or []),
+            "ext_pillar": list(self.opts.get("ext_pillar") or []),
+        }
+        snap.update(
+            {
+                key: value
+                for key, value in self.opts.items()
+                if isinstance(key, str) and key.endswith("_update_interval")
+            }
+        )
+        return snap
+
+    def maybe_refresh_opts(self):
+        """Re-read the live config and refill buckets if any watched
+        file has changed. Called from the run-loop tick.
+
+        Regression fix for saltstack/salt#71207 review (BrianHa94 #1).
+        ``fill_buckets`` runs once in ``__init__`` and ``run()`` spawns
+        update threads from that snapshot. Without this hook, a
+        gitfs_remote added via live-reload after master start is never
+        touched by the background fetcher -- ``file_list`` keeps
+        returning nothing for it.
+        """
+        import salt.fileserver
+        import salt.utils.config_refresh
+
+        # Only the live-reload-tracked subsystems (gitfs, git_pillar)
+        # affect the backend / interval plan today. Keep the request
+        # tight so an operator twiddling an unrelated opt doesn't
+        # kick the fileserver updater.
+        fresh = salt.utils.config_refresh.fresh_master_opts(
+            self.opts,
+            keys={
+                "fileserver_backend",
+                "gitfs_remotes",
+                "ext_pillar",
+                "git_pillar_provider",
+                "gitfs_provider",
+            },
+            prefixes=("gitfs_", "git_pillar_"),
+        )
+        # Push the fresh subset into ``self.opts`` so the fingerprint
+        # reflects the live state. ``_do_update`` captures
+        # ``self.buckets[interval]`` dict references at thread-start;
+        # we mutate those in place via ``fill_buckets`` below so running
+        # threads see the refreshed bucket contents on their next tick.
+        _WATCHED_KEYS = {
+            "fileserver_backend",
+            "gitfs_remotes",
+            "ext_pillar",
+            "git_pillar_provider",
+            "gitfs_provider",
+        }
+        _WATCHED_PREFIXES = ("gitfs_", "git_pillar_")
+        if fresh is not self.opts:
+            for key, value in fresh.items():
+                if key in _WATCHED_KEYS or (
+                    isinstance(key, str) and key.startswith(_WATCHED_PREFIXES)
+                ):
+                    self.opts[key] = value
+        new_fingerprint = self._fileserver_opts_fingerprint()
+        if new_fingerprint == self._last_fileserver_opts:
+            return False
+        # Rebuild the Fileserver against the fresh opts and refill
+        # buckets.
+        self.fileserver = salt.fileserver.Fileserver(self.opts)
+        self.fill_buckets()
+        self._last_fileserver_opts = new_fingerprint
+        return True
 
     def fill_buckets(self):
         """

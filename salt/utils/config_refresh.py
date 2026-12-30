@@ -1,38 +1,45 @@
 """
-mtime-keyed refresh of master config for live-reload of gitfs / git_pillar.
+mtime-keyed refresh of the gitfs / git_pillar subset of ``master_config``.
 
-Mirrors the ``_get_pub_key_with_evict(path, mtime_str)`` memoization pattern
-in :mod:`salt.crypt`: callers hand in a tuple of ``(path, mtime)`` pairs as
-the cache key and get back a cached ``master_config`` load. When any of the
-watched files is modified its mtime bumps, the cache key differs, and the
-next call re-reads the config from disk.
+Lets :mod:`salt.fileserver.gitfs` and :mod:`salt.pillar.git_pillar` observe
+include-file edits without a master restart. Pull-based, no watcher thread,
+no signals, no events. The fast path (nothing changed) is one ``stat`` per
+watched file plus a hash lookup.
 
-Pull-based, no watcher thread, no signals, no events. The fast path (nothing
-changed) is one ``stat`` per watched file plus a hash lookup.
+Scope
+-----
 
-Scope: this module refreshes the gitfs + git_pillar opts subset only, for
-consumption by :mod:`salt.fileserver.gitfs` and :mod:`salt.pillar.git_pillar`.
-Everything else in ``opts`` (crypto keys, transports, cluster id, …) is still
-loaded at process start and still requires a master restart to change. Those
-subsystems don't have a dynamic reload path.
+This module refreshes the gitfs + git_pillar subset only. Everything else
+in ``opts`` (crypto keys, transports, cluster id, worker counts, …) is
+still loaded at process start and still requires a master restart to
+change. Those subsystems don't have a dynamic reload path.
+
+Shape
+-----
+
+:func:`fresh_master_opts` returns a *shallow copy of the caller's opts*
+with the subset the caller declared (``keys`` + ``prefixes``) overwritten
+from a freshly loaded ``master_config``. Everything else the caller passed
+in — ``conf_file``, ``cachedir``, ``__role``, runtime overrides, command-
+line flags — comes back untouched. This matters for callers that aren't
+running inside a master process (masterless minions, embedded libraries,
+test harnesses): they pass us their own opts and would be broken by a
+wholesale ``master_config(path)`` reload.
+
+:func:`dynamic_subset_changed` is a cheap literal + prefix diff for the
+same subset, used by callers to decide whether a cached backend singleton
+needs invalidating.
 
 Typical use::
 
     from salt.utils.config_refresh import fresh_master_opts, dynamic_subset_changed
 
-    def _gitfs(init_remotes=True):
-        opts = fresh_master_opts(__opts__)
-        if dynamic_subset_changed(_gitfs._last_opts, opts):
-            # Drop the process-local GitFS singleton so the next call rebuilds
-            # from the fresh opts.
-            salt.utils.gitfs.GitFS.instance_map.pop(
-                tornado.ioloop.IOLoop.current(), None
-            )
-            _gitfs._last_opts = opts
-        return salt.utils.gitfs.GitFS(opts, opts["gitfs_remotes"], init_remotes=init_remotes)
+    _GITFS_KEYS = frozenset({"fileserver_backend", "gitfs_provider", "gitfs_remotes"})
+    _GITFS_PREFIXES = ("gitfs_",)
 
-The subset-diff check is cheap but has to be done by the caller because only
-the caller knows what singletons / caches need invalidating on change.
+    def _gitfs(init_remotes=True):
+        opts = fresh_master_opts(__opts__, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES)
+        ...
 """
 
 import functools
@@ -41,12 +48,14 @@ import logging
 import os
 
 import salt.config
+import salt.utils.files
+import salt.utils.yaml
 
 log = logging.getLogger(__name__)
 
 
-# Keys whose change in ``opts`` should force a rebuild of fileserver / ext_pillar
-# state. Callers use :func:`dynamic_subset_changed` to detect these.
+# Default subset the module ships for backward compatibility of
+# :func:`dynamic_subset_changed` when called with no explicit subset.
 _DYNAMIC_KEYS = frozenset(
     {
         "fileserver_backend",
@@ -57,8 +66,6 @@ _DYNAMIC_KEYS = frozenset(
     }
 )
 
-# Any key with one of these prefixes is a per-backend global override for
-# gitfs / git_pillar (gitfs_base, gitfs_ssl_verify, git_pillar_base, …).
 _DYNAMIC_PREFIXES = ("gitfs_", "git_pillar_")
 
 
@@ -110,6 +117,36 @@ def _mtimes(paths):
     return tuple(result)
 
 
+def _include_files_are_parseable(main_conf, paths):
+    """Return True if every include file parses as YAML without error.
+
+    Salt's :func:`salt.config.include_config` silently logs-and-skips a
+    broken include file -- the surrounding reload therefore presents as
+    "subset went unexpectedly empty" to the caller, which downstream
+    gitfs will treat as "all remotes removed, sweep the clones as
+    orphans". We reject the reload up front instead when any watched
+    include file is unparseable, so the caller falls back to stale opts.
+
+    The main config file is excluded -- a broken main config raises in
+    ``master_config`` and the caller's own except block handles it.
+    """
+    for path in paths:
+        if path == main_conf:
+            continue
+        try:
+            with salt.utils.files.fopen(path, "rb") as fh:
+                salt.utils.yaml.safe_load(fh)
+        except (OSError, salt.utils.yaml.YAMLError) as exc:
+            log.warning(
+                "fresh_master_opts: refusing reload: include file %s has "
+                "a parse error (%s); falling back to stale opts",
+                path,
+                exc,
+            )
+            return False
+    return True
+
+
 @functools.lru_cache(maxsize=4)
 def _load_opts(config_path, _mtimes_key):
     """Memoized ``master_config`` load.
@@ -122,26 +159,75 @@ def _load_opts(config_path, _mtimes_key):
     return salt.config.master_config(config_path)
 
 
-def fresh_master_opts(opts):
-    """Return opts refreshed against disk if any watched file has changed.
+def _overlay_subset(caller, loaded, keys, prefixes):
+    """Return a shallow copy of ``caller`` with the subset of ``loaded``
+    identified by ``keys`` + ``prefixes`` written into it.
 
-    Cheap fast path when nothing has changed (stat per file + hash lookup).
-    Falls back to the caller's ``opts`` unchanged in two cases:
-
-    * ``opts["conf_file"]`` is missing or does not exist on disk. This
-      happens in unit tests that hand-build an ``opts`` dict for a
-      fileserver / ext_pillar module, and in embedded contexts where the
-      caller may be using Salt's libraries without a master config file.
-      The caller's opts IS the source of truth there and reloading from a
-      stale system-default path would silently replace it.
-    * ``salt.config.master_config`` raises — a single bad config file
-      shouldn't take the master down.
+    Only keys the caller explicitly declared interest in are copied. Every
+    other key in ``caller`` (``conf_file``, ``cachedir``, ``__role``, …)
+    comes through unchanged. The loaded dict is not mutated.
     """
+    out = dict(caller)
+    for key in keys or ():
+        if key in loaded:
+            out[key] = loaded[key]
+    if prefixes:
+        prefix_tuple = tuple(prefixes)
+        for key in loaded:
+            if isinstance(key, str) and key.startswith(prefix_tuple):
+                out[key] = loaded[key]
+    return out
+
+
+def fresh_master_opts(opts, *, keys=None, prefixes=None):
+    """Return ``opts`` refreshed against disk for the declared subset.
+
+    The returned dict is a shallow copy of ``opts`` with only the keys
+    the caller declared (``keys`` + ``prefixes``) overwritten from the
+    freshly loaded ``master_config``. All other keys in ``opts`` -- the
+    caller's ``conf_file``, ``cachedir``, ``__role``, runtime overrides,
+    command-line flags -- come through untouched.
+
+    If neither ``keys`` nor ``prefixes`` is provided, there is nothing
+    declared as refreshable and the caller's ``opts`` are returned
+    unchanged (identity passthrough). The module shipped a bare
+    ``fresh_master_opts(opts)`` entry point in an earlier revision that
+    returned a wholesale ``master_config(path)`` load; that form clobbered
+    callers' opts when invoked from a non-master context. The current
+    contract requires callers to name their subset.
+
+    Falls back to ``opts`` unchanged in four cases:
+
+    * ``opts["conf_file"]`` is missing or does not exist on disk. Unit
+      tests and embedded users hand-construct opts without going through
+      ``master_config``; replacing their dict with a load from the system
+      default config path would silently drop their overrides.
+    * ``keys`` and ``prefixes`` are both empty / unset. Nothing to refresh.
+    * Any watched include file is unparseable. ``include_config`` silently
+      logs-and-skips errors, which would present as "subset went empty";
+      stale is safer.
+    * The ``master_config`` load raises (any exception, including
+      :exc:`SystemExit` which Salt's config loader raises on fatal YAML
+      errors via ``exit_on_config_errors``). A single bad config file
+      shouldn't take the master down.
+
+    :param dict opts: Caller's opts dict -- the returned value is a
+        shallow copy of this with the subset overwritten.
+    :param keys: Iterable of opt names to refresh verbatim.
+    :param prefixes: Tuple of key-name prefixes to refresh as a group.
+    :rtype: dict
+    :returns: Shallow-copied, subset-refreshed ``opts`` (or ``opts``
+        unchanged for passthrough cases above).
+    """
+    if not keys and not prefixes:
+        return opts
     config_path = opts.get("conf_file")
     if not config_path or not os.path.isfile(config_path):
         return opts
     try:
         paths = _config_paths(opts)
+        if not _include_files_are_parseable(config_path, paths):
+            return opts
         loaded = _load_opts(config_path, _mtimes(paths))
         # If an admin added a new ``include`` pattern since the last load
         # (or added one for the first time at runtime), ``paths`` was
@@ -153,28 +239,54 @@ def fresh_master_opts(opts):
         # work on the hot path.
         fresh_paths = _config_paths(loaded)
         if set(fresh_paths) != set(paths):
+            if not _include_files_are_parseable(config_path, fresh_paths):
+                return opts
             loaded = _load_opts(config_path, _mtimes(fresh_paths))
-        return loaded
-    except Exception:  # pylint: disable=broad-except
+        return _overlay_subset(opts, loaded, keys, prefixes)
+    except BaseException as exc:  # pylint: disable=broad-except
+        # Catch BaseException (not Exception) so a SystemExit from Salt's
+        # ``exit_on_config_errors`` path on invalid YAML in the main
+        # config falls back to stale opts instead of taking the master
+        # down. Explicitly re-raise KeyboardInterrupt so Ctrl-C still
+        # works in interactive callers.
+        if isinstance(exc, KeyboardInterrupt):
+            raise
         log.warning(
-            "fresh_master_opts: reload failed, returning stale opts",
-            exc_info=True,
+            "fresh_master_opts: reload failed (%s: %s), returning stale opts",
+            type(exc).__name__,
+            exc,
         )
         return opts
 
 
-def dynamic_subset_changed(before, after):
-    """True if the gitfs/git_pillar subset of two opts dicts differ.
+def dynamic_subset_changed(before, after, *, keys=None, prefixes=None):
+    """True if the declared subset of two opts dicts differ.
 
     Callers use this to decide whether to invalidate a cached backend
-    singleton. Only the keys that fileserver gitfs and git_pillar read are
-    compared; the result is stable against noise in unrelated opts.
+    singleton. When ``keys`` / ``prefixes`` are omitted, the module's
+    default gitfs + git_pillar subset is used for backward compatibility.
+
+    :param before: Previous opts snapshot, or ``None`` on the caller's
+        first invocation -- returns ``True`` so the one-time init
+        happens.
+    :param after: Current opts snapshot from :func:`fresh_master_opts`.
+    :param keys: Iterable of opt names to compare verbatim; defaults to
+        gitfs + git_pillar keys.
+    :param prefixes: Tuple of key-name prefixes to compare as a group;
+        defaults to gitfs + git_pillar prefixes.
     """
     if before is None:
         return True
-    for key in _DYNAMIC_KEYS:
+    if keys is None and prefixes is None:
+        keys = _DYNAMIC_KEYS
+        prefixes = _DYNAMIC_PREFIXES
+    for key in keys or ():
         if before.get(key) != after.get(key):
             return True
-    before_prefixed = {k: before[k] for k in before if k.startswith(_DYNAMIC_PREFIXES)}
-    after_prefixed = {k: after[k] for k in after if k.startswith(_DYNAMIC_PREFIXES)}
-    return before_prefixed != after_prefixed
+    if prefixes:
+        prefix_tuple = tuple(prefixes)
+        before_prefixed = {k: before[k] for k in before if k.startswith(prefix_tuple)}
+        after_prefixed = {k: after[k] for k in after if k.startswith(prefix_tuple)}
+        if before_prefixed != after_prefixed:
+            return True
+    return False

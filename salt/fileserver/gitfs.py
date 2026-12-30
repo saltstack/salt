@@ -54,6 +54,7 @@ Walkthrough <tutorial-gitfs>`.
 """
 
 import logging
+import weakref
 
 import tornado.ioloop
 
@@ -68,12 +69,22 @@ __virtualname__ = "gitfs"
 __virtual_aliases__ = ("git",)
 
 
-# Last opts this worker process used to instantiate GitFS. On the next
-# ``_gitfs()`` call the mtime-keyed config refresh runs; if the gitfs subset
-# of the master config has changed since this fingerprint was recorded, the
-# cached ``GitFS`` for the current IOLoop is dropped so the worker rebuilds
-# against the new ``gitfs_remotes``. See :mod:`salt.utils.config_refresh`.
-_LAST_OPTS = None
+# Gitfs subset the live-reload path watches.
+_GITFS_KEYS = frozenset({"fileserver_backend", "gitfs_provider", "gitfs_remotes"})
+_GITFS_PREFIXES = ("gitfs_",)
+
+# Per-IOLoop last-seen opts fingerprint. ``_LAST_OPTS`` used to be a
+# module-level scalar; with that shape, two IOLoops co-existing in the
+# same process (not the dominant salt-master shape, where MWorkers are
+# separate processes, but reachable via test harnesses and some
+# libraries) would share a single fingerprint. After loop A observed a
+# change and wrote its fresh opts into the scalar, loop B's next call
+# compared identical fresh opts against the already-updated fingerprint
+# and skipped its own pop, retaining a stale ``GitFS``.
+# WeakKeyDictionary keyed by ``tornado.ioloop.IOLoop.current()`` matches
+# the key shape ``GitFS.instance_map`` itself uses, so each loop tracks
+# independently.
+_LAST_OPTS = weakref.WeakKeyDictionary()
 
 
 def _gitfs(init_remotes=True):
@@ -86,11 +97,15 @@ def _gitfs(init_remotes=True):
     fresh instance with the new remotes. The fast path (nothing changed) is
     one stat per watched file plus a hash lookup.
     """
-    global _LAST_OPTS
-    opts = salt.utils.config_refresh.fresh_master_opts(__opts__)
-    if salt.utils.config_refresh.dynamic_subset_changed(_LAST_OPTS, opts):
-        salt.utils.gitfs.GitFS.instance_map.pop(tornado.ioloop.IOLoop.current(), None)
-        _LAST_OPTS = opts
+    opts = salt.utils.config_refresh.fresh_master_opts(
+        __opts__, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES
+    )
+    loop = tornado.ioloop.IOLoop.current()
+    if salt.utils.config_refresh.dynamic_subset_changed(
+        _LAST_OPTS.get(loop), opts, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES
+    ):
+        salt.utils.gitfs.GitFS.instance_map.pop(loop, None)
+        _LAST_OPTS[loop] = opts
     return salt.utils.gitfs.GitFS(
         opts,
         opts["gitfs_remotes"],

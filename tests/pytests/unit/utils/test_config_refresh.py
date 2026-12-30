@@ -36,24 +36,44 @@ def _opts_for(path):
     return {"conf_file": str(path), "default_include": None, "include": []}
 
 
-def test_fast_path_returns_cached_opts(master_with_include):
+def test_fast_path_reuses_memoized_load(master_with_include, monkeypatch):
+    """When no watched file has changed, the underlying
+    ``salt.config.master_config`` load must not run a second time. The
+    return itself is a fresh shallow-copy of the caller's opts each
+    call (so mutations don't leak across callers), but the inner load
+    is memoized by mtime key.
+    """
+    import salt.config
+
     main, _include = master_with_include
     opts = _opts_for(main)
-    first = config_refresh.fresh_master_opts(opts)
-    second = config_refresh.fresh_master_opts(opts)
-    # Same dict identity — lru_cache returned the cached value, no re-read.
-    assert first is second
+    call_count = [0]
+    original = salt.config.master_config
+
+    def _counting(*a, **k):
+        call_count[0] += 1
+        return original(*a, **k)
+
+    # Prime the cache before we start counting, so the first-call
+    # re-key dance (new include patterns discovered) doesn't inflate
+    # the count under test.
+    config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
+    monkeypatch.setattr(salt.config, "master_config", _counting)
+    first = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
+    second = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
+    assert first["gitfs_remotes"] == second["gitfs_remotes"]
+    assert call_count[0] == 0, "master_config was called on the fast path"
 
 
 def test_main_config_change_reloads(master_with_include):
     main, _include = master_with_include
     opts = _opts_for(main)
-    first = config_refresh.fresh_master_opts(opts)
+    first = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     # Bump mtime by a whole second (filesystems like ext4 commonly use 1s mtime
     # granularity; using `touch`-equivalent would be racy).
     time.sleep(1.1)
     main.write_text(main.read_text() + "# touched\n")
-    second = config_refresh.fresh_master_opts(opts)
+    second = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     assert first is not second
 
 
@@ -63,12 +83,12 @@ def test_include_file_change_reloads(master_with_include, monkeypatch):
     # the include file. default_include is a glob relative to the config dir.
     opts = _opts_for(main)
     opts["default_include"] = "zzz-*.conf"
-    first = config_refresh.fresh_master_opts(opts)
+    first = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     time.sleep(1.1)
     include.write_text(
         "gitfs_remotes:\n  - https://example.com/a.git\n  - https://example.com/b.git\n"
     )
-    second = config_refresh.fresh_master_opts(opts)
+    second = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     assert first is not second
     assert len(second["gitfs_remotes"]) == 2
 
@@ -87,7 +107,7 @@ def test_new_include_pattern_watches_newly_matched_files(tmp_path):
     opts = _opts_for(main)
 
     # First call: no include yet. Baseline reload.
-    first = config_refresh.fresh_master_opts(opts)
+    first = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     assert "https://example.com/a.git" in str(first["gitfs_remotes"])
 
     # Admin adds an ``include:`` pointing at a new directory and drops a
@@ -105,7 +125,7 @@ def test_new_include_pattern_watches_newly_matched_files(tmp_path):
         "  - https://example.com/a.git\n"
     )
 
-    second = config_refresh.fresh_master_opts(opts)
+    second = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     assert second is not first
     # include re-read picked up extras.conf's gitfs_remotes. Salt replaces
     # list-type keys across include files, so this is extras.conf's list.
@@ -122,7 +142,7 @@ def test_new_include_pattern_watches_newly_matched_files(tmp_path):
         "  - https://example.com/b.git\n"
         "  - https://example.com/c.git\n"
     )
-    third = config_refresh.fresh_master_opts(opts)
+    third = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     assert third is not second
     assert "https://example.com/c.git" in third["gitfs_remotes"]
 
@@ -180,7 +200,7 @@ def test_fresh_master_opts_falls_back_on_load_failure(master_with_include, monke
     main, _include = master_with_include
     opts = _opts_for(main)
     # First call succeeds to populate reference opts
-    good = config_refresh.fresh_master_opts(opts)
+    good = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     # Now break master_config and bump mtime so the cache evicts
     import salt.config
 
@@ -191,6 +211,128 @@ def test_fresh_master_opts_falls_back_on_load_failure(master_with_include, monke
     time.sleep(1.1)
     main.write_text(main.read_text() + "\n")
     # Caller's opts should come back — we don't take the master down on reload failure
-    result = config_refresh.fresh_master_opts(opts)
+    result = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
     assert result is opts
     assert result is not good
+
+
+# -----------------------------------------------------------------------
+# Regression tests for saltstack/salt#71207 review (BrianHa94)
+# -----------------------------------------------------------------------
+
+
+def test_fresh_master_opts_preserves_caller_role_and_overrides(tmp_path):
+    """Regression for #71207 review (#5): fresh_master_opts must not
+    clobber the caller's opts with a wholesale master_config reload.
+
+    A masterless minion (``__role=minion``) handing us its own opts with
+    runtime overrides like a custom ``cachedir`` or ``user`` must get
+    those overrides back on return — the helper refreshes the *subset*
+    its caller declares (gitfs / git_pillar keys), it does not run the
+    master-config loader against a minion identity and replace
+    everything.
+    """
+    main = tmp_path / "master"
+    main.write_text("gitfs_remotes:\n  - https://example.com/a.git\n")
+    caller = {
+        "conf_file": str(main),
+        "__role": "minion",
+        "cachedir": "/tmp/CALLER_SET",
+        "user": "operator-override",
+        "default_include": None,
+        "include": [],
+    }
+    out = config_refresh.fresh_master_opts(
+        caller, keys={"gitfs_remotes"}, prefixes=("gitfs_",)
+    )
+    assert out["__role"] == "minion", "__role got clobbered to master"
+    assert out["cachedir"] == "/tmp/CALLER_SET", "cachedir override lost"
+    assert out["user"] == "operator-override", "user override lost"
+    # And the subset the caller cared about was refreshed:
+    assert out["gitfs_remotes"] == ["https://example.com/a.git"]
+
+
+def test_fresh_master_opts_catches_systemexit(master_with_include, monkeypatch):
+    """Regression for #71207 review (#7): ``except Exception`` in the
+    fallback branch does not catch :class:`SystemExit`, so a bad main
+    config file that trips Salt's exit-on-config-errors path would take
+    the master down. Must fall back to stale opts just like any other
+    reload failure.
+    """
+    import salt.config
+
+    main, _ = master_with_include
+    opts = _opts_for(main)
+    good = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
+
+    def _boom(*_a, **_k):
+        import sys
+
+        sys.exit(1)
+
+    monkeypatch.setattr(salt.config, "master_config", _boom)
+    time.sleep(1.1)
+    main.write_text(main.read_text() + "\n")
+    # Must return the caller's opts, must NOT raise SystemExit.
+    result = config_refresh.fresh_master_opts(opts, keys={"gitfs_remotes"})
+    assert result is opts
+    assert result is not good
+
+
+def test_fresh_master_opts_broken_include_returns_stale_opts(tmp_path):
+    """Regression for #71207 review (#6): ``include_config`` silently
+    logs-and-skips a YAML parse error in an included file. When the
+    live gitfs_remotes live exclusively in that include, the silent
+    drop would present as ``gitfs_remotes: []`` to the caller, which
+    downstream gitfs would then use to sweep all existing clones as
+    orphans.
+
+    After a parse error in a watched include file, fresh_master_opts
+    must refuse the reload and return the caller's stale opts.
+    """
+    main = tmp_path / "master"
+    inc_dir = tmp_path / "gitconfig.d"
+    inc_dir.mkdir()
+    include = inc_dir / "zzz-gitconfig.conf"
+    main.write_text(f"include:\n  - {inc_dir}/*.conf\n")
+    include.write_text("gitfs_remotes:\n  - https://example.com/b.git\n")
+
+    opts = {
+        "conf_file": str(main),
+        "default_include": None,
+        "include": [str(inc_dir / "*.conf")],
+    }
+    first = config_refresh.fresh_master_opts(
+        opts, keys={"gitfs_remotes"}, prefixes=("gitfs_",)
+    )
+    assert first["gitfs_remotes"] == ["https://example.com/b.git"]
+
+    time.sleep(1.1)
+    include.write_text("gitfs_remotes:\n  - [unterminated\nbroken: :\n")
+
+    second = config_refresh.fresh_master_opts(
+        opts, keys={"gitfs_remotes"}, prefixes=("gitfs_",)
+    )
+    # Must NOT be the "silently empty" result. We allow the stale first
+    # value to be returned (preferred) OR identity-passthrough of the
+    # caller's opts; both signal the reload refused rather than accepted
+    # a corrupt view.
+    assert second.get("gitfs_remotes") != [], (
+        "broken include produced empty gitfs_remotes; "
+        "downstream gitfs would sweep existing clones as orphans"
+    )
+
+
+def test_fresh_master_opts_requires_keys_or_prefixes(master_with_include):
+    """Regression for #71207 review (#5, API contract): a bare
+    fresh_master_opts(opts) call -- no keys, no prefixes -- is
+    ambiguous (what should we refresh?) and must either reject or
+    passthrough rather than quietly replace the caller's opts. We go
+    with passthrough (returning the caller's opts unchanged) to keep
+    the shape of ``test_fresh_master_opts_passthrough_when_*`` tests.
+    """
+    main, _ = master_with_include
+    opts = _opts_for(main)
+    # No keys, no prefixes -> nothing declared as refreshable.
+    out = config_refresh.fresh_master_opts(opts)
+    assert out is opts

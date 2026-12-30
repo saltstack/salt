@@ -447,39 +447,58 @@ def __virtual__():
         return False
 
 
+_GIT_PILLAR_KEYS = frozenset({"ext_pillar", "git_pillar_provider"})
+_GIT_PILLAR_PREFIXES = ("git_pillar_",)
+
+
+def _live_git_entries(fresh_opts):
+    """Return every ``- git: [...]`` entry's remote list from a fresh opts."""
+    return [
+        entry["git"]
+        for entry in fresh_opts.get("ext_pillar") or []
+        if isinstance(entry, dict) and isinstance(entry.get("git"), list)
+    ]
+
+
 def ext_pillar(minion_id, pillar, *repos):  # pylint: disable=unused-argument
     """
     Checkout the ext_pillar sources and compile the resulting pillar SLS.
 
     Reads the master config from disk via :func:`salt.utils.config_refresh`
     so changes to ``ext_pillar: - git: ...`` land without a master restart.
-    When the refreshed opts carry a different set of ``git`` remotes than
-    what Salt's pillar engine passed as ``*repos`` (the engine iterates the
-    worker's frozen opts), the refreshed remotes win. Workers whose frozen
-    ``ext_pillar`` has no ``git`` entry at all will never reach this
-    function — operators who want live-reload coverage for newly-added
-    ``git_pillar`` entries should ship ``ext_pillar: - git: []`` in their
-    initial master config.
+    On every call:
+
+    * The master config is reloaded (mtime-keyed, cheap).
+    * If the live config has exactly one ``- git:`` entry and the caller's
+      ``*repos`` is empty, the live entry fills ``repos`` -- lets workers
+      started with ``ext_pillar: - git: []`` pick up new remotes.
+    * If the live config has exactly one ``- git:`` entry and the caller's
+      ``*repos`` is non-empty, the live entry still wins. This covers the
+      removal case Brian identified in the saltstack/salt#71207 review:
+      master started with ``- git: [a]``, worker's frozen opts still carry
+      ``(a,)``, operator edits the include to ``- git: []``; the live
+      entry (empty list) must drive compilation so the pillar for ``a``
+      stops being served.
+    * If the live config has multiple ``- git:`` entries, each entry's
+      live-reload is ambiguous from a single ``ext_pillar`` call -- we
+      can't tell which entry the caller's ``*repos`` belong to. In that
+      case we leave ``*repos`` alone (no live-reload for multi-entry
+      configs; multi-entry still requires a master restart to add /
+      remove remotes).
+
+    ``clear_old_remotes`` is run against the **union** of every live
+    ``- git:`` entry's remotes so a per-entry call does not treat a
+    sibling entry's cached clone as an orphan.
     """
     repos = list(repos)
-    # Live-reload: if the caller handed us no remotes (worker started with
-    # ``ext_pillar: - git: []`` as a placeholder slot waiting for live
-    # content) we optionally fill from the master config read freshly off
-    # disk. When ``*repos`` IS non-empty we use the caller's opts and
-    # remotes as-is — callers that patch ``__opts__`` for testing or
-    # supply pillarenv-bound remotes rely on those values flowing
-    # through unchanged, and only one ``git`` entry's live content can
-    # be attributed back to a single empty-slot call anyway. Multi-entry
-    # git_pillar configs keep their existing per-entry semantics.
-    if not repos:
-        fresh_opts = salt.utils.config_refresh.fresh_master_opts(__opts__)
-        live_git_entries = [
-            entry["git"]
-            for entry in fresh_opts.get("ext_pillar") or []
-            if isinstance(entry, dict) and isinstance(entry.get("git"), list)
-        ]
-        if len(live_git_entries) == 1:
-            repos = list(live_git_entries[0])
+    fresh_opts = salt.utils.config_refresh.fresh_master_opts(
+        __opts__, keys=_GIT_PILLAR_KEYS, prefixes=_GIT_PILLAR_PREFIXES
+    )
+    live_entries = _live_git_entries(fresh_opts)
+    if len(live_entries) == 1:
+        # Single-entry live-reload: the live config's remote list wins,
+        # regardless of what the worker's frozen opts handed us.
+        repos = list(live_entries[0])
     opts = copy.deepcopy(__opts__)
     opts["pillar_roots"] = {}
     opts["__git_pillar"] = True
@@ -487,18 +506,25 @@ def ext_pillar(minion_id, pillar, *repos):  # pylint: disable=unused-argument
         opts,
         list(repos),
     )
-    # Sweep orphan clones for remotes that have been removed from the config.
-    # ``GitFS.update()`` does this for gitfs on every ``fileserver.update`` run;
-    # ``git_pillar.ext_pillar`` had no equivalent, so cache dirs for deleted
-    # remotes linger on disk until the master is restarted. Running
-    # ``clear_old_remotes`` here mirrors the gitfs behavior.
-    try:
-        git_pillar.clear_old_remotes()
-    except Exception:  # pylint: disable=broad-except
-        log.warning(
-            "git_pillar: clear_old_remotes failed, orphan clones may persist",
-            exc_info=True,
-        )
+    # Sweep orphan clones for remotes that have been removed from the
+    # config. ``GitFS.update()`` does this for gitfs on every
+    # ``fileserver.update`` run; ``git_pillar.ext_pillar`` had no
+    # equivalent. The sweep must cover ALL live ``- git:`` entries, not
+    # just this call's ``repos`` -- otherwise sibling entries' clones
+    # look like orphans and get deleted every compile (Brian #4).
+    all_live_remotes = []
+    for entry in live_entries:
+        all_live_remotes.extend(entry)
+    sweep_remotes = all_live_remotes or list(repos)
+    if sweep_remotes:
+        try:
+            sweeper = salt.utils.gitfs.GitPillar(opts, sweep_remotes)
+            sweeper.clear_old_remotes()
+        except Exception:  # pylint: disable=broad-except
+            log.warning(
+                "git_pillar: clear_old_remotes failed, orphan clones may persist",
+                exc_info=True,
+            )
     if __opts__.get("__role") == "minion":
         # If masterless, fetch the remotes. We'll need to remove this once
         # we make the minion daemon able to run standalone.
