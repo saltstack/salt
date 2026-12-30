@@ -50,11 +50,11 @@ Master sync is deferred
 Mutations are strictly local: the write lands in the on-disk overlay and
 future ``grains.get`` calls see it immediately (``grains.get`` reads the
 overlay from disk every call). The master's view of resource grains is
-refreshed only on the next explicit ``saltutil.refresh_resources``, the
-scheduled discovery tick, or a RaaS resource batch with
-``discover=True``. This matches how stock ``salt.modules.grains.setval``
-behaves against a plain minion: the master's minion-data cache is picked
-up on a later refresh, not synchronously from the write.
+refreshed only on the next explicit ``saltutil.refresh_resources`` or a
+RaaS resource batch with ``discover=True``. This matches how stock
+``salt.modules.grains.setval`` behaves against a plain minion: the
+master's minion-data cache is picked up on a later refresh, not
+synchronously from the write.
 
 Reserved keys
 -------------
@@ -292,10 +292,10 @@ def setval(key, val, destructive=False):
     ``grains.get`` calls (including ones inside the same state run) see
     it immediately. This function does NOT re-ship resource grains to
     the master -- that happens on the next explicit
-    ``saltutil.refresh_resources`` / scheduled discovery / RaaS batch
-    with ``discover=True``, matching stock minion ``grains.setval``
-    behaviour where the master's data cache only picks a change up
-    on a later refresh, not synchronously from the write.
+    ``saltutil.refresh_resources`` or a RaaS resource batch with
+    ``discover=True``, matching stock minion ``grains.setval`` behaviour
+    where the master's data cache only picks a change up on a later
+    refresh, not synchronously from the write.
 
     The return shape matches :func:`salt.modules.grains.setval` -- the dict
     of keys this call wrote (or removed) is returned, NOT the full merged

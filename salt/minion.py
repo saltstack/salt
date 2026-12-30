@@ -5266,11 +5266,11 @@ class Minion(MinionBase):
                 # and it yields nothing useful because the ID set hasn't
                 # changed. Pillar reads of resource grains use the
                 # minion's own cached resource state. Re-registration
-                # happens only on minion start / reconnect, on an explicit
-                # ``saltutil.refresh_resources`` (which fires the
-                # ``resource_refresh`` event, handled in the background --
-                # see the ``elif tag.startswith("resource_refresh")``
-                # branch of ``handle_event``), or on a scheduled tick.
+                # happens only on minion start / reconnect or on an
+                # explicit ``saltutil.refresh_resources`` -- which fires
+                # the ``resource_refresh`` event, handled in the
+                # background in ``Minion.handle_event``'s
+                # ``elif tag.startswith("resource_refresh")`` branch.
             finally:
                 # See ``_post_master_init`` for why aclose is preferred
                 # over sync destroy on ioloop-owning callers.

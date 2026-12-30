@@ -5387,9 +5387,9 @@ async def test_pillar_refresh_does_not_register_resources():
     lives in ``resource_types`` + per-type discovery, not in pillar.
     Pillar reads of resource grains use the minion's cached state.
 
-    Re-registration continues to fire on minion start / reconnect,
-    on the ``resource_refresh`` event, and on scheduled ticks --
-    just not on pillar refreshes.
+    Re-registration continues to fire on minion start / reconnect
+    and on the ``resource_refresh`` event -- just not on pillar
+    refreshes.
     """
     minion = MagicMock(
         opts={
