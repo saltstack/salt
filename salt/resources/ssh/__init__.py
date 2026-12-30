@@ -318,6 +318,12 @@ def init(opts):
     """
     resource_cfg = opts.get("ssh", {}) if isinstance(opts.get("ssh"), dict) else {}
     hosts = resource_cfg.get("hosts", {}) if isinstance(resource_cfg, dict) else {}
+    # Normalise malformed ``ssh.hosts:`` entries (None, scalar, list) to
+    # an empty dict so ``list(hosts)`` at the end of init never raises.
+    # Mirrors discover()'s guard so init / discover handle bad configs
+    # identically.
+    if not isinstance(hosts, dict):
+        hosts = {}
     __context__[CONTEXT_KEY] = {  # pylint: disable=undefined-variable
         "initialized": True,
         "hosts": hosts,

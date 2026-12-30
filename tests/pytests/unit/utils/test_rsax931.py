@@ -328,6 +328,27 @@ def test_find_libcrypto_unsupported():
         _find_libcrypto()
 
 
+def test_find_libcrypto_linux_without_find_library(tmp_path):
+    """
+    Ensure that _find_libcrypto falls back to the libcrypto bundled next to
+    Python (the onedir layout) when ctypes.util.find_library finds nothing,
+    as on hosts without ldconfig, gcc or ld.
+    """
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir()
+    (lib_dir / "libcrypto.so.3").touch()
+    with patch.object(ctypes.util, "find_library", lambda a: None), patch.object(
+        sys, "platform", "linux"
+    ), patch.object(sys, "prefix", str(tmp_path)), patch.object(
+        salt.utils.platform, "is_darwin", lambda: False
+    ), patch.object(
+        salt.utils.platform, "is_sunos", lambda: False
+    ), patch.object(
+        salt.utils.platform, "is_aix", lambda: False
+    ):
+        assert _find_libcrypto() == str(lib_dir / "libcrypto.so.3")
+
+
 def test_load_libcrypto():
     """
     Test _load_libcrypto generically.

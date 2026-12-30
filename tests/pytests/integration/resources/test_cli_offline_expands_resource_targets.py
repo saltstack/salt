@@ -91,6 +91,9 @@ def offline_cli_stack(request, salt_factories):
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         # Required so ``_resource_ids_from_minion_grains_cache`` can
         # resolve resource ids after the minion process is gone.
         "minion_data_cache": True,

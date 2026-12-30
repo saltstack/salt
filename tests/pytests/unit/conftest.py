@@ -263,6 +263,12 @@ def master_opts(tmp_path):
     opts["publish_signing_algorithm"] = (
         "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
     )
+    # Mirror the minion_opts fixture so the master accepts the SHA-224
+    # pair the minion sends under FIPS. PR #71035 F2 made these opts
+    # explicit on DEFAULT_MASTER_OPTS and M3 enforces strict match, so
+    # under FIPS both sides must declare SHA-224.
+    opts["signing_algorithm"] = "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
+    opts["encryption_algorithm"] = "OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"
     # The unit test suite exercises the async MWorker dispatch path
     # extensively (``await aes_funcs._pillar(...)`` etc.).  The LTS
     # default (``master_async_mworker: False``) shadows those handlers

@@ -1180,6 +1180,9 @@ def salt_syndic_master_factory(
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
     }
     ext_pillar = []
     if salt.utils.platform.is_windows():
@@ -1271,6 +1274,10 @@ def salt_syndic_factory(salt_factories, salt_syndic_master_factory):
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # Match the minion-side algorithms so the master-side strict
+        # sig_algo/enc_algo check (PR #71035 M3) accepts auth under FIPS.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
     }
     minion_overrides = {
         "master": interface,
@@ -1337,6 +1344,9 @@ def salt_master_factory(
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
     }
     ext_pillar = []
     if salt.utils.platform.is_windows():
@@ -1362,6 +1372,7 @@ def salt_master_factory(
             salt_api_account_factory.username: [
                 "@wheel",
                 "@runner",
+                "@events",
                 "test.*",
                 "grains.*",
             ],

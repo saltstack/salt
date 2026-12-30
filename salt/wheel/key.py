@@ -39,8 +39,12 @@ import os
 
 import salt.cache
 import salt.crypt
+import salt.exceptions
 import salt.key
 import salt.utils.crypt
+import salt.utils.files
+import salt.utils.platform
+import salt.utils.verify
 import salt.utils.versions
 from salt.utils.sanitizers import clean
 
@@ -530,6 +534,16 @@ def gen_keys(keydir=None, keyname=None, keysize=None, user=None):
     """
     Generate minion RSA public keypair
     """
+    if keydir is not None:
+        pki_dir = __opts__.get("pki_dir", "")
+        if not salt.utils.verify.clean_path(pki_dir, keydir, subdir=True):
+            raise salt.exceptions.SaltInvocationError(
+                f"keydir '{keydir}' is outside the master pki_dir"
+            )
+    if keyname is not None and os.path.basename(keyname) != keyname:
+        raise salt.exceptions.SaltInvocationError(
+            f"keyname '{keyname}' must not contain path separators"
+        )
     with salt.key.get_key(__opts__) as skey:
         return skey.gen_keys(keydir, keyname, keysize, user)
 
@@ -538,5 +552,11 @@ def gen_signature(priv, pub, signature_path, auto_create=False, keysize=None):
     """
     Generate master public-key-signature
     """
+    if signature_path:
+        pki_dir = __opts__.get("pki_dir", "")
+        if not salt.utils.verify.clean_path(pki_dir, signature_path, subdir=True):
+            raise salt.exceptions.SaltInvocationError(
+                f"signature_path '{signature_path}' is outside the master pki_dir"
+            )
     with salt.key.get_key(__opts__) as skey:
         return skey.gen_keys_signature(priv, pub, signature_path, auto_create, keysize)

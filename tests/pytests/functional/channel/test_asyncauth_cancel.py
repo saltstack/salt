@@ -175,6 +175,11 @@ def cancel_master_opts(auth_pki_dir, free_port):
             "publish_signing_algorithm": (
                 "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
             ),
+            # PR #71035 M3: master sig_algo/enc_algo must match minions.
+            "signing_algorithm": (
+                "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
+            ),
+            "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         }
     )
     (auth_pki_dir / "sock").mkdir(exist_ok=True)

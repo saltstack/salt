@@ -742,13 +742,18 @@ def set_auth_key(
     else:
         auth_line = _format_auth_line(key, enc, comment, options)
         fconfig = _get_config_file(user, config)
+        dpath = os.path.dirname(fconfig)
+        # Refuse to follow symlinks: a local user could point authorized_keys,
+        # or its containing directory, at an arbitrary path and have root
+        # create/chown a file there (LPE).
+        if os.path.islink(fconfig) or os.path.islink(dpath):
+            return "fail"
         # Fail if the key lives under the user's homedir, and the homedir
         # doesn't exist
         udir = uinfo.get("home", "")
         if fconfig.startswith(udir) and not os.path.isdir(udir):
             return "fail"
-        if not os.path.isdir(os.path.dirname(fconfig)):
-            dpath = os.path.dirname(fconfig)
+        if not os.path.isdir(dpath):
             os.makedirs(dpath)
             if not salt.utils.platform.is_windows():
                 if os.geteuid() == 0:
@@ -765,8 +770,19 @@ def set_auth_key(
         else:
             new_file = False
 
+        # Open with O_NOFOLLOW (a no-op, 0, on Windows where it isn't
+        # defined) so that if fconfig was swapped for a symlink between the
+        # islink() check above and this open, the open itself fails closed
+        # (ELOOP) instead of following the race-inserted symlink. Using the
+        # resulting fd for fchown/fchmod below (instead of path-based
+        # chown/chmod) closes the second race window between file creation
+        # and permission-setting.
+        _nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            with salt.utils.files.fopen(fconfig, "ab+") as _fh:
+            fd = os.open(
+                fconfig, os.O_RDWR | os.O_CREAT | os.O_APPEND | _nofollow, 0o600
+            )
+            with salt.utils.files.fopen(fd, "ab+") as _fh:
                 if new_file is False:
                     # Let's make sure we have a new line at the end of the file
                     _fh.seek(0, 2)
@@ -777,15 +793,15 @@ def set_auth_key(
                         if _fh.read(1) != b"\n":
                             _fh.write(b"\n")
                 _fh.write(salt.utils.stringutils.to_bytes(auth_line))
+                if new_file and not salt.utils.platform.is_windows():
+                    if os.geteuid() == 0:
+                        os.fchown(_fh.fileno(), uinfo["uid"], uinfo["gid"])
+                    os.fchmod(_fh.fileno(), 0o600)
         except OSError as exc:
             msg = "Could not write to key file: {0}"
             raise CommandExecutionError(msg.format(exc))
 
         if new_file:
-            if not salt.utils.platform.is_windows():
-                if os.geteuid() == 0:
-                    os.chown(fconfig, uinfo["uid"], uinfo["gid"])
-                os.chmod(fconfig, 0o600)
             # If SELINUX is available run a restorecon on the file
             rcon = salt.utils.path.which("restorecon")
             if rcon:

@@ -65,6 +65,8 @@ base:
   'phase:alpha':
     - match: pillar
     - generic
+  '*':
+    - rendr_condition
 """
     top_file.write(salt.utils.stringutils.to_bytes(s))
     top_file.flush()
@@ -76,9 +78,19 @@ generic:
 """
     )
     generic_file.flush()
+    rendr_condition_file = tempfile.NamedTemporaryFile(dir=str(tmp_path), delete=False)
+    rendr_condition_file.write(
+        b"""
+{%- if pillar.get("phase") == "alpha" %}
+after_ext: True
+{%- endif %}
+"""
+    )
+    rendr_condition_file.flush()
     return {
         "top": {"path": "", "dest": top_file.name},
         "generic": {"path": "", "dest": generic_file.name},
+        "rendr_condition": {"path": "", "dest": rendr_condition_file.name},
     }
 
 
@@ -509,7 +521,7 @@ def test_ext_pillar_first(tmp_path):
     """
     opts = {
         "optimization_order": [0, 1, 2],
-        "renderer": "yaml",
+        "renderer": "yaml_jinja",
         "renderer_blacklist": [],
         "renderer_whitelist": [],
         "state_top": "",
@@ -535,7 +547,14 @@ def test_ext_pillar_first(tmp_path):
     )
     fc_mock = MockFileclient(
         cache_file=sls_files["top"]["dest"],
-        list_states=["top", "ssh", "ssh.minion", "generic", "generic.minion"],
+        list_states=[
+            "top",
+            "ssh",
+            "ssh.minion",
+            "generic",
+            "generic.minion",
+            "rendr_condition",
+        ],
         get_state=sls_files,
     )
     with patch.object(
@@ -550,7 +569,10 @@ def test_ext_pillar_first(tmp_path):
         ),
     ):
         pillar = salt.pillar.Pillar(opts, grains, "mocked-minion", "base")
-        assert pillar.compile_pillar()["generic"]["key1"] == "value1"
+        compiled_pillar = pillar.compile_pillar()
+        assert "_errors" not in compiled_pillar
+        assert compiled_pillar["generic"]["key1"] == "value1"
+        assert compiled_pillar["after_ext"] is True
 
 
 @patch("salt.fileclient.Client.list_states")

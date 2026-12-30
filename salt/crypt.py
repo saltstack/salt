@@ -35,6 +35,7 @@ import salt.utils.crypt
 import salt.utils.decorators
 import salt.utils.event
 import salt.utils.files
+import salt.utils.metrics
 import salt.utils.platform
 import salt.utils.rsax931
 import salt.utils.sdb
@@ -54,9 +55,28 @@ from salt.exceptions import (
 try:
     import cryptography.exceptions
     from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa, x25519
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    try:
+        # cryptography 46+ exposes ML-KEM under
+        # cryptography.hazmat.primitives.asymmetric.mlkem. Older releases
+        # don't ship PQ; the hybrid KEX code paths check HAS_MLKEM.
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+
+        HAS_MLKEM = True
+    except ImportError:
+        HAS_MLKEM = False
+
+    try:
+        # ML-DSA (FIPS 204) sibling of ML-KEM; same cryptography version gate.
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        HAS_MLDSA = True
+    except ImportError:
+        HAS_MLDSA = False
 
     HAS_CRYPTOGRAPHY = True
 except ImportError:
@@ -65,33 +85,302 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
+# RSA padding modes.
 OAEP = "OAEP"
 PKCS1v15 = "PKCS1v15"
+PSS = "PSS"
 
+# Hash identifiers shared across RSA padding + signature algorithms.
 SHA1 = "SHA1"
 SHA224 = "SHA224"
+SHA256 = "SHA256"
+SHA384 = "SHA384"
+SHA512 = "SHA512"
 
+# RSA composite algorithm identifiers (``<padding>-<hash>``).
 OAEP_SHA1 = f"{OAEP}-{SHA1}"
 OAEP_SHA224 = f"{OAEP}-{SHA224}"
+OAEP_SHA256 = f"{OAEP}-{SHA256}"
+OAEP_SHA384 = f"{OAEP}-{SHA384}"
+OAEP_SHA512 = f"{OAEP}-{SHA512}"
 
 PKCS1v15_SHA1 = f"{PKCS1v15}-{SHA1}"
 PKCS1v15_SHA224 = f"{PKCS1v15}-{SHA224}"
+PKCS1v15_SHA256 = f"{PKCS1v15}-{SHA256}"
+PKCS1v15_SHA384 = f"{PKCS1v15}-{SHA384}"
+PKCS1v15_SHA512 = f"{PKCS1v15}-{SHA512}"
+
+PSS_SHA256 = f"{PSS}-{SHA256}"
+PSS_SHA384 = f"{PSS}-{SHA384}"
+PSS_SHA512 = f"{PSS}-{SHA512}"
+
+# Ed25519 is a self-contained (curve + hash) construction; the hash slot is a
+# placeholder so the parser's ``<alg>-<hash>`` split still works.
+ED25519 = "Ed25519"
+ED25519_NONE = f"{ED25519}-NONE"
+
+# ML-DSA (FIPS 204): three NIST security levels. ML-DSA-87 is the CNSA 2.0
+# Category 5 mandated signature. Hash + randomization are baked into the
+# construction, so the ``<alg>-<hash>`` identifier uses a ``-NONE`` sentinel
+# the same way Ed25519 does.
+MLDSA44 = "MLDSA44"
+MLDSA65 = "MLDSA65"
+MLDSA87 = "MLDSA87"
+MLDSA44_NONE = f"{MLDSA44}-NONE"
+MLDSA65_NONE = f"{MLDSA65}-NONE"
+MLDSA87_NONE = f"{MLDSA87}-NONE"
+
+# Ephemeral X25519 key-agreement for AES session-key establishment. The two
+# peers each contribute an ephemeral X25519 pub; the AES key is derived via
+# HKDF over the shared secret + both long-term identity pubs as context.
+# Opt-in via ``encryption_algorithm = "X25519-HKDF-SHA256"``.
+X25519_HKDF_SHA256 = "X25519-HKDF-SHA256"
+
+# Post-quantum hybrid: X25519 ECDH + ML-KEM-768 encapsulation, with both
+# shared secrets concatenated into a single HKDF-SHA256 input. A quantum
+# break of X25519 or of ML-KEM-768 alone is survivable; only a break of
+# both recovers the session key. Opt-in via
+# ``encryption_algorithm = "X25519-MLKEM768-HKDF-SHA256"`` (requires
+# cryptography >= 46 with ML-KEM support).
+X25519_MLKEM768_HKDF_SHA256 = "X25519-MLKEM768-HKDF-SHA256"
+
+# Pure-ML-KEM-768 session establishment: minion generates an ML-KEM-768
+# keypair and sends the public; master encapsulates against it and ships the
+# resulting ciphertext back. HKDF-SHA256 over the shared secret derives the
+# AES-256-GCM session key. This is the FIPS-friendly KEX path -- ML-KEM-768
+# is FIPS 203 approved and included in the salt-shipped FIPS provider (3.5.4+),
+# where plain X25519 is not. Pair with ``key_type=ed25519`` to run a fully
+# post-quantum, FIPS-compatible auth exchange. No forward secrecy against
+# compromise of the minion's long-term identity (there is no ephemeral
+# minion contribution beyond the ML-KEM public); forward secrecy against
+# master-identity compromise is preserved because the shared secret comes
+# from a fresh ML-KEM encapsulation per handshake.
+MLKEM768_HKDF_SHA256 = "MLKEM768-HKDF-SHA256"
+
+# Pure-ML-KEM-1024 session establishment with HKDF-SHA384 derivation. This is
+# the CNSA 2.0-compliant KEX: Category 5 KEM + SHA-384 hashing + AES-256-GCM.
+# Required for US national security systems after 2027-01-01 per NSA guidance.
+# Same wire shape as ``MLKEM768-HKDF-SHA256`` modulo the larger pub/ct sizes.
+MLKEM1024_HKDF_SHA384 = "MLKEM1024-HKDF-SHA384"
+
+# Sizes used for parsing the concatenated ephemeral blobs on the wire.
+_X25519_PUB_LEN = 32
+_MLKEM768_PUB_LEN = 1184
+_MLKEM768_CT_LEN = 1088
+_MLKEM1024_PUB_LEN = 1568
+_MLKEM1024_CT_LEN = 1568
+_AES_GCM_NONCE_LEN = 12
+_AES_GCM_KEY_LEN = 32  # AES-256
+_HKDF_OUTPUT_LEN = _AES_GCM_KEY_LEN
+
+# Exact wire lengths for the KEX ephemeral/ciphertext blobs. Populated
+# after the KEX_ALGORITHMS tuple is defined, below.
+
+# Long-term identity key families that may be written to disk / sent on the
+# wire. ``rsa`` is the 3008.x stable default. ``ed25519`` is opt-in and
+# requires both master and minion be configured for it.
+KEY_TYPE_RSA = "rsa"
+KEY_TYPE_ED25519 = "ed25519"
+KEY_TYPE_MLDSA44 = "mldsa44"
+KEY_TYPE_MLDSA65 = "mldsa65"
+KEY_TYPE_MLDSA87 = "mldsa87"  # CNSA 2.0 required for new NSS after 2027
+VALID_KEY_TYPES = (
+    KEY_TYPE_RSA,
+    KEY_TYPE_ED25519,
+    KEY_TYPE_MLDSA44,
+    KEY_TYPE_MLDSA65,
+    KEY_TYPE_MLDSA87,
+)
+# Lookup table: key_type -> (cryptography class, matching signing_algorithm ID).
+# Used by the config validator and the key-generation dispatcher.
+_MLDSA_KEY_TYPE_MAP = {
+    KEY_TYPE_MLDSA44: ("MLDSA44", MLDSA44_NONE),
+    KEY_TYPE_MLDSA65: ("MLDSA65", MLDSA65_NONE),
+    KEY_TYPE_MLDSA87: ("MLDSA87", MLDSA87_NONE),
+}
+_MLDSA_SIG_ALGS = frozenset({MLDSA44_NONE, MLDSA65_NONE, MLDSA87_NONE})
 
 
 VALID_HASHES = (
     SHA1,
     SHA224,
+    SHA256,
+    SHA384,
+    SHA512,
+    "NONE",  # Ed25519 sentinel; the hash is baked into the signature alg.
 )
 
-VALID_PADDING_FOR_SIGNING = (PKCS1v15,)
+VALID_PADDING_FOR_SIGNING = (PKCS1v15, PSS, ED25519, MLDSA44, MLDSA65, MLDSA87)
 VALID_PADDING_FOR_ENCRYPTION = (OAEP,)
 VALID_ENCRYPTION_ALGORITHMS = (
     OAEP_SHA1,
     OAEP_SHA224,
+    OAEP_SHA256,
+    OAEP_SHA384,
+    OAEP_SHA512,
+    X25519_HKDF_SHA256,
+    X25519_MLKEM768_HKDF_SHA256,
+    MLKEM768_HKDF_SHA256,
+    MLKEM1024_HKDF_SHA384,
 )
+
+# KEX algorithms: encryption_algorithm values that bypass RSA-OAEP session-key
+# wrapping in favor of ephemeral key-agreement + AES-GCM. Checked in the auth
+# state machine to route into the KEX code path.
+KEX_ALGORITHMS = (
+    X25519_HKDF_SHA256,
+    X25519_MLKEM768_HKDF_SHA256,
+    MLKEM768_HKDF_SHA256,
+    MLKEM1024_HKDF_SHA384,
+)
+
+# Subset of KEX_ALGORITHMS that depend on ML-KEM at any security level.
+# Used by the config validator's availability probe.
+KEX_ALGORITHMS_REQUIRING_MLKEM = (
+    X25519_MLKEM768_HKDF_SHA256,
+    MLKEM768_HKDF_SHA256,
+    MLKEM1024_HKDF_SHA384,
+)
+
+# Bulk (post-auth) symmetric cipher identifiers used by ``Crypticle``. The
+# legacy identifier matches the pre-PR behavior bytewise (AES-192-CBC +
+# HMAC-SHA256 integrity) and is the 3008.x default. ``AES256_GCM_SHA384`` is
+# the opt-in CNSA 2.0-compliant variant: AES-256-GCM AEAD, no separate HMAC,
+# HKDF uses SHA-384 wherever the cipher selector appears in a derivation.
+AES192_CBC_HMAC_SHA256 = "aes-192-cbc-hmac-sha256"
+AES256_GCM_SHA384 = "aes-256-gcm-sha384"
+VALID_SYMMETRIC_ALGORITHMS = (AES192_CBC_HMAC_SHA256, AES256_GCM_SHA384)
+
+# CNSA 2.0 compliant combinations. Operators building systems under NSA's
+# CNSA 2.0 guidance (mandatory for new NSS acquisitions after 2027-01-01)
+# must pick from these: Category-5 PQ primitives + SHA-384 + AES-256.
+CNSA2_ENCRYPTION_ALGORITHMS = (MLKEM1024_HKDF_SHA384,)
+CNSA2_SIGNING_ALGORITHMS = (MLDSA87_NONE,)
+CNSA2_KEY_TYPES = (KEY_TYPE_MLDSA87,)
+CNSA2_SYMMETRIC_ALGORITHMS = (AES256_GCM_SHA384,)
+
+# KEX algorithms whose session-establishment path touches X25519. Standalone
+# X25519 is not FIPS-approved (NIST policy); the FIPS-approved
+# ``X25519MLKEM768`` hybrid is a single native OpenSSL primitive, not the
+# python-side composition of X25519 + ML-KEM used by
+# ``X25519-MLKEM768-HKDF-SHA256``, so that algorithm is also blocked when the
+# linked OpenSSL only exposes X25519 via a FIPS-restricted provider. The pure
+# ``MLKEM768-HKDF-SHA256`` variant is not in this set and remains FIPS-usable.
+KEX_ALGORITHMS_REQUIRING_X25519 = (
+    X25519_HKDF_SHA256,
+    X25519_MLKEM768_HKDF_SHA256,
+)
+
+# Minion -> master wire ephemeral lengths, per-algorithm. ``master_reply``
+# master_ephemeral lengths use the same table on the mlkem-pure paths; the
+# hybrid path returns ``master_pub_x_bytes + ct_k`` so it's tabled
+# separately via ``_EXPECTED_MASTER_EPHEMERAL_LEN``.
+_EXPECTED_MINION_EPHEMERAL_LEN = {
+    X25519_HKDF_SHA256: _X25519_PUB_LEN,
+    X25519_MLKEM768_HKDF_SHA256: _X25519_PUB_LEN + _MLKEM768_PUB_LEN,
+    MLKEM768_HKDF_SHA256: _MLKEM768_PUB_LEN,
+    MLKEM1024_HKDF_SHA384: _MLKEM1024_PUB_LEN,
+}
+_EXPECTED_MASTER_EPHEMERAL_LEN = {
+    X25519_HKDF_SHA256: _X25519_PUB_LEN,
+    X25519_MLKEM768_HKDF_SHA256: _X25519_PUB_LEN + _MLKEM768_CT_LEN,
+    MLKEM768_HKDF_SHA256: _MLKEM768_CT_LEN,
+    MLKEM1024_HKDF_SHA384: _MLKEM1024_CT_LEN,
+}
+
+
+def x25519_available():
+    """
+    Probe whether the underlying OpenSSL exposes X25519 at runtime.
+
+    Standalone X25519 is not FIPS-approved, so this returns False when the
+    linked OpenSSL only exposes X25519 via a FIPS-restricted provider. The
+    probe side-steps the "is fips_mode set?" question entirely: the only
+    thing that matters is whether the configured KEX primitive actually
+    works on this host.
+    """
+    try:
+        x25519.X25519PrivateKey.generate()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
+def mlkem768_available():
+    """
+    Probe whether ML-KEM-768 can be generated at runtime.
+
+    ML-KEM-768 is FIPS 203 approved and shipped in salt's packaged OpenSSL
+    FIPS provider (3.5.4+). The import-time ``HAS_MLKEM`` flag only tells us
+    the cryptography package exposes the module; this additional runtime
+    probe catches builds where the module is present but the underlying
+    OpenSSL doesn't actually support it (e.g. legacy 3.0 FIPS modules that
+    predate the PQ KEM validation).
+    """
+    if not HAS_MLKEM:
+        return False
+    try:
+        mlkem.MLKEM768PrivateKey.generate()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
+def mlkem1024_available():
+    """Mirror of :func:`mlkem768_available` for the Category-5 KEM."""
+    if not HAS_MLKEM:
+        return False
+    try:
+        mlkem.MLKEM1024PrivateKey.generate()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
+def mldsa_available(level=87):
+    """
+    Probe whether ML-DSA at the given security level is runtime-available.
+
+    :param level: 44, 65, or 87. ML-DSA-87 is CNSA 2.0 Category 5.
+    """
+    if not HAS_MLDSA:
+        return False
+    cls_name = f"MLDSA{level}PrivateKey"
+    cls = getattr(mldsa, cls_name, None)
+    if cls is None:
+        return False
+    try:
+        cls.generate()
+        return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+
+
 VALID_SIGNING_ALGORITHMS = (
     PKCS1v15_SHA1,
     PKCS1v15_SHA224,
+    PKCS1v15_SHA256,
+    PKCS1v15_SHA384,
+    PKCS1v15_SHA512,
+    PSS_SHA256,
+    PSS_SHA384,
+    PSS_SHA512,
+    ED25519_NONE,
+    MLDSA44_NONE,
+    MLDSA65_NONE,
+    MLDSA87_NONE,
+)
+
+# Algorithms explicitly forbidden under FIPS mode. Enumerated by name so
+# the check is a cheap set-membership test and cannot be accidentally
+# broadened/narrowed by a substring match. Anything accepting SHA-1 is
+# forbidden; the remaining SHA-2 / Ed25519 / ML-DSA algorithms are all
+# FIPS-permitted (ML-DSA under FIPS 204, Ed25519 under FIPS 186-5).
+FIPS_FORBIDDEN_ALGORITHMS = frozenset(
+    {
+        OAEP_SHA1,
+        PKCS1v15_SHA1,
+    }
 )
 
 
@@ -199,26 +488,61 @@ def _write_public(keydir, keyname, key):
         f.write(pem)
 
 
-def gen_keys(keysize, passphrase=None, e=65537):
+def _generate_private_key(key_type, keysize, e=65537):
     """
-    Generate a RSA public keypair for use with salt
+    Produce a cryptography-library private key of the requested family.
 
-    :param int keysize: The number of bits in the key
-    :param str passphrase: The passphrase which should be used to encrypt the private key
+    ``keysize`` / ``e`` are ignored for every non-RSA key type. RSA stays
+    the default so the legacy ``gen_keys(keysize, ...)`` positional
+    signature keeps working.
+    """
+    if key_type == KEY_TYPE_RSA:
+        return rsa.generate_private_key(e, keysize)
+    if key_type == KEY_TYPE_ED25519:
+        return ed25519.Ed25519PrivateKey.generate()
+    if key_type in _MLDSA_KEY_TYPE_MAP:
+        if not HAS_MLDSA:
+            raise UnsupportedAlgorithm(
+                f"key_type={key_type} requires cryptography>=46 with ML-DSA " "support"
+            )
+        cls_name, _ = _MLDSA_KEY_TYPE_MAP[key_type]
+        cls = getattr(mldsa, f"{cls_name}PrivateKey")
+        return cls.generate()
+    raise UnsupportedAlgorithm(f"Unsupported key_type: {key_type}")
+
+
+def gen_keys(keysize, passphrase=None, e=65537, key_type=KEY_TYPE_RSA):
+    """
+    Generate a long-term identity keypair for use with salt.
+
+    :param int keysize: Number of RSA bits (ignored for Ed25519)
+    :param str passphrase: Private-key encryption passphrase
+    :param int e: RSA public exponent (ignored for Ed25519)
+    :param str key_type: Key family -- "rsa" (default, 3008.x stable) or
+        "ed25519" (opt-in). Must match on master and minion.
 
     :rtype: tuple(str, str)
-    :return: Private and public key strings as tuple
+    :return: Private and public key PEM strings.
     """
-    gen = rsa.generate_private_key(e, keysize)
+    if key_type not in VALID_KEY_TYPES:
+        raise UnsupportedAlgorithm(f"Unsupported key_type: {key_type}")
+    gen = _generate_private_key(key_type, keysize, e)
 
+    # TraditionalOpenSSL PEM is RSA-specific. Ed25519 and ML-DSA both
+    # serialize as PKCS8. Default to PKCS8 for any non-RSA key_type.
+    non_traditional = key_type != KEY_TYPE_RSA
     if passphrase:
         enc = serialization.BestAvailableEncryption(passphrase.encode())
         _format = serialization.PrivateFormat.TraditionalOpenSSL
-        if fips_enabled():
+        if fips_enabled() or non_traditional:
             _format = serialization.PrivateFormat.PKCS8
     else:
         enc = serialization.NoEncryption()
-        _format = serialization.PrivateFormat.TraditionalOpenSSL
+        _format = (
+            serialization.PrivateFormat.PKCS8
+            if non_traditional
+            else serialization.PrivateFormat.TraditionalOpenSSL
+        )
     priv_pem = gen.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=_format,
@@ -237,7 +561,9 @@ def gen_keys(keysize, passphrase=None, e=65537):
     )
 
 
-def write_keys(keydir, keyname, keysize, user=None, passphrase=None, e=65537):
+def write_keys(
+    keydir, keyname, keysize, user=None, passphrase=None, e=65537, key_type=KEY_TYPE_RSA
+):
     """
     Generate and write a RSA public keypair for use with salt
 
@@ -254,7 +580,9 @@ def write_keys(keydir, keyname, keysize, user=None, passphrase=None, e=65537):
     priv = f"{base}.pem"
     pub = f"{base}.pub"
 
-    gen = rsa.generate_private_key(e, keysize)
+    if key_type not in VALID_KEY_TYPES:
+        raise UnsupportedAlgorithm(f"Unsupported key_type: {key_type}")
+    gen = _generate_private_key(key_type, keysize, e)
 
     if os.path.isfile(priv):
         # Between first checking and the generation another process has made
@@ -303,12 +631,23 @@ class BaseKey:
         _pad, _hash = algorithm.split("-", 1)
         if _pad not in VALID_PADDING_FOR_SIGNING:
             raise UnsupportedAlgorithm(f"Invalid padding algorithm: {_pad}")
+        # Ed25519 and ML-DSA are self-contained constructions with no padding
+        # mode; the padding "slot" is a placeholder so the uniform
+        # ``<alg>-<hash>`` identifier format survives dispatch. Callers must
+        # gate on the padding token before building a padding instance.
+        if _pad == ED25519 or _pad in (MLDSA44, MLDSA65, MLDSA87):
+            return None
         return getattr(padding, _pad)
 
     @staticmethod
     def parse_padding_for_encryption(algorithm):
         if algorithm not in VALID_ENCRYPTION_ALGORITHMS:
             raise UnsupportedAlgorithm(f"Invalid encryption algorithm: {algorithm}")
+        # X25519 is key-agreement, not an encryption padding. Callers must
+        # route X25519_HKDF_SHA256 to ``derive_session_key`` before reaching
+        # the padding-dispatch helpers.
+        if algorithm == X25519_HKDF_SHA256:
+            return None
         _pad, _hash = algorithm.split("-", 1)
         if _pad not in VALID_PADDING_FOR_ENCRYPTION:
             raise UnsupportedAlgorithm(f"Invalid padding algorithm: {_pad}")
@@ -320,7 +659,9 @@ class BaseKey:
             raise UnsupportedAlgorithm(f"Invalid encryption algorithm: {algorithm}")
         _pad, _hash = algorithm.split("-", 1)
         if _hash not in VALID_HASHES:
-            raise Exception("Invalid hashing algorithm")
+            raise UnsupportedAlgorithm(f"Invalid hashing algorithm: {_hash}")
+        if _hash == "NONE":
+            return None
         return getattr(hashes, _hash)
 
     @staticmethod
@@ -329,10 +670,35 @@ class BaseKey:
         # reject SHA1-based RSA OAEP/PKCS1v15 at the library layer the way
         # older versions did. Enforce FIPS policy at salt's boundary so the
         # FIPS-mode contract is honored regardless of the upstream stack.
-        if SHA1 in algorithm and fips_enabled():
+        # Uses an explicit set rather than a substring match so a future
+        # algorithm name containing ``-SHA1`` as a literal substring
+        # (e.g. ``MYALGO-SHA10``) cannot be mis-classified either way.
+        if algorithm in FIPS_FORBIDDEN_ALGORITHMS and fips_enabled():
             raise UnsupportedAlgorithm(
-                f"Algorithm {algorithm} uses SHA1 which is not allowed in FIPS mode"
+                f"Algorithm {algorithm} is not allowed in FIPS mode"
             )
+
+    @staticmethod
+    def _build_signing_padding(algorithm):
+        """
+        Return a built ``padding`` instance for the given signing algorithm, or
+        ``None`` for Ed25519 (which bypasses padding).
+
+        PSS requires an ``mgf`` + ``salt_length``; PKCS1v15 takes no args. Keep
+        the construction co-located so the sign/verify call sites stay small.
+        """
+        _pad, _hash = algorithm.split("-", 1)
+        if _pad == ED25519:
+            return None
+        if _pad == PKCS1v15:
+            return padding.PKCS1v15()
+        if _pad == PSS:
+            _hash_cls = getattr(hashes, _hash)
+            return padding.PSS(
+                mgf=padding.MGF1(_hash_cls()),
+                salt_length=padding.PSS.MAX_LENGTH,
+            )
+        raise UnsupportedAlgorithm(f"Unknown signing padding: {_pad}")
 
 
 class PrivateKey(BaseKey):
@@ -344,18 +710,44 @@ class PrivateKey(BaseKey):
             password = None
         try:
             self.key = serialization.load_pem_private_key(key_bytes, password=password)
-        except ValueError:
-            raise InvalidKeyError("Encountered bad RSA private key")
-        except cryptography.exceptions.UnsupportedAlgorithm:
-            raise InvalidKeyError("Unsupported key algorithm")
-        # Lazy cache of the libcrypto-backed X9.31 signer.  ``self.key`` is
-        # immutable after __init__ so the derived signer can be reused for the
-        # lifetime of this instance.  When PrivateKey instances are reused via
-        # the get_rsa_key path-level cache this eliminates repeated PEM
-        # serialization + libcrypto BIO/RSA allocation on every encrypt().
+        except ValueError as exc:
+            raise InvalidKeyError("Encountered bad private key") from exc
+        except cryptography.exceptions.UnsupportedAlgorithm as exc:
+            raise InvalidKeyError("Unsupported key algorithm") from exc
+        # Lazy cache of the libcrypto-backed X9.31 signer. Only materialized
+        # for RSA keys -- Ed25519 goes through cryptography's native sign()
+        # and has no X9.31 analog.
         self._signer = None
 
+    @property
+    def key_type(self):
+        if isinstance(self.key, rsa.RSAPrivateKey):
+            return KEY_TYPE_RSA
+        if isinstance(self.key, ed25519.Ed25519PrivateKey):
+            return KEY_TYPE_ED25519
+        if isinstance(self.key, x25519.X25519PrivateKey):
+            return "x25519"  # ephemeral only -- not a long-term identity type
+        if HAS_MLDSA:
+            for level, kt in (
+                (44, KEY_TYPE_MLDSA44),
+                (65, KEY_TYPE_MLDSA65),
+                (87, KEY_TYPE_MLDSA87),
+            ):
+                cls = getattr(mldsa, f"MLDSA{level}PrivateKey", None)
+                if cls is not None and isinstance(self.key, cls):
+                    return kt
+        raise InvalidKeyError(f"Unsupported private key class: {type(self.key)}")
+
     def encrypt(self, data):
+        # ``encrypt`` on PrivateKey is Salt's legacy libcrypto-backed X9.31
+        # "sign as encrypt" primitive, used for the auth-reply digest signature
+        # path. Ed25519 does not have an equivalent; callers that need to sign
+        # under an Ed25519 identity must use ``sign(data, ED25519_NONE)``.
+        if self.key_type != KEY_TYPE_RSA:
+            raise UnsupportedAlgorithm(
+                "PrivateKey.encrypt (X9.31 sign) requires an RSA key; "
+                f"got key_type={self.key_type}. Use sign() for non-RSA keys."
+            )
         if self._signer is None:
             pem = self.key.private_bytes(
                 encoding=serialization.Encoding.PEM,
@@ -366,20 +758,55 @@ class PrivateKey(BaseKey):
         return self._signer.sign(data)
 
     def sign(self, data, algorithm=PKCS1v15_SHA1):
-        _padding = self.parse_padding_for_signing(algorithm)
-        _hash = self.parse_hash(algorithm)
+        if algorithm not in VALID_SIGNING_ALGORITHMS:
+            raise UnsupportedAlgorithm(f"Invalid signing algorithm: {algorithm}")
         self._enforce_fips(algorithm)
+        bdata = salt.utils.stringutils.to_bytes(data)
         try:
-            return self.key.sign(
-                salt.utils.stringutils.to_bytes(data), _padding(), _hash()
-            )
-        except cryptography.exceptions.UnsupportedAlgorithm:
-            raise UnsupportedAlgorithm(f"Unsupported algorithm: {algorithm}")
+            if algorithm == ED25519_NONE:
+                if self.key_type != KEY_TYPE_ED25519:
+                    raise UnsupportedAlgorithm(
+                        f"Signing with {algorithm} requires an Ed25519 key"
+                    )
+                return self.key.sign(bdata)
+            if algorithm in _MLDSA_SIG_ALGS:
+                expected_kt = {
+                    MLDSA44_NONE: KEY_TYPE_MLDSA44,
+                    MLDSA65_NONE: KEY_TYPE_MLDSA65,
+                    MLDSA87_NONE: KEY_TYPE_MLDSA87,
+                }[algorithm]
+                if self.key_type != expected_kt:
+                    raise UnsupportedAlgorithm(
+                        f"Signing with {algorithm} requires a {expected_kt} key"
+                    )
+                return self.key.sign(bdata)
+            # RSA path (PKCS1v15 or PSS).
+            if self.key_type != KEY_TYPE_RSA:
+                raise UnsupportedAlgorithm(
+                    f"Signing with {algorithm} requires an RSA key"
+                )
+            _pad = self._build_signing_padding(algorithm)
+            _hash = self.parse_hash(algorithm)
+            return self.key.sign(bdata, _pad, _hash())
+        except cryptography.exceptions.UnsupportedAlgorithm as exc:
+            raise UnsupportedAlgorithm(f"Unsupported algorithm: {algorithm}") from exc
 
     def decrypt(self, data, algorithm=OAEP_SHA1):
+        if algorithm not in VALID_ENCRYPTION_ALGORITHMS:
+            raise UnsupportedAlgorithm(f"Invalid encryption algorithm: {algorithm}")
+        self._enforce_fips(algorithm)
+        if algorithm == X25519_HKDF_SHA256:
+            # X25519 session-key delivery is key-agreement; it never goes
+            # through PrivateKey.decrypt. Callers must use derive_session_key.
+            raise UnsupportedAlgorithm(
+                "X25519-HKDF-SHA256 uses derive_session_key, not decrypt"
+            )
+        if self.key_type != KEY_TYPE_RSA:
+            raise UnsupportedAlgorithm(
+                f"Decryption with {algorithm} requires an RSA key"
+            )
         _padding = self.parse_padding_for_encryption(algorithm)
         _hash = self.parse_hash(algorithm)
-        self._enforce_fips(algorithm)
         try:
             return self.key.decrypt(
                 data,
@@ -422,21 +849,46 @@ class PublicKey(BaseKey):
         log.debug("Loading public key")
         try:
             self.key = serialization.load_pem_public_key(key_bytes)
-        except ValueError:
-            raise InvalidKeyError("Encountered bad RSA public key")
+        except ValueError as exc:
+            raise InvalidKeyError("Encountered bad public key") from exc
         except cryptography.exceptions.UnsupportedAlgorithm:
             raise InvalidKeyError("Unsupported key algorithm")
-        # Lazy cache of the libcrypto-backed X9.31 verifier.  ``self.key`` is
-        # immutable after __init__ so the derived verifier can be reused for
-        # the lifetime of this instance.  When PublicKey instances are reused
-        # via the from_file() path-level cache this eliminates repeated PEM
-        # serialization + libcrypto BIO/RSA allocation on every decrypt().
+        # Lazy cache of the libcrypto-backed X9.31 verifier (RSA only).
         self._verifier = None
 
+    @property
+    def key_type(self):
+        if isinstance(self.key, rsa.RSAPublicKey):
+            return KEY_TYPE_RSA
+        if isinstance(self.key, ed25519.Ed25519PublicKey):
+            return KEY_TYPE_ED25519
+        if isinstance(self.key, x25519.X25519PublicKey):
+            return "x25519"
+        if HAS_MLDSA:
+            for level, kt in (
+                (44, KEY_TYPE_MLDSA44),
+                (65, KEY_TYPE_MLDSA65),
+                (87, KEY_TYPE_MLDSA87),
+            ):
+                cls = getattr(mldsa, f"MLDSA{level}PublicKey", None)
+                if cls is not None and isinstance(self.key, cls):
+                    return kt
+        raise InvalidKeyError(f"Unsupported public key class: {type(self.key)}")
+
     def encrypt(self, data, algorithm=OAEP_SHA1):
+        if algorithm not in VALID_ENCRYPTION_ALGORITHMS:
+            raise UnsupportedAlgorithm(f"Invalid encryption algorithm: {algorithm}")
+        self._enforce_fips(algorithm)
+        if algorithm == X25519_HKDF_SHA256:
+            raise UnsupportedAlgorithm(
+                "X25519-HKDF-SHA256 uses derive_session_key, not encrypt"
+            )
+        if self.key_type != KEY_TYPE_RSA:
+            raise UnsupportedAlgorithm(
+                f"Encryption with {algorithm} requires an RSA key"
+            )
         _padding = self.parse_padding_for_encryption(algorithm)
         _hash = self.parse_hash(algorithm)
-        self._enforce_fips(algorithm)
         if isinstance(data, bytes):
             bdata = data
         else:
@@ -454,20 +906,37 @@ class PublicKey(BaseKey):
             raise UnsupportedAlgorithm(f"Unsupported algorithm: {algorithm}")
 
     def _verify(self, data, signature, algorithm):
-        _padding = self.parse_padding_for_signing(algorithm)
-        _hash = self.parse_hash(algorithm)
-        if SHA1 in algorithm and fips_enabled():
-            # Verification with a SHA1-based algorithm is not allowed in FIPS
-            # mode. Return False rather than raise -- matches cryptography's
-            # historical "silent False" contract for unsupported algorithms.
+        if algorithm not in VALID_SIGNING_ALGORITHMS:
             return False
+        if algorithm in FIPS_FORBIDDEN_ALGORITHMS and fips_enabled():
+            # FIPS-forbidden algorithms must not verify. Return False (not
+            # raise) to match cryptography's historical "silent False"
+            # contract for unsupported algorithms. Uses the explicit set
+            # (see FIPS_FORBIDDEN_ALGORITHMS) rather than a substring match.
+            return False
+        bsig = salt.utils.stringutils.to_bytes(signature)
+        bdata = salt.utils.stringutils.to_bytes(data)
         try:
-            self.key.verify(
-                salt.utils.stringutils.to_bytes(signature),
-                salt.utils.stringutils.to_bytes(data),
-                _padding(),
-                _hash(),
-            )
+            if algorithm == ED25519_NONE:
+                if self.key_type != KEY_TYPE_ED25519:
+                    return False
+                self.key.verify(bsig, bdata)
+                return True
+            if algorithm in _MLDSA_SIG_ALGS:
+                expected_kt = {
+                    MLDSA44_NONE: KEY_TYPE_MLDSA44,
+                    MLDSA65_NONE: KEY_TYPE_MLDSA65,
+                    MLDSA87_NONE: KEY_TYPE_MLDSA87,
+                }[algorithm]
+                if self.key_type != expected_kt:
+                    return False
+                self.key.verify(bsig, bdata)
+                return True
+            if self.key_type != KEY_TYPE_RSA:
+                return False
+            _pad = self._build_signing_padding(algorithm)
+            _hash = self.parse_hash(algorithm)
+            self.key.verify(bsig, bdata, _pad, _hash())
         except cryptography.exceptions.InvalidSignature:
             return False
         except cryptography.exceptions.UnsupportedAlgorithm:
@@ -635,6 +1104,646 @@ def verify_signature(pubkey_path, message, signature, algorithm=PKCS1v15_SHA1):
     return PublicKey.from_file(pubkey_path).verify(message, signature, algorithm)
 
 
+# ---------------------------------------------------------------------------
+# Ephemeral key-exchange (KEX) for AES session-key establishment.
+#
+# Replaces direct RSA-OAEP wrapping of the AES session key with an
+# authenticated ephemeral key-agreement. Both peers contribute an ephemeral
+# keypair; the shared secret feeds HKDF-SHA256 to derive the AES-256-GCM
+# session key. The master's ephemeral public is signed under the long-term
+# identity key so an on-path attacker cannot MITM. For hybrid X25519 +
+# ML-KEM-768 the two shared secrets are concatenated before HKDF.
+#
+# Exchange shape (fields merged into the existing auth payload):
+#   minion ->  pub, minion_ephemeral, minion_ephemeral_sig, nonce, id, ...
+#   master ->  master_ephemeral, master_ephemeral_sig, aes_wrap, session_wrap
+#
+# Context binding (fed into HKDF "info" and the AEAD "aad"):
+#   b"salt-auth {alg} v1" || minion_id || nonce
+#     || sha256(master_long_term_pub) || sha256(minion_long_term_pub)
+#     || sha256(mlkem_ciphertext)        # hybrid only
+# Prevents unknown-key-share (UKS) and cross-session replay.
+# ---------------------------------------------------------------------------
+
+
+def _aes_gcm_wrap(key, plaintext, associated_data=b""):
+    """Return ``nonce || ciphertext || tag`` with a fresh 12-byte nonce."""
+    nonce = os.urandom(_AES_GCM_NONCE_LEN)
+    ct = AESGCM(key).encrypt(nonce, plaintext, associated_data or None)
+    return nonce + ct
+
+
+def _aes_gcm_unwrap(key, blob, associated_data=b""):
+    """Inverse of :func:`_aes_gcm_wrap`. Raises ``InvalidTag`` on failure."""
+    nonce = blob[:_AES_GCM_NONCE_LEN]
+    ct = blob[_AES_GCM_NONCE_LEN:]
+    return AESGCM(key).decrypt(nonce, ct, associated_data or None)
+
+
+def _kex_hash(algorithm):
+    """
+    Return the HKDF + context-binding hash class for a KEX algorithm.
+
+    CNSA 2.0 (MLKEM1024-HKDF-SHA384) mandates SHA-384 throughout the
+    derivation; every other KEX variant uses SHA-256.
+    """
+    if algorithm == MLKEM1024_HKDF_SHA384:
+        return hashes.SHA384
+    return hashes.SHA256
+
+
+def _kex_hkdf_info(
+    algorithm,
+    minion_id,
+    nonce,
+    master_pub_bytes,
+    minion_pub_bytes,
+    hybrid_ct_hash=b"",
+):
+    """HKDF ``info`` bytes binding the derived key to identities + exchange.
+
+    Uses the algorithm's ``_kex_hash`` (SHA-384 for CNSA 2.0, SHA-256
+    otherwise) for the per-pub context digest so the CNSA 2.0 variant has
+    no SHA-256 anywhere in its derivation path.
+    """
+    hash_cls = _kex_hash(algorithm)
+    # hashlib's class names match cryptography's (sha256 / sha384) so we can
+    # dispatch by name_lower without maintaining a second lookup table.
+    hashlib_fn = getattr(hashlib, hash_cls.name.lower())
+    parts = [
+        f"salt-auth {algorithm} v1".encode(),
+        salt.utils.stringutils.to_bytes(minion_id),
+        salt.utils.stringutils.to_bytes(nonce),
+        hashlib_fn(master_pub_bytes).digest(),
+        hashlib_fn(minion_pub_bytes).digest(),
+    ]
+    if hybrid_ct_hash:
+        parts.append(hybrid_ct_hash)
+    return b"||".join(parts)
+
+
+def _kex_transcript(algorithm, minion_id, nonce, ephemeral_bytes, hybrid_ct=b""):
+    """
+    Signed-over bytes: KEX algorithm identifier + ephemeral material
+    bound to minion_id + nonce. The algorithm label is the first element
+    so a signature produced under one KEX cannot be reinterpreted under
+    another (defense against future algorithm additions sharing wire
+    lengths with an existing one).
+    """
+    parts = [
+        salt.utils.stringutils.to_bytes(algorithm),
+        salt.utils.stringutils.to_bytes(minion_id),
+        salt.utils.stringutils.to_bytes(nonce),
+        ephemeral_bytes,
+    ]
+    if hybrid_ct:
+        parts.append(hybrid_ct)
+    return b"||".join(parts)
+
+
+def generate_ephemeral_x25519():
+    """
+    Produce a fresh X25519 keypair for one-shot session-key establishment.
+
+    Returns ``(private_key, public_bytes)`` where ``public_bytes`` is the
+    32-byte raw-encoded public key suitable for transport in an auth payload.
+    """
+    priv = x25519.X25519PrivateKey.generate()
+    pub_bytes = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return priv, pub_bytes
+
+
+def derive_x25519_session_key(
+    local_priv, peer_pub_bytes, context_bytes, length=_HKDF_OUTPUT_LEN
+):
+    """
+    Return an AES key derived from an X25519 shared secret via HKDF-SHA256.
+
+    Low-level primitive for tests and bespoke callers. Production call sites
+    should use :func:`kex_minion_generate` + :func:`kex_minion_consume` and
+    :func:`kex_master_reply` which handle context binding, transcript
+    signing, and AEAD wrap.
+    """
+    if not isinstance(local_priv, x25519.X25519PrivateKey):
+        raise UnsupportedAlgorithm(
+            "derive_x25519_session_key requires an X25519 private key"
+        )
+    peer_pub = x25519.X25519PublicKey.from_public_bytes(peer_pub_bytes)
+    shared = local_priv.exchange(peer_pub)
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=length,
+        salt=None,
+        info=b"salt-auth X25519-HKDF-SHA256 v1\x00" + context_bytes,
+    ).derive(shared)
+
+
+def kex_minion_generate(encryption_algorithm):
+    """
+    Minion-side KEX initiation.
+
+    Generates the minion's ephemeral material for the selected KEX algorithm
+    and returns a handle the minion retains until the master's reply arrives.
+
+    :param encryption_algorithm: One of :data:`KEX_ALGORITHMS`.
+    :return: dict with ``x25519_priv`` (or ``None``), ``mlkem_priv`` (or
+        ``None``), and ``minion_ephemeral`` (wire bytes for the payload).
+    """
+    if encryption_algorithm not in KEX_ALGORITHMS:
+        raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
+    priv_x = None
+    priv_k = None
+    if encryption_algorithm == MLKEM768_HKDF_SHA256:
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                "MLKEM768-HKDF-SHA256 requires cryptography>=46 with ML-KEM support"
+            )
+        priv_k = mlkem.MLKEM768PrivateKey.generate()
+        ephemeral_bytes = priv_k.public_key().public_bytes_raw()
+    elif encryption_algorithm == MLKEM1024_HKDF_SHA384:
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                "MLKEM1024-HKDF-SHA384 requires cryptography>=46 with ML-KEM support"
+            )
+        priv_k = mlkem.MLKEM1024PrivateKey.generate()
+        ephemeral_bytes = priv_k.public_key().public_bytes_raw()
+    else:
+        # Algorithms that still include an X25519 component.
+        priv_x, pub_x = generate_ephemeral_x25519()
+        if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+            if not HAS_MLKEM:
+                raise UnsupportedAlgorithm(
+                    "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
+                    "with ML-KEM support"
+                )
+            priv_k = mlkem.MLKEM768PrivateKey.generate()
+            pub_k = priv_k.public_key().public_bytes_raw()
+            ephemeral_bytes = pub_x + pub_k
+        else:
+            ephemeral_bytes = pub_x
+    return {
+        "x25519_priv": priv_x,
+        "mlkem_priv": priv_k,
+        "minion_ephemeral": ephemeral_bytes,
+    }
+
+
+def kex_sign_ephemeral(
+    identity_key,
+    signing_algorithm,
+    encryption_algorithm,
+    ephemeral_bytes,
+    minion_id,
+    nonce,
+    hybrid_ct=b"",
+    aes_wrap_hash=b"",
+    session_wrap_hash=b"",
+):
+    """
+    Sign the KEX transcript under a long-term identity key.
+
+    - Minion signs its own ephemeral to prove long-term-key possession.
+    - Master signs its ephemeral + the AES-wrapped blob hashes so the minion
+      verifies integrity before touching the derived key material.
+
+    ``encryption_algorithm`` (the KEX algorithm identifier) is included
+    as the first transcript element so the signature covers it directly
+    rather than only via HKDF info.
+    """
+    transcript = _kex_transcript(
+        encryption_algorithm, minion_id, nonce, ephemeral_bytes, hybrid_ct
+    )
+    if aes_wrap_hash or session_wrap_hash:
+        transcript += b"||" + aes_wrap_hash + b"||" + session_wrap_hash
+    return identity_key.sign(transcript, algorithm=signing_algorithm)
+
+
+def kex_verify_ephemeral(
+    identity_pub,
+    signing_algorithm,
+    encryption_algorithm,
+    ephemeral_bytes,
+    signature,
+    minion_id,
+    nonce,
+    hybrid_ct=b"",
+    aes_wrap_hash=b"",
+    session_wrap_hash=b"",
+):
+    """Inverse of :func:`kex_sign_ephemeral`. Returns bool."""
+    transcript = _kex_transcript(
+        encryption_algorithm, minion_id, nonce, ephemeral_bytes, hybrid_ct
+    )
+    if aes_wrap_hash or session_wrap_hash:
+        transcript += b"||" + aes_wrap_hash + b"||" + session_wrap_hash
+    return identity_pub.verify(transcript, signature, algorithm=signing_algorithm)
+
+
+def kex_master_reply(
+    encryption_algorithm,
+    minion_ephemeral,
+    master_identity_key,
+    signing_algorithm,
+    master_pub_bytes,
+    minion_pub_bytes,
+    aes_material,
+    session_material,
+    minion_id,
+    nonce,
+):
+    """
+    Master-side KEX response.
+
+    Derives the shared secret from the minion's ephemeral, builds the
+    master's ephemeral + AEAD-wrapped session material + a transcript
+    signature. Returned dict's fields ship on the reply payload.
+    """
+    if encryption_algorithm not in KEX_ALGORITHMS:
+        raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
+
+    # Reject truncated / over-long minion ephemeral before passing to the
+    # key constructor: ``from_public_bytes`` raises ValueError on short
+    # input (not an AuthenticationError), and bytes past the expected
+    # length are silently ignored by the slice. Both failure modes hide
+    # version skew or a wire-format attack. Mapping is per-algorithm; see
+    # ``_X25519_PUB_LEN``, ``_MLKEM{768,1024}_PUB_LEN``.
+    expected_eph_len = _EXPECTED_MINION_EPHEMERAL_LEN[encryption_algorithm]
+    if len(minion_ephemeral) != expected_eph_len:
+        raise AuthenticationError(
+            f"Minion KEX ephemeral is {len(minion_ephemeral)} bytes; "
+            f"expected exactly {expected_eph_len} for "
+            f"{encryption_algorithm}"
+        )
+
+    if encryption_algorithm in (MLKEM768_HKDF_SHA256, MLKEM1024_HKDF_SHA384):
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                f"{encryption_algorithm} requires cryptography>=46 "
+                "with ML-KEM support"
+            )
+        # Pure-PQ path. Minion ephemeral is the ML-KEM public key only;
+        # master encapsulates and ``master_ephemeral`` carries the ciphertext.
+        if encryption_algorithm == MLKEM768_HKDF_SHA256:
+            pub_cls = mlkem.MLKEM768PublicKey
+            pub_len = _MLKEM768_PUB_LEN
+        else:
+            pub_cls = mlkem.MLKEM1024PublicKey
+            pub_len = _MLKEM1024_PUB_LEN
+        minion_pub_k = pub_cls.from_public_bytes(minion_ephemeral[:pub_len])
+        ss_k, ct_k = minion_pub_k.encapsulate()
+        shared = ss_k
+        master_ephemeral_bytes = ct_k
+        # ``hybrid_ct`` stays empty: the ML-KEM ciphertext is already the
+        # entire master_ephemeral payload, covered by the transcript sig.
+        hybrid_ct = b""
+    else:
+        pub_x_bytes = minion_ephemeral[:_X25519_PUB_LEN]
+        minion_pub_x = x25519.X25519PublicKey.from_public_bytes(pub_x_bytes)
+
+        master_priv_x, master_pub_x_bytes = generate_ephemeral_x25519()
+        ss_x = master_priv_x.exchange(minion_pub_x)
+
+        if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+            if not HAS_MLKEM:
+                raise UnsupportedAlgorithm(
+                    "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
+                    "with ML-KEM support"
+                )
+            pub_k_bytes = minion_ephemeral[
+                _X25519_PUB_LEN : _X25519_PUB_LEN + _MLKEM768_PUB_LEN
+            ]
+            minion_pub_k = mlkem.MLKEM768PublicKey.from_public_bytes(pub_k_bytes)
+            ss_k, ct_k = minion_pub_k.encapsulate()
+            shared = ss_x + ss_k
+            master_ephemeral_bytes = master_pub_x_bytes + ct_k
+            hybrid_ct = ct_k
+        else:
+            shared = ss_x
+            master_ephemeral_bytes = master_pub_x_bytes
+            hybrid_ct = b""
+
+    hash_cls = _kex_hash(encryption_algorithm)
+    hashlib_fn = getattr(hashlib, hash_cls.name.lower())
+    aes_key = HKDF(
+        algorithm=hash_cls(),
+        length=_HKDF_OUTPUT_LEN,
+        salt=None,
+        info=_kex_hkdf_info(
+            encryption_algorithm,
+            minion_id,
+            nonce,
+            master_pub_bytes,
+            minion_pub_bytes,
+            hashlib_fn(hybrid_ct).digest() if hybrid_ct else b"",
+        ),
+    ).derive(shared)
+
+    aad = _kex_transcript(
+        encryption_algorithm, minion_id, nonce, master_ephemeral_bytes, hybrid_ct
+    )
+    aes_wrap = _aes_gcm_wrap(aes_key, aes_material, associated_data=aad)
+    session_wrap = _aes_gcm_wrap(aes_key, session_material, associated_data=aad)
+
+    sig = kex_sign_ephemeral(
+        master_identity_key,
+        signing_algorithm,
+        encryption_algorithm,
+        master_ephemeral_bytes,
+        minion_id,
+        nonce,
+        hybrid_ct=hybrid_ct,
+        aes_wrap_hash=hashlib_fn(aes_wrap).digest(),
+        session_wrap_hash=hashlib_fn(session_wrap).digest(),
+    )
+    return {
+        "master_ephemeral": master_ephemeral_bytes,
+        "master_ephemeral_sig": sig,
+        "aes_wrap": aes_wrap,
+        "session_wrap": session_wrap,
+    }
+
+
+def kex_minion_consume(
+    encryption_algorithm,
+    master_reply,
+    minion_kex_handle,
+    master_identity_pub,
+    signing_algorithm,
+    master_pub_bytes,
+    minion_pub_bytes,
+    minion_id,
+    nonce,
+):
+    """
+    Minion-side verification + derivation. Mirror of :func:`kex_master_reply`.
+
+    Verifies the master's signature over the transcript, derives the shared
+    AES key, and returns the AEAD-unwrapped ``(aes_material, session_material)``
+    tuple. Raises :exc:`AuthenticationError` on signature failure and
+    :exc:`cryptography.exceptions.InvalidTag` on AEAD tag failure.
+    """
+    if encryption_algorithm not in KEX_ALGORITHMS:
+        raise UnsupportedAlgorithm(f"Not a KEX algorithm: {encryption_algorithm}")
+    master_eph = master_reply["master_ephemeral"]
+    sig = master_reply["master_ephemeral_sig"]
+    aes_wrap = master_reply["aes_wrap"]
+    session_wrap = master_reply["session_wrap"]
+
+    hash_cls = _kex_hash(encryption_algorithm)
+    hashlib_fn = getattr(hashlib, hash_cls.name.lower())
+
+    # Reject truncated / over-long master ephemeral before parsing. See
+    # the matching check in ``kex_master_reply``.
+    expected_master_eph_len = _EXPECTED_MASTER_EPHEMERAL_LEN[encryption_algorithm]
+    if len(master_eph) != expected_master_eph_len:
+        raise AuthenticationError(
+            f"Master KEX ephemeral is {len(master_eph)} bytes; "
+            f"expected exactly {expected_master_eph_len} for "
+            f"{encryption_algorithm}"
+        )
+
+    # Parse the master's ephemeral bytes according to the KEX variant.
+    if encryption_algorithm in (MLKEM768_HKDF_SHA256, MLKEM1024_HKDF_SHA384):
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                f"{encryption_algorithm} requires cryptography>=46 "
+                "with ML-KEM support"
+            )
+        ct_len = (
+            _MLKEM768_CT_LEN
+            if encryption_algorithm == MLKEM768_HKDF_SHA256
+            else _MLKEM1024_CT_LEN
+        )
+        ct_k = master_eph[:ct_len]
+        hybrid_ct = b""
+        master_pub_x_bytes = b""
+    elif encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+        if not HAS_MLKEM:
+            raise UnsupportedAlgorithm(
+                "X25519-MLKEM768-HKDF-SHA256 requires cryptography>=46 "
+                "with ML-KEM support"
+            )
+        master_pub_x_bytes = master_eph[:_X25519_PUB_LEN]
+        ct_k = master_eph[_X25519_PUB_LEN : _X25519_PUB_LEN + _MLKEM768_CT_LEN]
+        hybrid_ct = ct_k
+    else:
+        master_pub_x_bytes = master_eph[:_X25519_PUB_LEN]
+        ct_k = b""
+        hybrid_ct = b""
+
+    if not kex_verify_ephemeral(
+        master_identity_pub,
+        signing_algorithm,
+        encryption_algorithm,
+        master_eph,
+        sig,
+        minion_id,
+        nonce,
+        hybrid_ct=hybrid_ct,
+        aes_wrap_hash=hashlib_fn(aes_wrap).digest(),
+        session_wrap_hash=hashlib_fn(session_wrap).digest(),
+    ):
+        raise AuthenticationError(
+            "KEX master-ephemeral signature failed; discarding reply"
+        )
+
+    # Derive the shared secret -- pure-PQ, hybrid, or X25519-only.
+    if encryption_algorithm in (MLKEM768_HKDF_SHA256, MLKEM1024_HKDF_SHA384):
+        shared = minion_kex_handle["mlkem_priv"].decapsulate(ct_k)
+    else:
+        master_pub_x = x25519.X25519PublicKey.from_public_bytes(master_pub_x_bytes)
+        ss_x = minion_kex_handle["x25519_priv"].exchange(master_pub_x)
+        if encryption_algorithm == X25519_MLKEM768_HKDF_SHA256:
+            ss_k = minion_kex_handle["mlkem_priv"].decapsulate(ct_k)
+            shared = ss_x + ss_k
+        else:
+            shared = ss_x
+
+    aes_key = HKDF(
+        algorithm=hash_cls(),
+        length=_HKDF_OUTPUT_LEN,
+        salt=None,
+        info=_kex_hkdf_info(
+            encryption_algorithm,
+            minion_id,
+            nonce,
+            master_pub_bytes,
+            minion_pub_bytes,
+            hashlib_fn(hybrid_ct).digest() if hybrid_ct else b"",
+        ),
+    ).derive(shared)
+
+    aad = _kex_transcript(encryption_algorithm, minion_id, nonce, master_eph, hybrid_ct)
+    aes_material = _aes_gcm_unwrap(aes_key, aes_wrap, associated_data=aad)
+    session_material = _aes_gcm_unwrap(aes_key, session_wrap, associated_data=aad)
+    return aes_material, session_material
+
+
+# ---------------------------------------------------------------------------
+# One-shot KEM wrap for inter-master cluster traffic.
+#
+# The master-minion KEX is a two-pass exchange (minion->ephemeral->master
+# AEAD-wrap->minion unwrap). Cluster peer-to-peer wraps are one-shot
+# messages (rotate-event broadcasts, join-reply payloads) where there's no
+# round-trip. For PQ on these, each peer holds a long-term ML-KEM-1024
+# wrap keypair separate from its identity key; the sender ML-KEM-encaps
+# against the receiver's wrap pub, HKDF-derives an AES-256 key, AEAD-wraps
+# the payload, and ships ``ct || aes_gcm_blob``.
+#
+# This mirrors the KEM-DEM pattern used in NIST's hybrid TLS 1.3 groups
+# and OpenPGP v6: public-key encap for key establishment, symmetric AEAD
+# for the actual payload. It's conceptually lighter than reusing the full
+# two-pass KEX because there's no ephemeral + no transcript signature;
+# the long-term receiver pub is the identity binding. Suitable for
+# cluster peer traffic where authenticity is covered by a separate
+# signature wrapper (``publish_signing_algorithm``) that already exists.
+# ---------------------------------------------------------------------------
+
+
+def _kem_hkdf_info(algorithm, context):
+    return f"salt-kem-wrap {algorithm} v1".encode() + b"\x00" + context
+
+
+def kem_wrap(peer_wrap_pub_bytes, algorithm, plaintext, context=b""):
+    """
+    One-shot KEM+AEAD wrap of ``plaintext`` under ``peer_wrap_pub_bytes``.
+
+    :param bytes peer_wrap_pub_bytes: Raw ML-KEM-1024 public key (1568 B).
+    :param str algorithm: KEX algorithm identifier; must be
+        ``MLKEM1024_HKDF_SHA384`` (the only inter-master PQ option at
+        the moment). ``MLKEM768_HKDF_SHA256`` is also supported for
+        symmetry.
+    :param bytes plaintext: Payload to wrap.
+    :param bytes context: Per-wrap context mixed into HKDF info so the
+        same (pub, plaintext) pair can be wrapped twice with different
+        context strings and produce distinct ciphertexts.
+    :return: Wire bytes ``mlkem_ct || nonce || ct || tag``. Receiver
+        passes these to :func:`kem_unwrap` with its long-term
+        ML-KEM private key.
+    """
+    if algorithm not in (MLKEM768_HKDF_SHA256, MLKEM1024_HKDF_SHA384):
+        raise UnsupportedAlgorithm(
+            f"kem_wrap: {algorithm!r} is not a supported KEM algorithm"
+        )
+    if not HAS_MLKEM:
+        raise UnsupportedAlgorithm(
+            f"{algorithm} requires cryptography>=46 with ML-KEM support"
+        )
+    if algorithm == MLKEM768_HKDF_SHA256:
+        pub_cls, hash_cls = mlkem.MLKEM768PublicKey, hashes.SHA256
+    else:
+        pub_cls, hash_cls = mlkem.MLKEM1024PublicKey, hashes.SHA384
+    peer_pub = pub_cls.from_public_bytes(peer_wrap_pub_bytes)
+    shared, mlkem_ct = peer_pub.encapsulate()
+    aes_key = HKDF(
+        algorithm=hash_cls(),
+        length=_HKDF_OUTPUT_LEN,
+        salt=None,
+        info=_kem_hkdf_info(algorithm, context),
+    ).derive(shared)
+    aead = _aes_gcm_wrap(aes_key, plaintext, associated_data=context or b"")
+    return mlkem_ct + aead
+
+
+def kem_unwrap(local_wrap_priv, algorithm, wrapped, context=b""):
+    """
+    Inverse of :func:`kem_wrap`. Decapsulates and AEAD-decrypts.
+
+    :param local_wrap_priv: Either a raw ``bytes`` seed/private-bytes blob
+        (loaded from disk) or an already-constructed
+        ``mlkem.MLKEM1024PrivateKey`` / ``MLKEM768PrivateKey`` instance.
+    """
+    if algorithm not in (MLKEM768_HKDF_SHA256, MLKEM1024_HKDF_SHA384):
+        raise UnsupportedAlgorithm(
+            f"kem_unwrap: {algorithm!r} is not a supported KEM algorithm"
+        )
+    if not HAS_MLKEM:
+        raise UnsupportedAlgorithm(
+            f"{algorithm} requires cryptography>=46 with ML-KEM support"
+        )
+    if algorithm == MLKEM768_HKDF_SHA256:
+        priv_cls, hash_cls, ct_len = (
+            mlkem.MLKEM768PrivateKey,
+            hashes.SHA256,
+            _MLKEM768_CT_LEN,
+        )
+    else:
+        priv_cls, hash_cls, ct_len = (
+            mlkem.MLKEM1024PrivateKey,
+            hashes.SHA384,
+            _MLKEM1024_CT_LEN,
+        )
+    if isinstance(local_wrap_priv, bytes):
+        # ML-KEM private material is a 32-byte seed; cryptography's API is
+        # ``from_seed_bytes`` rather than the usual ``from_private_bytes``.
+        local_wrap_priv = priv_cls.from_seed_bytes(local_wrap_priv)
+    mlkem_ct = wrapped[:ct_len]
+    aead_blob = wrapped[ct_len:]
+    shared = local_wrap_priv.decapsulate(mlkem_ct)
+    aes_key = HKDF(
+        algorithm=hash_cls(),
+        length=_HKDF_OUTPUT_LEN,
+        salt=None,
+        info=_kem_hkdf_info(algorithm, context),
+    ).derive(shared)
+    return _aes_gcm_unwrap(aes_key, aead_blob, associated_data=context or b"")
+
+
+def _read_nofollow(path):
+    """
+    Read a file refusing to traverse symlinks. Used on cluster-wrap key
+    paths so an attacker who can plant a symlink in ``pki_dir`` or
+    ``cluster_pki_dir/peers/`` cannot redirect the read.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+
+def _derive_wrap_pub(algorithm, priv_bytes):
+    """
+    Derive the raw ML-KEM public bytes from the stored private seed.
+    Used at startup to cross-check the on-disk ``cluster_wrap.pub``
+    against the authoritative value implied by ``cluster_wrap.priv``.
+    """
+    if algorithm == MLKEM768_HKDF_SHA256:
+        priv = mlkem.MLKEM768PrivateKey.from_seed_bytes(priv_bytes)
+    elif algorithm == MLKEM1024_HKDF_SHA384:
+        priv = mlkem.MLKEM1024PrivateKey.from_seed_bytes(priv_bytes)
+    else:
+        raise UnsupportedAlgorithm(f"_derive_wrap_pub: {algorithm!r} not supported")
+    return priv.public_key().public_bytes_raw()
+
+
+def generate_cluster_wrap_keypair(algorithm):
+    """
+    Generate a long-term ML-KEM wrap keypair for a cluster peer.
+
+    Returns ``(priv_bytes, pub_bytes)``. Both are raw ML-KEM encodings
+    (32 B seed for the private, 1184 B / 1568 B for the public) so they
+    serialize simply to disk alongside the existing RSA PKI.
+    """
+    if algorithm == MLKEM768_HKDF_SHA256:
+        priv = mlkem.MLKEM768PrivateKey.generate()
+    elif algorithm == MLKEM1024_HKDF_SHA384:
+        priv = mlkem.MLKEM1024PrivateKey.generate()
+    else:
+        raise UnsupportedAlgorithm(
+            f"generate_cluster_wrap_keypair: {algorithm!r} not supported"
+        )
+    return priv.private_bytes_raw(), priv.public_key().public_bytes_raw()
+
+
 def pwdata_decrypt(rsa_key, pwdata):
     key = serialization.load_pem_private_key(rsa_key.encode(), password=None)
     password = key.decrypt(
@@ -719,6 +1828,143 @@ class MasterKeys(dict):
         # Canonical on-disk location of this master's private key.
         return os.path.join(self.opts["pki_dir"], "master.pem")
 
+    @property
+    def cluster_wrap_priv_path(self):
+        """Per-master ML-KEM private key for inter-master wrapping."""
+        return os.path.join(self.opts["pki_dir"], "cluster_wrap.priv")
+
+    @property
+    def cluster_wrap_pub_path(self):
+        return os.path.join(self.opts["pki_dir"], "cluster_wrap.pub")
+
+    def _setup_wrap_key(self):
+        """
+        Generate (or load) the long-term ML-KEM wrap keypair when
+        ``cluster_encryption_algorithm`` is a KEX algorithm.
+
+        Writes ``pki_dir/cluster_wrap.priv`` (raw ML-KEM private bytes,
+        0600) and ``pki_dir/cluster_wrap.pub`` (raw ML-KEM public bytes)
+        on first startup. Mirrors the pub to
+        ``cluster_pki_dir/peers/<master_id>.wrap.pub`` so other cluster
+        peers can discover it via the existing peer-pub exchange plus a
+        sibling file.
+
+        On every startup when the files already exist, the pub is
+        re-derived from the private seed and compared byte-for-byte
+        against the on-disk pub (and, if present, the shared peer-dir
+        copy). A mismatch is treated as tampering / partial write and
+        aborts startup rather than silently adopting an attacker-planted
+        pub for which the master has no private counterpart. All reads
+        use ``O_NOFOLLOW`` to refuse a symlink swap into the keypair
+        paths.
+        """
+        algo = self.opts.get("cluster_encryption_algorithm", OAEP_SHA1)
+        if algo not in KEX_ALGORITHMS:
+            return
+        priv_path = self.cluster_wrap_priv_path
+        pub_path = self.cluster_wrap_pub_path
+        if not os.path.exists(priv_path):
+            priv_bytes, pub_bytes = generate_cluster_wrap_keypair(algo)
+            with salt.utils.files.set_umask(0o177):
+                # O_EXCL + O_NOFOLLOW: refuse to clobber an existing
+                # file or follow a symlink into pki_dir.
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                priv_fd = os.open(priv_path, flags, 0o400)
+                try:
+                    os.write(priv_fd, priv_bytes)
+                finally:
+                    os.close(priv_fd)
+                pub_fd = os.open(pub_path, flags, 0o444)
+                try:
+                    os.write(pub_fd, pub_bytes)
+                finally:
+                    os.close(pub_fd)
+        else:
+            # Existing keypair: validate pub derives from priv before
+            # trusting either. Any mismatch is a hard start-up error.
+            priv_bytes = _read_nofollow(priv_path)
+            try:
+                derived_pub_bytes = _derive_wrap_pub(algo, priv_bytes)
+            except Exception as exc:  # pylint: disable=broad-except
+                raise AuthenticationError(
+                    f"cluster_wrap.priv at {priv_path} is unreadable under "
+                    f"{algo!r}: {exc}. Refusing to start."
+                ) from exc
+            if os.path.exists(pub_path):
+                stored_pub_bytes = _read_nofollow(pub_path)
+                if not hmac.compare_digest(stored_pub_bytes, derived_pub_bytes):
+                    raise AuthenticationError(
+                        f"cluster_wrap.pub at {pub_path} does not match the "
+                        f"public key derived from cluster_wrap.priv. One of "
+                        f"the files has been tampered with or truncated. "
+                        f"Refusing to start. If this is a partial restore "
+                        f"from backup, delete {pub_path} and restart; the "
+                        f"master will regenerate it from the priv seed."
+                    )
+            else:
+                # Priv exists without a pub (crash between the two writes
+                # or an operator-restored partial backup); regenerate the
+                # pub deterministically from the priv.
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                with salt.utils.files.set_umask(0o177):
+                    fd = os.open(pub_path, flags, 0o444)
+                    try:
+                        os.write(fd, derived_pub_bytes)
+                    finally:
+                        os.close(fd)
+        # Publish the pub to the peers dir so other masters find it the
+        # same way they find the identity pub. Validate before trusting
+        # or overwriting any existing copy.
+        if self.opts.get("cluster_id"):
+            peers_dir = os.path.join(self.opts["cluster_pki_dir"], "peers")
+            os.makedirs(peers_dir, exist_ok=True)
+            shared_pub = os.path.join(peers_dir, f"{self.master_id}.wrap.pub")
+            local_pub_bytes = _read_nofollow(pub_path)
+            if os.path.exists(shared_pub):
+                shared_bytes = _read_nofollow(shared_pub)
+                if not hmac.compare_digest(shared_bytes, local_pub_bytes):
+                    raise AuthenticationError(
+                        f"Shared peer wrap pub at {shared_pub} does not "
+                        f"match this master's local cluster_wrap.pub. "
+                        f"Another master or an attacker has published a "
+                        f"conflicting pub for {self.master_id!r}. Refusing "
+                        f"to start."
+                    )
+            else:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                with salt.utils.files.set_umask(0o177):
+                    fd = os.open(shared_pub, flags, 0o444)
+                    try:
+                        os.write(fd, local_pub_bytes)
+                    finally:
+                        os.close(fd)
+
+    def get_cluster_wrap_priv(self):
+        """Read the raw ML-KEM private key bytes for this master."""
+        with salt.utils.files.fopen(self.cluster_wrap_priv_path, "rb") as fp:
+            return fp.read()
+
+    def get_cluster_wrap_pub(self):
+        """Read this master's own raw ML-KEM public key bytes."""
+        with salt.utils.files.fopen(self.cluster_wrap_pub_path, "rb") as fp:
+            return fp.read()
+
+    def get_peer_wrap_pub(self, peer_id):
+        """
+        Read a peer master's raw ML-KEM public key bytes from the
+        cluster pki dir. Returns ``None`` if the peer hasn't shared one
+        (e.g. legacy OAEP-configured peer in a mixed cluster).
+        """
+        if not self.opts.get("cluster_id"):
+            return None
+        path = os.path.join(
+            self.opts["cluster_pki_dir"], "peers", f"{peer_id}.wrap.pub"
+        )
+        if not os.path.exists(path):
+            return None
+        with salt.utils.files.fopen(path, "rb") as fp:
+            return fp.read()
+
     # We need __setstate__ and __getstate__ to avoid pickling errors since
     # some of the member variables correspond to Cython objects which are
     # not picklable.
@@ -763,6 +2009,10 @@ class MasterKeys(dict):
                         os.path.join(self.opts["pki_dir"], f"{self.master_id}.pub"),
                         os.path.join(self.opts["pki_dir"], "master.pub"),
                     )
+
+        # Generate the long-term ML-KEM wrap keypair when the operator has
+        # opted into PQ inter-master encryption. No-op for legacy clusters.
+        self._setup_wrap_key()
 
         if self.opts["cluster_id"]:
             self.check_master_shared_pub()
@@ -839,6 +2089,7 @@ class MasterKeys(dict):
             (priv, pub) = gen_keys(
                 keysize or self.opts["keysize"],
                 passphrase,
+                key_type=self.opts.get("key_type", KEY_TYPE_RSA),
             )
 
             cache.store("master_keys", f"{name}.pem", priv)
@@ -997,8 +2248,29 @@ class MasterKeys(dict):
         # minion's token with come from different key pairs and every auth
         # fails with ``Decryption failed``.  Reread from disk on each
         # decrypt and swap ``self.key`` when the bytes have changed.
+        #
+        # Hot-path fast exit: when the on-disk file hasn't changed since the
+        # last reload we can skip the fetch + SHA-256 entirely. ``cluster.pem``
+        # for the localfs_key driver (default) maps to a fixed path and we
+        # already compute it in __init__ as ``cluster_rsa_path``. Non-localfs
+        # drivers (consul, etcd, ...) don't have an mtime; those fall through
+        # to the full fetch + hash below.
         if not self.opts.get("cluster_id"):
             return
+        path = self.cluster_rsa_path
+        if path:
+            try:
+                mtime_ns = os.stat(path).st_mtime_ns
+            except FileNotFoundError:
+                mtime_ns = None
+            except OSError:
+                mtime_ns = None
+            if mtime_ns is not None and mtime_ns == getattr(
+                self, "_cluster_key_mtime_ns", None
+            ):
+                return
+        else:
+            mtime_ns = None
         try:
             pem_bytes = self.cache.fetch("master_keys", "cluster.pem")
         except Exception:  # pylint: disable=broad-except
@@ -1011,6 +2283,10 @@ class MasterKeys(dict):
             pem_bytes_b = pem_bytes
         fp = hashlib.sha256(pem_bytes_b).hexdigest()
         if getattr(self, "_cluster_key_fp", None) == fp:
+            # Bytes unchanged even though mtime moved (touch, operator
+            # replace-with-identical). Record the new mtime so future
+            # calls can fast-exit without the fetch + hash.
+            self._cluster_key_mtime_ns = mtime_ns
             return
         try:
             new_key = PrivateKey.from_str(pem_bytes)
@@ -1020,6 +2296,7 @@ class MasterKeys(dict):
         self.cluster_key = new_key
         self.key = new_key
         self._cluster_key_fp = fp
+        self._cluster_key_mtime_ns = mtime_ns
 
     def decrypt(self, *args, **kwargs):
         """
@@ -1063,6 +2340,20 @@ def _auth_singleton_key(opts):
         opts["master_uri"],  # master ID
         keytime,
     )
+
+
+def _finger_matches(finger, configured):
+    """
+    Whether ``finger``, as returned by ``salt.utils.crypt.pem_finger``, is the
+    fingerprint ``configured`` names. Case, colons and surrounding whitespace
+    in ``configured`` are ignored, so ``AB:CD``, ``abcd`` and ``ab:cd `` all
+    match ``ab:cd``.
+    """
+
+    def _normalize(value):
+        return str(value).strip().replace(":", "").lower()
+
+    return hmac.compare_digest(_normalize(finger), _normalize(configured))
 
 
 class AsyncAuth:
@@ -1172,6 +2463,15 @@ class AsyncAuth:
         self._sign_in_task = None
         self._waiters = set()
         self._last_result = None
+        # KEX-mode auth state. Populated by ``minion_sign_in_payload`` when
+        # ``encryption_algorithm`` selects an ephemeral key-exchange; consumed
+        # by ``decrypt_aes`` on the auth reply. ``_kex_handle`` carries the
+        # ephemeral private + mlkem_priv so the shared secret can be derived.
+        # ``_kex_session_material`` stashes the ``session`` material unwrapped
+        # by ``kex_minion_consume`` so the sign_in caller can skip the
+        # legacy RSA-OAEP ``payload["session"]`` decrypt.
+        self._kex_handle = None
+        self._kex_session_material = None
         if self.opts["__role"] == "syndic":
             self.mpub = "syndic_master.pub"
         else:
@@ -1683,10 +2983,20 @@ class AsyncAuth:
                 )
                 raise SaltClientError("Invalid master key")
 
-            key = self.get_keys()
-            auth["session"] = key.decrypt(
-                payload["session"], self.opts["encryption_algorithm"]
-            )
+            if (
+                self.opts["encryption_algorithm"] in KEX_ALGORITHMS
+                and self._kex_session_material is not None
+            ):
+                # KEX path: session material was AEAD-unwrapped by
+                # ``_decrypt_aes_kex`` alongside the aes payload. The
+                # payload no longer carries a separate ``session`` field.
+                auth["session"] = self._kex_session_material
+                self._kex_session_material = None
+            else:
+                key = self.get_keys()
+                auth["session"] = key.decrypt(
+                    payload["session"], self.opts["encryption_algorithm"]
+                )
 
         master_pubkey_path = os.path.join(self.opts["pki_dir"], self.mpub)
         if os.path.exists(master_pubkey_path) and not PublicKey.from_file(
@@ -1738,27 +3048,12 @@ class AsyncAuth:
                 )
                 return "retry"
 
-        if self.opts.get("syndic_master", False):  # Is syndic
-            syndic_finger = self.opts.get(
-                "syndic_finger", self.opts.get("master_finger", False)
-            )
-            if syndic_finger:
-                if (
-                    salt.utils.crypt.pem_finger(
-                        path=m_pub_fn, sum_type=self.opts["hash_type"]
-                    )
-                    != syndic_finger
-                ):
-                    self._finger_fail(syndic_finger, m_pub_fn)
-        else:
-            if self.opts.get("master_finger", False):
-                if (
-                    salt.utils.crypt.pem_finger(
-                        path=m_pub_fn, sum_type=self.opts["hash_type"]
-                    )
-                    != self.opts["master_finger"]
-                ):
-                    self._finger_fail(self.opts["master_finger"], m_pub_fn)
+        finger = self._pinned_master_finger()
+        if finger and not _finger_matches(
+            salt.utils.crypt.pem_finger(path=m_pub_fn, sum_type=self.opts["hash_type"]),
+            finger,
+        ):
+            self._finger_fail(finger, m_pub_fn)
 
         auth["publish_port"] = payload["publish_port"]
         return auth
@@ -1777,7 +3072,10 @@ class AsyncAuth:
 
             if not os.path.exists(self.rsa_path):
                 log.info("Generating keys: %s", self.opts["pki_dir"])
-                (priv, pub) = gen_keys(self.opts["keysize"])
+                (priv, pub) = gen_keys(
+                    self.opts["keysize"],
+                    key_type=self.opts.get("key_type", KEY_TYPE_RSA),
+                )
 
                 # the cache bank is called master keys but the codepath is shared
                 # on master/minion for interacting with pki
@@ -1793,16 +3091,31 @@ class AsyncAuth:
     def _gen_token(self, key, token):
         return key.encrypt(token)
 
+    @salt.utils.decorators.memoize
+    def _gen_token_sig(self, key, token, sig_algo):
+        """Non-RSA token: sign the plaintext with the identity key."""
+        return key.sign(token, algorithm=sig_algo)
+
     def gen_token(self, clear_tok):
         """
-        Encrypt a string with the minion private key to verify identity
-        with the master.
+        Produce the per-request minion token proving identity-key possession.
 
-        :param str clear_tok: A plaintext token to encrypt
-        :return: Encrypted token
-        :rtype: str
+        For RSA identities this is the legacy X9.31 "sign-as-encrypt"
+        primitive (byte-identical to pre-PR behavior). For non-RSA
+        identities (Ed25519, ML-DSA-*) the X9.31 path is unavailable, so
+        this emits a proper signature over ``clear_tok`` using the
+        configured ``signing_algorithm``. The master-side verification
+        in salt/channel/server.py dispatches symmetrically.
+
+        :param bytes clear_tok: Plaintext token.
+        :return: Encrypted-or-signed token the master can validate.
         """
-        return self._gen_token(self.get_keys(), clear_tok)
+        key = self.get_keys()
+        if key.key_type == KEY_TYPE_RSA:
+            return self._gen_token(key, clear_tok)
+        return self._gen_token_sig(
+            key, clear_tok, self.opts.get("signing_algorithm", PKCS1v15_SHA1)
+        )
 
     def minion_sign_in_payload(self):
         """
@@ -1813,6 +3126,7 @@ class AsyncAuth:
         :return: Payload dictionary
         :rtype: dict
         """
+        self._discard_unpinned_master_key()
         payload = {}
         payload["cmd"] = "_auth"
         payload["id"] = self.opts["id"]
@@ -1824,18 +3138,46 @@ class AsyncAuth:
             for grain in self.opts["autosign_grains"]:
                 autosign_grains[grain] = self.opts["grains"].get(grain, None)
             payload["autosign_grains"] = autosign_grains
-        try:
-            pubkey_path = os.path.join(self.opts["pki_dir"], self.mpub)
-            pub = PublicKey.from_file(pubkey_path)
-            payload["token"] = pub.encrypt(
-                self.token, self.opts["encryption_algorithm"]
-            )
-        except FileNotFoundError:
-            log.debug("Master public key not found")
-        except Exception as exc:  # pylint: disable=broad-except
-            log.debug("Exception while encrypting token %s", exc)
         with salt.utils.files.fopen(self.pub_path) as f:
             payload["pub"] = clean_key(f.read())
+
+        enc_algo = self.opts["encryption_algorithm"]
+        if enc_algo in KEX_ALGORITHMS:
+            # KEX mode: contribute an ephemeral keypair + prove possession of
+            # our long-term identity key by signing the ephemeral transcript.
+            # The RSA-OAEP "token" mechanism is replaced by the master's
+            # signature over its own ephemeral in the reply.
+            self._kex_handle = kex_minion_generate(enc_algo)
+            self._kex_session_material = None
+            # Freeze the sign-in nonce on the handle so the reply
+            # verification binds to the challenge the minion sent, not
+            # whatever nonce the master echoes back. Prevents a reply
+            # without a nonce (or with a substituted nonce) from
+            # derailing freshness binding.
+            self._kex_handle["nonce"] = payload["nonce"]
+            payload["minion_ephemeral"] = self._kex_handle["minion_ephemeral"]
+            try:
+                payload["minion_ephemeral_sig"] = kex_sign_ephemeral(
+                    self.get_keys(),
+                    self.opts["signing_algorithm"],
+                    enc_algo,
+                    self._kex_handle["minion_ephemeral"],
+                    self.opts["id"],
+                    payload["nonce"],
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                log.debug("Exception while signing KEX ephemeral: %s", exc)
+                self._kex_handle = None
+                raise
+        else:
+            try:
+                pubkey_path = os.path.join(self.opts["pki_dir"], self.mpub)
+                pub = PublicKey.from_file(pubkey_path)
+                payload["token"] = pub.encrypt(self.token, enc_algo)
+            except FileNotFoundError:
+                log.debug("Master public key not found")
+            except Exception as exc:  # pylint: disable=broad-except
+                log.debug("Exception while encrypting token %s", exc)
         return payload
 
     def decrypt_aes(self, payload, master_pub=True):
@@ -1866,8 +3208,12 @@ class AsyncAuth:
         else:
             log.debug("Decrypting the current master AES key")
 
+        enc_algo = self.opts["encryption_algorithm"]
+        if enc_algo in KEX_ALGORITHMS:
+            return self._decrypt_aes_kex(payload, master_pub, enc_algo)
+
         key = self.get_keys()
-        key_str = key.decrypt(payload["aes"], self.opts["encryption_algorithm"])
+        key_str = key.decrypt(payload["aes"], enc_algo)
         if "sig" in payload:
             m_path = os.path.join(self.opts["pki_dir"], self.mpub)
             if os.path.exists(m_path):
@@ -1879,7 +3225,7 @@ class AsyncAuth:
                 digest = hashlib.sha256(key_str).hexdigest()
                 digest = salt.utils.stringutils.to_bytes(digest)
                 m_digest = mkey.decrypt(payload["sig"])
-                if m_digest != digest:
+                if not hmac.compare_digest(m_digest, digest):
                     return "", ""
         else:
             return "", ""
@@ -1890,11 +3236,127 @@ class AsyncAuth:
             return key_str.split("_|-")
         else:
             if "token" in payload:
-                token = key.decrypt(payload["token"], self.opts["encryption_algorithm"])
+                token = key.decrypt(payload["token"], enc_algo)
                 return key_str, token
             elif not master_pub:
                 return key_str, ""
         return "", ""
+
+    def _decrypt_aes_kex(self, payload, master_pub, enc_algo):
+        """
+        KEX-mode counterpart to :meth:`decrypt_aes`.
+
+        Verifies the master's signature over its ephemeral + wrapped-blob
+        hashes, derives the shared AES key, AEAD-unwraps the ``aes`` and
+        ``session`` material. The ``session`` material is stashed on
+        ``self._kex_session_material`` so the sign_in caller can skip the
+        legacy ``key.decrypt(payload["session"], ...)`` call. The ``aes``
+        material is split on ``_|-`` to match the legacy return contract.
+
+        All failures collapse to ``("", "")`` so an attacker cannot
+        distinguish sig-failure from AEAD-tag-failure by timing or
+        return shape. Each distinct failure reason increments the
+        ``salt.minion.kex_decrypt.failures`` counter under a ``reason``
+        attribute so operators see persistent failure rates rather than
+        guessing from log-line grep. See PR #71035 L3.
+        """
+
+        def _fail(reason):
+            salt.utils.metrics.counter(
+                "salt.minion.kex_decrypt.failures",
+                description=(
+                    "Count of KEX-mode auth-reply decrypt failures on the "
+                    "minion, by failure reason. Persistent non-zero values "
+                    "indicate a mis-targeted/stale handshake or an attack."
+                ),
+            ).add(1, attributes={"reason": reason, "enc_algo": enc_algo})
+            return "", ""
+
+        if self._kex_handle is None:
+            log.critical(
+                "KEX-mode auth reply received without an outstanding "
+                "ephemeral handle; minion state is desynchronized"
+            )
+            return _fail("no_outstanding_handle")
+        if "master_ephemeral" not in payload or "aes_wrap" not in payload:
+            log.critical("Master auth reply missing KEX fields for %s", enc_algo)
+            return _fail("missing_kex_fields")
+        m_path = os.path.join(self.opts["pki_dir"], self.mpub)
+        if not os.path.exists(m_path):
+            # extract_aes handles the fresh-master case; without the master
+            # pub on disk we cannot verify the KEX transcript signature.
+            log.critical("Cannot verify KEX reply: master pub not on disk")
+            return _fail("master_pub_missing")
+        try:
+            master_pubkey = PublicKey.from_file(m_path)
+        except Exception:  # pylint: disable=broad-except
+            log.exception("Failed to load master public key for KEX verify")
+            return _fail("master_pub_load_failed")
+        # ``_auth_impl`` strips whitespace from ``load["pub"]`` before
+        # using it in the HKDF context on the master side (and the
+        # master's own pub is already ``clean_key``'d by ``get_pub_str``).
+        # Mirror that normalization here so the minion and master compute
+        # identical HKDF info bytes -- without the strip, every KEX auth
+        # fails with an ``InvalidTag`` from the AEAD decrypt.
+        with salt.utils.files.fopen(m_path, "rb") as fp:
+            master_pub_bytes = fp.read().strip()
+        with salt.utils.files.fopen(self.pub_path, "rb") as fp:
+            minion_pub_bytes = fp.read().strip()
+        # Bind verification to the nonce the minion generated for this
+        # sign-in, not the one echoed back by the master. A reply without
+        # a top-level nonce (or with one the minion did not send) is
+        # rejected explicitly; otherwise the HKDF context would be
+        # whatever the master put on the wire.
+        sent_nonce = self._kex_handle.get("nonce")
+        if sent_nonce is None:
+            log.critical("KEX reply: minion handle is missing the sign-in nonce")
+            return _fail("missing_sent_nonce")
+        reply_nonce = payload.get("nonce")
+        if reply_nonce is None:
+            log.critical("KEX reply: master did not echo a nonce")
+            return _fail("reply_missing_nonce")
+        if reply_nonce != sent_nonce:
+            log.critical(
+                "KEX reply: nonce mismatch (sent=%r reply=%r)",
+                sent_nonce,
+                reply_nonce,
+            )
+            return _fail("nonce_mismatch")
+        try:
+            aes_bytes, session_bytes = kex_minion_consume(
+                enc_algo,
+                payload,
+                self._kex_handle,
+                master_pubkey,
+                self.opts["signing_algorithm"],
+                master_pub_bytes,
+                minion_pub_bytes,
+                self.opts["id"],
+                sent_nonce,
+            )
+        except AuthenticationError:
+            log.critical("KEX master-ephemeral signature failed")
+            return _fail("sig_failed")
+        except KeyError as exc:
+            log.critical("KEX reply missing required field: %s", exc)
+            return _fail("malformed_reply")
+        except UnsupportedAlgorithm as exc:
+            log.critical("KEX reply used an unsupported algorithm: %s", exc)
+            return _fail("unsupported_algo")
+        except Exception as exc:  # pylint: disable=broad-except
+            log.critical("KEX AEAD unwrap failed: %s", exc)
+            return _fail("aead_unwrap_failed")
+        finally:
+            # Ephemeral private is single-use regardless of outcome.
+            self._kex_handle = None
+
+        self._kex_session_material = session_bytes
+        key_str = salt.utils.stringutils.to_str(aes_bytes)
+        if "_|-" in key_str:
+            return key_str.split("_|-")
+        # KEX mode has no RSA-OAEP token; the master signature proves
+        # identity. Return the aes string with an empty token slot.
+        return key_str, ""
 
     def verify_pubkey_sig(self, message, sig):
         """
@@ -2019,6 +3481,12 @@ class AsyncAuth:
         :rtype: str
         :return: The shared AES key received from the master.
         """
+        if self.opts["encryption_algorithm"] in KEX_ALGORITHMS:
+            # KEX mode: the master's signature over its ephemeral transcript
+            # (verified in ``_decrypt_aes_kex``) is the identity proof. The
+            # legacy RSA-OAEP token round-trip does not apply.
+            aes, _ = self.decrypt_aes(payload, master_pub)
+            return aes
         if master_pub:
             try:
                 aes, token = self.decrypt_aes(payload, master_pub)
@@ -2111,6 +3579,26 @@ class AsyncAuth:
                     return ""
             else:
                 if not m_pub_exists:
+                    # Check a pinned fingerprint before the key is stored, so
+                    # that a master that fails the pin leaves nothing behind.
+                    finger = self._pinned_master_finger()
+                    if finger:
+                        offered = salt.utils.crypt.pem_finger(
+                            key=payload_pub_key, sum_type=self.opts["hash_type"]
+                        )
+                        if not _finger_matches(offered, finger):
+                            log.critical(
+                                "The specified fingerprint in the master "
+                                "configuration file:\n%s\nDoes not match the "
+                                "authenticating master's key:\n%s\nThe key was "
+                                "not stored. Verify that the configured "
+                                "fingerprint matches the fingerprint of the "
+                                "correct master and that this minion is not "
+                                "subject to a man-in-the-middle attack.",
+                                finger,
+                                offered,
+                            )
+                            sys.exit(42)
                     # the minion has not received any masters pubkey yet, write
                     # the newly received pubkey to minion_master.pub. Store
                     # the clean_key'd form so that subsequent restarts compare
@@ -2118,6 +3606,48 @@ class AsyncAuth:
                     with salt.utils.files.fopen(m_pub_fn, "wb+") as fp_:
                         fp_.write(salt.utils.stringutils.to_bytes(payload_pub_key))
                 return self.extract_aes(payload, master_pub=False)
+
+    def _pinned_master_finger(self):
+        """
+        The fingerprint handle_signin_response checks the master key against,
+        or None when no fingerprint is configured.
+        """
+        if self.opts.get("syndic_master", False):
+            finger = self.opts.get(
+                "syndic_finger", self.opts.get("master_finger", False)
+            )
+        else:
+            finger = self.opts.get("master_finger", False)
+        return finger or None
+
+    def _discard_unpinned_master_key(self):
+        """
+        Remove a stored master key that does not match the pinned fingerprint.
+
+        Such a key can only be a master the minion must not trust. Kept, it
+        stops the minion signing in to the pinned master: the sign-in token is
+        encrypted to it and the pinned master's key is refused as changed. A
+        stored key that matches the pin is never removed.
+        """
+        finger = self._pinned_master_finger()
+        m_pub_fn = os.path.join(self.opts["pki_dir"], self.mpub)
+        if not finger or not os.path.isfile(m_pub_fn):
+            return
+        stored = salt.utils.crypt.pem_finger(m_pub_fn, sum_type=self.opts["hash_type"])
+        if not _finger_matches(stored, finger):
+            log.warning(
+                "The stored master key %s has fingerprint %s, which does not "
+                "match the configured fingerprint %s; removing it",
+                m_pub_fn,
+                stored,
+                finger,
+            )
+            try:
+                os.remove(m_pub_fn)
+            except OSError as exc:
+                # A file lock on Windows, or another process removing the
+                # file first. The next sign-in attempt checks the key again.
+                log.warning("Could not remove %s: %s", m_pub_fn, exc)
 
     def _finger_fail(self, finger, master_key):
         log.critical(
@@ -2337,33 +3867,87 @@ class SAuth(AsyncAuth):
 
 class Crypticle:
     """
-    Authenticated encryption class
+    Authenticated encryption class.
 
-    Encryption algorithm: AES-CBC
-    Signing algorithm: HMAC-SHA256
+    Legacy (default) algorithm pair: AES-192-CBC + HMAC-SHA256.
+    Opt-in CNSA 2.0 pair: AES-256-GCM (AEAD, no separate HMAC) with
+    SHA-384 used wherever a hash enters the derivation.
+
+    The algorithm is selected via ``opts["symmetric_algorithm"]`` (default
+    :data:`AES192_CBC_HMAC_SHA256`) or the explicit ``symmetric_algorithm``
+    constructor kwarg. The default preserves byte-for-byte compatibility
+    with pre-PR behavior.
     """
 
     PICKLE_PAD = b"pickle::"
     AES_BLOCK_SIZE = 16
     SIG_SIZE = hashlib.sha256().digest_size
+    _GCM_NONCE_LEN = 12
+    _GCM_KEY_BYTES = 32  # AES-256
 
-    def __init__(self, opts, key_string, key_size=192, serial=0):
+    def __init__(
+        self, opts, key_string, key_size=None, serial=0, symmetric_algorithm=None
+    ):
+        if symmetric_algorithm is None:
+            symmetric_algorithm = (opts or {}).get(
+                "symmetric_algorithm", AES192_CBC_HMAC_SHA256
+            )
+        if symmetric_algorithm not in VALID_SYMMETRIC_ALGORITHMS:
+            raise UnsupportedAlgorithm(
+                f"Invalid symmetric_algorithm: {symmetric_algorithm}"
+            )
+        self.symmetric_algorithm = symmetric_algorithm
         self.key_string = key_string
-        self.keys = self.extract_keys(self.key_string, key_size)
-        self.key_size = key_size
         self.serial = serial
+        if symmetric_algorithm == AES256_GCM_SHA384:
+            self.key_size = 256
+            self.keys = self._extract_keys_gcm(key_string)
+        else:
+            # Legacy CBC + HMAC. Preserve 192-bit default when caller omits
+            # key_size (matches pre-PR behavior exactly).
+            if key_size is None:
+                key_size = 192
+            self.key_size = key_size
+            self.keys = self.extract_keys(key_string, key_size)
 
     @classmethod
-    def generate_key_string(cls, key_size=192, **kwargs):
-        key = os.urandom(key_size // 8 + cls.SIG_SIZE)
-        b64key = base64.b64encode(key)
-        b64key = b64key.decode("utf-8")
-        # Return data must be a base64-encoded string, not a unicode type
+    def generate_key_string(
+        cls, key_size=192, symmetric_algorithm=AES192_CBC_HMAC_SHA256, **kwargs
+    ):
+        """
+        Generate the raw per-session key material for a ``Crypticle``.
+
+        For the default legacy algorithm, emits ``AES key || HMAC key`` sized
+        to ``key_size // 8 + SIG_SIZE`` (pre-PR behavior, unchanged). For
+        ``AES256_GCM_SHA384``, emits a single 32-byte AES-256 key (GCM
+        handles integrity via the AEAD tag, no HMAC key needed).
+        """
+        if symmetric_algorithm == AES256_GCM_SHA384:
+            key = os.urandom(cls._GCM_KEY_BYTES)
+        else:
+            key = os.urandom(key_size // 8 + cls.SIG_SIZE)
+        b64key = base64.b64encode(key).decode("utf-8")
         return b64key.replace("\n", "")
 
     @classmethod
+    def _extract_keys_gcm(cls, key_string):
+        key = salt.utils.stringutils.to_bytes(base64.b64decode(key_string))
+        if len(key) != cls._GCM_KEY_BYTES:
+            raise AuthenticationError(
+                f"aes-256-gcm key must be {cls._GCM_KEY_BYTES} bytes, got "
+                f"{len(key)}; peer likely configured for a different "
+                "symmetric_algorithm"
+            )
+        return (key, None)
+
+    @classmethod
     def derive_session_key(
-        cls, cluster_pem_bytes, cluster_aes, minion_id, key_size=192
+        cls,
+        cluster_pem_bytes,
+        cluster_aes,
+        minion_id,
+        key_size=192,
+        symmetric_algorithm=AES192_CBC_HMAC_SHA256,
     ):
         """
         Derive a per-minion session key from the cluster RSA private key
@@ -2382,19 +3966,30 @@ class Crypticle:
 
         Returns the same base64-encoded shape as
         :meth:`generate_key_string` so callers can feed it to
-        ``Crypticle(opts, key_string)`` unchanged.
+        ``Crypticle(opts, key_string)`` unchanged. Sized by the configured
+        ``symmetric_algorithm``: 56 bytes for AES-192-CBC + HMAC-SHA256
+        (legacy default), 32 bytes for AES-256-GCM-SHA384 (opt-in).
         """
         if not isinstance(cluster_aes, bytes):
             cluster_aes = salt.utils.stringutils.to_bytes(cluster_aes)
         if not isinstance(cluster_pem_bytes, bytes):
             cluster_pem_bytes = salt.utils.stringutils.to_bytes(cluster_pem_bytes)
-        # SHA-256 of cluster.pem compacts the IKM to 32 bytes with no
-        # security loss and avoids feeding a multi-kilobyte PEM into
-        # HKDF-Extract on every cache miss.
-        ikm = hashlib.sha256(cluster_pem_bytes).digest()
+        # Pick HKDF primitives to match ``symmetric_algorithm``: SHA-384
+        # when AES256-GCM-SHA384 is selected (keeps the CNSA-2.0 posture
+        # SHA-384 end-to-end), SHA-256 for the legacy AES-192-CBC profile.
+        # The IKM is a digest of ``cluster.pem`` to compact the multi-
+        # kilobyte PEM before HKDF-Extract on every cache miss.
+        if symmetric_algorithm == AES256_GCM_SHA384:
+            hash_cls = hashes.SHA384
+            ikm = hashlib.sha384(cluster_pem_bytes).digest()
+            out_len = cls._GCM_KEY_BYTES
+        else:
+            hash_cls = hashes.SHA256
+            ikm = hashlib.sha256(cluster_pem_bytes).digest()
+            out_len = key_size // 8 + cls.SIG_SIZE
         hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=key_size // 8 + cls.SIG_SIZE,
+            algorithm=hash_cls(),
+            length=out_len,
             salt=cluster_aes,
             info=b"salt-cluster-session-key/"
             + salt.utils.stringutils.to_bytes(minion_id),
@@ -2403,14 +3998,48 @@ class Crypticle:
         return base64.b64encode(key).decode("utf-8").replace("\n", "")
 
     @classmethod
-    def write_key(cls, path, key_size=192):
+    def write_key(cls, path, key_size=192, symmetric_algorithm=AES192_CBC_HMAC_SHA256):
         directory = pathlib.Path(path).parent
         with salt.utils.files.set_umask(0o177):
             fd, tmp = tempfile.mkstemp(dir=directory, prefix="aes")
             os.close(fd)
             with salt.utils.files.fopen(tmp, "w") as fp:
-                fp.write(cls.generate_key_string(key_size))
+                fp.write(
+                    cls.generate_key_string(
+                        key_size=key_size, symmetric_algorithm=symmetric_algorithm
+                    )
+                )
             os.rename(tmp, path)
+
+    @classmethod
+    def expected_key_bytes(cls, key_size, symmetric_algorithm):
+        """
+        Decoded key length (bytes) for a given ``symmetric_algorithm``.
+
+        Callers that persist session keys to disk use this to detect a
+        stale key file left by a previous ``symmetric_algorithm`` and
+        regenerate it rather than hand a mis-sized key to ``Crypticle``
+        (which would fail construction in GCM mode or chop silently in
+        CBC-HMAC mode).
+        """
+        if symmetric_algorithm == AES256_GCM_SHA384:
+            return cls._GCM_KEY_BYTES
+        return key_size // 8 + cls.SIG_SIZE
+
+    @classmethod
+    def key_matches_algorithm(cls, key_string, key_size, symmetric_algorithm):
+        """
+        Whether a base64-encoded on-disk key decodes to the length
+        expected for ``symmetric_algorithm``. Returns False for a
+        missing / malformed / wrong-size key.
+        """
+        if not key_string:
+            return False
+        try:
+            raw = base64.b64decode(salt.utils.stringutils.to_bytes(key_string))
+        except (binascii.Error, ValueError):
+            return False
+        return len(raw) == cls.expected_key_bytes(key_size, symmetric_algorithm)
 
     @classmethod
     def read_key(cls, path):
@@ -2428,8 +4057,13 @@ class Crypticle:
 
     def encrypt(self, data):
         """
-        encrypt data with AES-CBC and sign it with HMAC-SHA256
+        Encrypt ``data`` with the selected symmetric algorithm.
+
+        Legacy path: AES-CBC + HMAC-SHA256 (unchanged pre-PR behavior).
+        AEAD path: AES-256-GCM with a fresh 12-byte nonce.
         """
+        if self.symmetric_algorithm == AES256_GCM_SHA384:
+            return self._encrypt_gcm(data)
         aes_key, hmac_key = self.keys
         pad = self.AES_BLOCK_SIZE - len(data) % self.AES_BLOCK_SIZE
         data = data + salt.utils.stringutils.to_bytes(pad * chr(pad))
@@ -2444,8 +4078,13 @@ class Crypticle:
 
     def decrypt(self, data):
         """
-        verify HMAC-SHA256 signature and decrypt data with AES-CBC
+        Inverse of :meth:`encrypt`.
+
+        Legacy path: HMAC-SHA256 verify then AES-CBC decrypt.
+        AEAD path: AES-256-GCM decrypt (tag check happens inside).
         """
+        if self.symmetric_algorithm == AES256_GCM_SHA384:
+            return self._decrypt_gcm(data)
         aes_key, hmac_key = self.keys
         sig = data[-self.SIG_SIZE :]
         data = data[: -self.SIG_SIZE]
@@ -2467,6 +4106,26 @@ class Crypticle:
         decryptor = cipher.decryptor()
         data = decryptor.update(data) + decryptor.finalize()
         return data[: -data[-1]]
+
+    def _encrypt_gcm(self, data):
+        aes_key, _ = self.keys
+        nonce = os.urandom(self._GCM_NONCE_LEN)
+        ct = AESGCM(aes_key).encrypt(nonce, salt.utils.stringutils.to_bytes(data), None)
+        return nonce + ct
+
+    def _decrypt_gcm(self, data):
+        aes_key, _ = self.keys
+        if not isinstance(data, bytes):
+            data = salt.utils.stringutils.to_bytes(data)
+        nonce = data[: self._GCM_NONCE_LEN]
+        ct = data[self._GCM_NONCE_LEN :]
+        try:
+            return AESGCM(aes_key).decrypt(nonce, ct, None)
+        except cryptography.exceptions.InvalidTag as exc:
+            # Mirror the legacy path's exception type so all Crypticle
+            # auth failures look the same to callers.
+            log.debug("Failed to authenticate GCM message")
+            raise AuthenticationError("message authentication failed") from exc
 
     def dumps(self, obj, nonce=None):
         """

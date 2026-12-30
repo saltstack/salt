@@ -19,6 +19,10 @@ GITHUB_FINGERPRINTS = {
     "ssh-ed25519": "f8:38:98:df:0b:ef:57:a4:ee:24:98:5b:a5:98:ac:17:fc:cb:0c:0d:33:3c:c4:af:1d:d9:2b:e1:4b:c2:3a:a5",
 }
 
+GITHUB_ED25519_KEY = (
+    "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+)
+
 
 def check_status():
     """
@@ -135,16 +139,20 @@ class SSHModuleTest(ModuleCase):
     @pytest.mark.slow_test
     def test_recv_known_host_entries(self):
         """
-        Check that known host information is returned from remote host
+        Check that known host information is returned from remote host.
+
+        Uses the ed25519 host key because github.com no longer offers the
+        legacy "ssh-rsa" host-key algorithm to clients that cannot negotiate
+        rsa-sha2-256/512 (OpenSSH < 7.8, e.g. Amazon Linux 2).
         """
         ret = self.run_function(
-            "ssh.recv_known_host_entries", ["github.com"], enc="ssh-rsa"
+            "ssh.recv_known_host_entries", ["github.com"], enc="ssh-ed25519"
         )
         try:
             self.assertNotEqual(ret, None)
-            self.assertEqual(ret[0]["enc"], "ssh-rsa")
-            self.assertEqual(ret[0]["key"], self.key)
-            self.assertEqual(ret[0]["fingerprint"], GITHUB_FINGERPRINTS["ssh-rsa"])
+            self.assertEqual(ret[0]["enc"], "ssh-ed25519")
+            self.assertEqual(ret[0]["key"], GITHUB_ED25519_KEY)
+            self.assertEqual(ret[0]["fingerprint"], GITHUB_FINGERPRINTS["ssh-ed25519"])
         except AssertionError as exc:
             raise AssertionError(f"AssertionError: {exc}. Function returned: {ret}")
 
@@ -239,19 +247,23 @@ class SSHModuleTest(ModuleCase):
     def test_set_known_host(self):
         """
         ssh.set_known_host
+
+        Uses the ed25519 host key because github.com no longer offers the
+        legacy "ssh-rsa" host-key algorithm to clients that cannot negotiate
+        rsa-sha2-256/512 (OpenSSH < 7.8, e.g. Amazon Linux 2).
         """
-        # add ssh-rsa item
+        # add ssh-ed25519 item
         ret = self.run_function(
             "ssh.set_known_host",
             ["root", "github.com"],
-            enc="ssh-rsa",
+            enc="ssh-ed25519",
             config=self.known_hosts,
         )
         try:
             self.assertEqual(ret["status"], "updated")
             self.assertEqual(ret["old"], None)
             self.assertEqual(
-                ret["new"][0]["fingerprint"], GITHUB_FINGERPRINTS["ssh-rsa"]
+                ret["new"][0]["fingerprint"], GITHUB_FINGERPRINTS["ssh-ed25519"]
             )
         except AssertionError as exc:
             raise AssertionError(f"AssertionError: {exc}. Function returned: {ret}")
@@ -262,14 +274,14 @@ class SSHModuleTest(ModuleCase):
             config=self.known_hosts,
         )[0]
         try:
-            self.assertEqual(ret["fingerprint"], GITHUB_FINGERPRINTS["ssh-rsa"])
+            self.assertEqual(ret["fingerprint"], GITHUB_FINGERPRINTS["ssh-ed25519"])
         except AssertionError as exc:
             raise AssertionError(f"AssertionError: {exc}. Function returned: {ret}")
         # add the same item once again
         ret = self.run_function(
             "ssh.set_known_host",
             ["root", "github.com"],
-            enc="ssh-rsa",
+            enc="ssh-ed25519",
             config=self.known_hosts,
         )
         try:
@@ -286,15 +298,24 @@ class SSHModuleTest(ModuleCase):
             self.assertEqual(ret["status"], "updated")
         except AssertionError as exc:
             raise AssertionError(f"AssertionError: {exc}. Function returned: {ret}")
-        # check that all items are exist
+        # check that the two host keys we can always fetch are present.
+        # ssh-rsa may be absent on OpenSSH < 7.8 clients (e.g. Amazon Linux 2)
+        # since github.com stopped offering plain "ssh-rsa" (SHA-1) and only
+        # offers rsa-sha2-256/512 which those clients cannot request.
         ret = self.run_function(
             "ssh.get_known_host_entries",
             ["root", "github.com"],
             config=self.known_hosts,
         )
         try:
-            self.assertEqual(
-                {h["fingerprint"] for h in ret}, set(GITHUB_FINGERPRINTS.values())
+            received = {h["fingerprint"] for h in ret}
+            expected = {
+                GITHUB_FINGERPRINTS["ssh-ed25519"],
+                GITHUB_FINGERPRINTS["ecdsa-sha2-nistp256"],
+            }
+            self.assertTrue(
+                expected <= received,
+                f"expected {expected} to be a subset of received {received}",
             )
         except AssertionError as exc:
             raise AssertionError(f"AssertionError: {exc}. Function returned: {ret}")
