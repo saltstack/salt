@@ -184,6 +184,9 @@ def salt_master_factory(
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         # Use optimized worker pools for integration/scenario tests
         # This demonstrates the worker pool feature and provides better performance
         "worker_pools_enabled": True,
@@ -229,20 +232,37 @@ def salt_master_factory(
             f"{salt_auth_account_2_factory.group_name}%": [
                 "@wheel",
                 "@runner",
+                "@events",
                 "test.*",
             ],
-            salt_netapi_account_factory.username: ["@wheel", "@runner", "test.*"],
-            salt_eauth_account_factory.username: ["@wheel", "@runner", "test.*"],
+            salt_netapi_account_factory.username: [
+                "@wheel",
+                "@runner",
+                "@events",
+                "test.*",
+            ],
+            salt_eauth_account_factory.username: [
+                "@wheel",
+                "@runner",
+                "@events",
+                "test.*",
+            ],
         },
         "auto": {
             salt_netapi_account_factory.username: [
                 "@wheel",
                 "@runner",
+                "@events",
                 "test.*",
                 "grains.*",
             ],
-            salt_auto_account_factory.username: ["@wheel", "@runner", "test.*"],
-            "*": ["@wheel", "@runner", "test.*"],
+            salt_auto_account_factory.username: [
+                "@wheel",
+                "@runner",
+                "@events",
+                "test.*",
+            ],
+            "*": ["@wheel", "@runner", "@events", "test.*"],
         },
     }
 
@@ -499,6 +519,9 @@ def temp_salt_master(
         "publish_signing_algorithm": (
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": ("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
     }
     factory = salt_factories.salt_master_daemon(
         random_string("temp-master-"),

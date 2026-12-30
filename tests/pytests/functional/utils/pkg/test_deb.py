@@ -47,6 +47,38 @@ def test__get_opts():
         assert ret == test["result"]
 
 
+def test__get_opts_arch_add_remove():
+    """
+    "arch+=" and "arch-=" are not "arch=", they must not be read as the
+    architecture list of the entry.
+    """
+    ret = salt.utils.pkg.deb._get_opts(
+        "deb [arch-=i386 arch+=arm64] https://example.com/pub/repos/apt xenial main"
+    )
+    assert "arch" not in ret
+    assert ret["arch-"] == {"full": "arch-=i386", "value": "i386"}
+    assert ret["arch+"] == {"full": "arch+=arm64", "value": "arm64"}
+
+
+def test_SourceEntry_repo_line_arch_add_remove():
+    """
+    Writing an entry back must keep "arch+=" and "arch-=" as they are,
+    and not turn them into "arch=".
+    """
+    lines = [
+        "deb [arch-=i386] https://example.com/pub/repos/apt xenial main\n",
+        "deb [arch+=arm64 signed-by=/etc/apt/keyrings/example.key] https://example.com/pub/repos/apt xenial main\n",
+    ]
+    for line in lines:
+        source = SourceEntry(line, file="/tmp/test.list")
+        assert source.invalid is False
+        assert source.architectures == []
+        assert source.uri == "https://example.com/pub/repos/apt"
+        assert source.dist == "xenial"
+        assert source.comps == ["main"]
+        assert source.repo_line() == line
+
+
 def test_SourceEntry_init():
     source = SourceEntry(
         "deb [arch=amd64 signed-by=/etc/apt/keyrings/example.key] https://example.com/pub/repos/apt xenial main",

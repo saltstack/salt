@@ -106,6 +106,14 @@ def _find_libcrypto():
                 else:
                     lib = glob.glob("/opt/freeware/lib/libcrypto.so*")
                 lib = lib[0] if lib else None
+            else:
+                # find_library needs ldconfig, gcc or ld, which minimal systems
+                # (e.g. Synology DSM) don't ship. The onedir bundles libcrypto
+                # next to its Python.
+                lib = sorted(
+                    glob.glob(os.path.join(sys.prefix, "lib", "libcrypto.so*"))
+                )
+                lib = lib[0] if lib else None
     if not lib:
         raise OSError("Cannot locate OpenSSL libcrypto")
     return lib

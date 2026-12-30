@@ -78,6 +78,9 @@ def master_config(master_opts, transport, root_dir):
         publish_signing_algorithm=(
             "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
         ),
+        # PR #71035 M3: master sig_algo/enc_algo must match minions.
+        signing_algorithm=("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        encryption_algorithm=("OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1"),
         root_dir=str(root_dir),
         worker_pools_enabled=False,
     )

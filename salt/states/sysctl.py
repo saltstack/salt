@@ -32,7 +32,10 @@ def present(name, value, config=None):
     /etc/sysctl.conf
 
     name
-        The name of the sysctl value to edit
+        The name of the sysctl value to edit. On Linux, use slash separators
+        when a name component contains a literal period, for example
+        ``net/ipv4/conf/flannel.1/secure_redirects``. An all-dot spelling
+        would interpret the period in ``flannel.1`` as another separator.
 
     value
         The sysctl value to apply. Make sure to set the value to the correct expected
