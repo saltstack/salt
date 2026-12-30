@@ -3,6 +3,9 @@ Regression test for saltstack/salt#71207 review on
 :class:`salt.master.FileserverUpdate` live-reload (BrianHa94).
 """
 
+import threading
+import time
+
 import pytest
 
 from tests.support.mock import MagicMock, patch
@@ -95,5 +98,61 @@ def test_fileserver_update_exposes_a_refresh_hook(_master_module, tmp_path):
             f"after opts change, buckets lacks the new 30s interval. "
             f"buckets={dict(fu.buckets)}"
         )
+        # The refresh hook must signal the running update threads to
+        # exit so :meth:`run` can respawn them against the new buckets.
+        # Without this, threads keep looping with the stale remote list
+        # and the newly-added remote is never fetched.
+        assert fu._refresh_event.is_set(), (
+            "maybe_refresh_opts reported a change but did not signal "
+            "_refresh_event -- running update threads will keep looping "
+            "with the stale bucket contents"
+        )
     finally:
         fileserver_patch.stop()
+
+
+def test_update_classmethod_honors_stop_event(_master_module):
+    """Regression companion to the ``_refresh_event`` wiring above:
+    :meth:`FileserverUpdate.update` is the thread body spawned from
+    :meth:`run`. Setting the ``stop_event`` from outside must make it
+    exit from its wait call promptly, not wait out the full
+    per-interval sleep.
+
+    Without this, a live-reload on a master with ``gitfs_update_interval``
+    of e.g. 300 seconds would block the respawn-with-new-buckets cycle
+    for up to five minutes.
+    """
+    update_calls = []
+
+    def _update_func(*args):
+        update_calls.append(args)
+
+    backends = {("gitfs", _update_func): ["file:///a"]}
+    stop_event = threading.Event()
+
+    # 60s interval, 60s thread-life cap.
+    thread = threading.Thread(
+        target=_master_module.FileserverUpdate.update,
+        args=(60, backends, 60, stop_event),
+        daemon=True,
+    )
+    started = time.monotonic()
+    thread.start()
+
+    # Give it a beat to run one pass, then signal stop.
+    time.sleep(0.5)
+    stop_event.set()
+    thread.join(timeout=5)
+
+    elapsed = time.monotonic() - started
+    assert not thread.is_alive(), (
+        "FileserverUpdate.update ignored stop_event -- live-reload will "
+        "block for up to the full update interval"
+    )
+    # Must have exited well before the 60s interval wait would end.
+    assert elapsed < 10, (
+        f"FileserverUpdate.update exited after {elapsed:.1f}s; expected "
+        f"stop_event to short-circuit the wait"
+    )
+    # At least the initial _do_update pass should have run.
+    assert update_calls, "update thread exited before running any update cycle"

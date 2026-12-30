@@ -147,6 +147,44 @@ def _include_files_are_parseable(main_conf, paths):
     return True
 
 
+def watched_includes_are_sane(opts):
+    """Return ``True`` if every watched include file parses cleanly.
+
+    This is the same guard :func:`fresh_master_opts` uses internally,
+    exposed for callers that must refuse a destructive op (notably
+    ``clear_old_remotes``) when an include is broken -- even when they
+    are not going through ``fresh_master_opts``.
+
+    The in-process ``fresh_master_opts`` guard protects running
+    daemons: it declines to overwrite the daemon's good in-memory opts
+    when the on-disk include is broken, so the daemon keeps serving
+    from its last-good state. Short-lived subprocesses (``salt-run``,
+    ad-hoc workers) do not have a prior good state -- they load
+    master_config at startup, :func:`salt.config.include_config`
+    silently log-and-skips the broken file, and the resulting opts
+    carry ``ext_pillar: []`` / ``gitfs_remotes: []``. Without this
+    secondary guard the subprocess would then run
+    ``clear_old_remotes([])`` and sweep every clone on disk.
+
+    Callers that mutate on-disk state based on the current opts' remote
+    set should bail out when this returns ``False``: the current opts
+    are untrustworthy and the safest action is no action.
+
+    :param dict opts: Opts dict with a ``conf_file`` key. Missing /
+        nonexistent ``conf_file`` returns ``True`` (test-harness and
+        embedded callers without a disk config pass through).
+    :rtype: bool
+    """
+    config_path = opts.get("conf_file")
+    if not config_path or not os.path.isfile(config_path):
+        return True
+    try:
+        paths = _config_paths(opts)
+    except Exception:  # pylint: disable=broad-except
+        return True
+    return _include_files_are_parseable(config_path, paths)
+
+
 @functools.lru_cache(maxsize=4)
 def _load_opts(config_path, _mtimes_key):
     """Memoized ``master_config`` load.

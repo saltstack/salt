@@ -165,12 +165,18 @@ def _write_snippet(include_dir, body):
 def master(salt_factories, include_dir, tmp_path_factory):
     """A real salt-master with the gitfs and git_pillar backends loaded but
     no remotes configured — the tests add remotes by writing to the include
-    file and assert the master picks them up live."""
+    file and assert the master picks them up live.
+
+    ``gitfs_update_interval`` is shortened to 5 s so the background
+    FileserverUpdate loop can be observed in a reasonable test window
+    (see :py:func:`test_fileserver_update_auto_refills_new_remote`).
+    """
     cache = tmp_path_factory.mktemp("master-cache")
     overrides = {
         "fileserver_backend": ["roots", "gitfs"],
         "gitfs_provider": "gitcli",
         "gitfs_remotes": [],
+        "gitfs_update_interval": 5,
         "git_pillar_provider": "gitcli",
         "ext_pillar": [{"git": []}],
         "include": [str(include_dir / "*.conf")],
@@ -453,6 +459,81 @@ def test_multi_entry_sibling_clones_survive(
     assert (
         len(hash_dirs) >= 2
     ), f"expected at least 2 sibling hash dirs to survive, got {hash_dirs!r}"
+    assert master.pid == start_pid, "master was restarted"
+
+
+def test_fileserver_update_auto_refills_new_remote(master, include_dir, bare_repo_a):
+    """Regression for #71207 review (#1):
+    The running master's ``FileserverUpdate`` background loop must
+    re-fill its interval buckets when the live-reload path picks up a
+    new ``gitfs_remote``. Pre-wiring, ``fill_buckets`` ran once in
+    ``__init__`` and the update threads kept calling
+    ``gitfs.update(remotes=<stale list>)`` forever -- the new remote
+    was never fetched by the background loop, only by ad-hoc
+    ``salt-run fileserver.update`` subprocesses that re-read opts
+    from disk.
+
+    Setup (via the module-scoped master fixture): empty
+    ``gitfs_remotes``, ``gitfs_update_interval: 5``,
+    ``fileserver_interval: 3600`` (default -- threads do not exit
+    early on their own).
+
+    Act: write a new remote into the include file. Do NOT call
+    ``fileserver.update`` -- that would re-read opts in a fresh
+    subprocess and defeat the whole point of this test.
+
+    Assert: the running master's background fetcher clones the new
+    remote on its own within a bounded wait. ``file_list`` run
+    through the same ``salt-run`` subprocess (which re-reads opts
+    and talks to the on-disk cache) sees ``foo.sls`` because the
+    background fetcher put it there.
+
+    The master PID never changes -- the fix is about live state on
+    an already-running master, not a reload-via-restart.
+    """
+    start_pid = master.pid
+    run = master.salt_run_cli()
+    cache = master.config["cachedir"]
+    gitfs_cache = os.path.join(cache, "gitfs")
+    # Capture the pre-state so we don't false-pass against a stale clone
+    # from a previous test in the module (fixtures are module-scoped).
+    before_hash_dirs = set()
+    if os.path.isdir(gitfs_cache):
+        before_hash_dirs = {e for e in os.listdir(gitfs_cache) if e.endswith("=")}
+
+    _write_snippet(
+        include_dir,
+        f"gitfs_remotes:\n  - {bare_repo_a}\n",
+    )
+
+    # Give the running master's FileserverUpdate loop long enough to:
+    #   1) run maybe_refresh_opts (polls ~every 5 s)
+    #   2) refill buckets + signal _refresh_event
+    #   3) respawn threads against the new bucket
+    #   4) complete at least one gitfs.update cycle (clone the new remote)
+    # The 5 s update_interval + 5 s poll cadence puts the worst-case at
+    # ~10-15 s plus clone time. Use a generous 60 s bound.
+    def _new_clone_landed():
+        if not os.path.isdir(gitfs_cache):
+            return False
+        current = {e for e in os.listdir(gitfs_cache) if e.endswith("=")}
+        return bool(current - before_hash_dirs)
+
+    cloned = _wait_for(_new_clone_landed, timeout=60, interval=1)
+    assert cloned, (
+        "running master's FileserverUpdate loop never cloned the new "
+        f"remote. Before: {sorted(before_hash_dirs)}, after: "
+        f"{sorted(e for e in os.listdir(gitfs_cache) if e.endswith('=')) if os.path.isdir(gitfs_cache) else '(no cache dir)'}. "
+        "Live-reload is wired but the running master's fetcher did not "
+        "respawn against the new buckets."
+    )
+
+    # The content must be reachable via file_list -- i.e. the clone is
+    # populated, not just a bare hash dir skeleton.
+    files = run.run("fileserver.file_list", "backend=gitfs").data or []
+    assert (
+        "foo.sls" in files
+    ), f"new remote clone landed but file_list didn't surface it: {files!r}"
     assert master.pid == start_pid, "master was restarted"
 
 

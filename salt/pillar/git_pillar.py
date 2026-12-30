@@ -528,6 +528,23 @@ def ext_pillar(minion_id, pillar, *repos):  # pylint: disable=unused-argument
     else:
         sweep_remotes = list(repos)
         run_sweep = bool(sweep_remotes)
+    # Secondary guard for the sweep: refuse if any watched include file
+    # is unparseable. ``fresh_master_opts`` already shields the
+    # running master's in-process opts, but short-lived subprocesses
+    # (salt-run invoking pillar.show_pillar, ad-hoc workers) load
+    # master_config at startup -- ``include_config`` silently
+    # log-and-skips broken includes, leaving them with
+    # ``ext_pillar: []`` and no prior good state. Without this guard a
+    # typo in an include file turns the next pillar compile into a
+    # wholesale ``clear_old_remotes([])`` and deletes every clone on
+    # disk.
+    if run_sweep and not salt.utils.config_refresh.watched_includes_are_sane(__opts__):
+        log.warning(
+            "git_pillar: skipping clear_old_remotes -- at least one "
+            "watched include file is unparseable; existing clones left "
+            "intact"
+        )
+        run_sweep = False
     if run_sweep:
         try:
             sweeper = salt.utils.gitfs.GitPillar(opts, sweep_remotes)
