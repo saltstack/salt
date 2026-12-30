@@ -26,6 +26,8 @@ def date_cast(date):
         return datetime.datetime.now()
     elif isinstance(date, datetime.datetime):
         return date
+    elif isinstance(date, datetime.date):
+        return datetime.datetime.combine(date, datetime.time())
 
     # fuzzy date
     try:
