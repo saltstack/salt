@@ -1,7 +1,12 @@
 """
 Watch files and translate the changes into salt events
 
-:depends:   - pyinotify Python module >= 0.9.5
+The beacon uses the kernel's inotify interface through the C library
+(``salt.utils.inotify``), so it needs no extra Python modules.
+
+.. versionchanged:: 3008.8
+    The ``pyinotify`` module is no longer needed. It cannot be imported on
+    Python 3.12 and later, which removed the ``asyncore`` module it uses.
 
 :Caution:   Using generic mask options like open, access, ignored, and
             closed_nowrite with reactors can easily cause the reactor
@@ -21,20 +26,15 @@ import os
 import re
 
 import salt.utils.beacons
+import salt.utils.inotify
 
-try:
-    import pyinotify
-
-    HAS_PYINOTIFY = True
-    DEFAULT_MASK = pyinotify.IN_CREATE | pyinotify.IN_DELETE | pyinotify.IN_MODIFY
-    MASKS = {}
-    for var in dir(pyinotify):
-        if var.startswith("IN_"):
-            key = var[3:].lower()
-            MASKS[key] = getattr(pyinotify, var)
-except ImportError:
-    HAS_PYINOTIFY = False
-    DEFAULT_MASK = None
+HAS_INOTIFY = salt.utils.inotify.available()
+DEFAULT_MASK = (
+    salt.utils.inotify.IN_CREATE
+    | salt.utils.inotify.IN_DELETE
+    | salt.utils.inotify.IN_MODIFY
+)
+MASKS = {name[3:].lower(): value for name, value in salt.utils.inotify.FLAGS.items()}
 
 __virtualname__ = "inotify"
 
@@ -42,9 +42,9 @@ log = logging.getLogger(__name__)
 
 
 def __virtual__():
-    if HAS_PYINOTIFY:
+    if HAS_INOTIFY:
         return __virtualname__
-    err_msg = "pyinotify library is missing."
+    err_msg = "inotify is not available on this system."
     log.error("Unable to load inotify beacon: %s", err_msg)
     return False, err_msg
 
@@ -71,8 +71,8 @@ def _get_notifier(config):
     notifier = f"{beacon_name}.notifier"
     if notifier not in __context__:
         __context__["inotify.queue"] = collections.deque()
-        wm = pyinotify.WatchManager()
-        __context__[notifier] = pyinotify.Notifier(wm, _enqueue)
+        wm = salt.utils.inotify.WatchManager()
+        __context__[notifier] = salt.utils.inotify.Notifier(wm, _enqueue)
         if (
             "coalesce" in config
             and isinstance(config["coalesce"], bool)
@@ -236,7 +236,7 @@ def beacon(config):
       events is processed any events are accepted again.
       This option is top-level (at the same level as the path) and therefore
       affects all paths that are being watched. This is due to this option
-      being at the Notifier level in pyinotify.
+      being at the notifier level.
     """
 
     whitelist = ["_beacon_name"]
@@ -342,7 +342,7 @@ def beacon(config):
                         excl.append(list(exclude)[0])
                     else:
                         excl.append(exclude)
-                excl = pyinotify.ExcludeFilter(excl)
+                excl = salt.utils.inotify.ExcludeFilter(excl)
 
             wm.add_watch(path, mask, rec=rec, auto_add=auto_add, exclude_filter=excl)
 
