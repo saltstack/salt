@@ -44,6 +44,7 @@ CLI Example:
 
 import operator
 from functools import reduce  # pylint: disable=redefined-builtin
+from itertools import zip_longest
 
 import salt.output
 import salt.utils.color
@@ -142,7 +143,7 @@ class TableDisplay:
         def row_wrapper(row):
             new_rows = [self.wrapfunc(item).split("\n") for item in row]
             rows = []
-            for item in map(lambda *args: args, *new_rows):
+            for item in zip_longest(*new_rows):
                 if isinstance(item, (tuple, list)):
                     rows.append([substr or "" for substr in item])
                 else:

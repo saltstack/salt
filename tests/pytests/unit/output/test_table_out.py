@@ -44,6 +44,49 @@ def test_output(data):
     )
 
 
+def test_output_keeps_all_lines_of_a_wrapped_cell():
+    """
+    A cell longer than the column width is wrapped onto several lines. All of
+    them must be displayed, even when the other cells of the row are shorter.
+    """
+    data = [
+        {
+            "Food": (
+                "яйца, бекон, колбаса, спам, спам, спам, спам, спам, спам и ещё раз"
+                " спам"
+            ),
+            "Price": 5.99,
+        },
+    ]
+    ret = table_out.output(data)
+    assert ret == (
+        "    ---------------------------------------------------------\n"
+        "    |                      Food                     | Price |\n"
+        "    ---------------------------------------------------------\n"
+        "    | яйца, бекон, колбаса, спам, спам, спам, спам, |  5.99 |\n"
+        "    |           спам, спам и ещё раз спам           |       |\n"
+        "    ---------------------------------------------------------"
+    )
+
+
+def test_output_keeps_all_lines_of_multiline_cells():
+    """
+    Cells of the same row can have a different number of lines. The shorter
+    cells are padded, no line of the longer cells is dropped.
+    """
+    data = [{"Food": "spam\neggs\nbacon", "Note": "one\ntwo"}]
+    ret = table_out.output(data)
+    assert ret == (
+        "    ----------------\n"
+        "    |  Food | Note |\n"
+        "    ----------------\n"
+        "    |  spam | one  |\n"
+        "    |  eggs | two  |\n"
+        "    | bacon |      |\n"
+        "    ----------------"
+    )
+
+
 @pytest.mark.parametrize(
     "rows",
     [
