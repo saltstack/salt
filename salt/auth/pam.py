@@ -89,7 +89,7 @@ try:
     CALLOC.argtypes = [c_uint, c_uint]
 
     STRDUP = LIBC.strdup
-    STRDUP.argstypes = [c_char_p]
+    STRDUP.argtypes = [c_char_p]
     STRDUP.restype = POINTER(c_char)  # NOT c_char_p !!!!
 except Exception:  # pylint: disable=broad-except
     log.trace("Failed to load libc using ctypes", exc_info=True)
