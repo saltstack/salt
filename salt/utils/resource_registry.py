@@ -73,11 +73,20 @@ Lifecycle:
   resource ids to the response wait set.
 
 Freshness: the bank is refreshed only when the minion calls
-``_register_resources_with_master``. Triggers for that are minion start,
-the ``resource_refresh`` event, and ``saltutil.refresh_pillar``. A
-per-resource ``<type>.grains_refresh()`` invocation does **not**
-auto-propagate to the master; the operator-level recipe is to fire
-``resource_refresh`` on the minion event bus.
+``_register_resources_with_master``. Triggers for that are minion start
+/ reconnect and the ``resource_refresh`` event on the minion event bus
+(what ``saltutil.refresh_resources`` fires). A per-resource
+``<type>.grains_refresh()`` invocation does **not** auto-propagate to
+the master; the operator-level recipe is to fire ``resource_refresh``
+on the minion event bus.
+
+The bank is **not** refreshed from ``saltutil.refresh_pillar`` or
+``module_refresh``. A pillar refresh fires on every ``state.apply`` that
+passes a ``pillar`` kwarg (VCF Ops drift-check jobs are the common
+case), and the full inventory walk it used to trigger is both
+unnecessary (the ID set doesn't change with pillar) and expensive
+(2-3 min at vCenter scale). Pillar reads of resource grains use the
+minion's own cached resource state instead.
 """
 
 import json
