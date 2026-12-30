@@ -5702,6 +5702,42 @@ class Minion(MinionBase):
                     delay,
                     exc_info=True,
                 )
+                # Close the half-built pub_channel so the retry starts
+                # fresh.  ``eval_master`` on the next attempt overwrites
+                # ``self.pub_channel`` with a freshly-allocated
+                # ``AsyncPubChannel`` (new ZMQ Context + SUB socket +
+                # SaltEvent + on_recv closure); without this cleanup the
+                # previous attempt's channel is orphaned on the ioloop
+                # with its recv callback still armed, leaking ~10-20 MB
+                # per retry (verified against the marathon_outage_30m
+                # resiliency scenario).  Mirrors the
+                # ``__master_disconnected`` event handler's close path.
+                # ``AsyncPubChannel`` has no ``close_async``; sync
+                # ``close()`` is correct.
+                if getattr(self, "pub_channel", None) is not None:
+                    try:
+                        self.pub_channel.on_recv(None)
+                    except Exception:  # pylint: disable=broad-except
+                        log.debug(
+                            "Error clearing pub_channel on_recv",
+                            exc_info=True,
+                        )
+                    if hasattr(self.pub_channel, "auth"):
+                        try:
+                            self.pub_channel.auth.invalidate()
+                        except Exception:  # pylint: disable=broad-except
+                            log.debug(
+                                "Error invalidating pub_channel.auth",
+                                exc_info=True,
+                            )
+                    try:
+                        self.pub_channel.close()
+                    except Exception:  # pylint: disable=broad-except
+                        log.debug(
+                            "Error closing half-built pub_channel",
+                            exc_info=True,
+                        )
+                    self.pub_channel = None
                 # Close the half-built req_channel so the retry starts
                 # fresh (a torn-down RequestClient refuses re-connect).
                 if getattr(self, "req_channel", None) is not None:

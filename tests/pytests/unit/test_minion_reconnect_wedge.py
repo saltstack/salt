@@ -349,3 +349,128 @@ async def test_disconnect_rebuild_retry_self_reschedules(opts, ioloop_mock, capl
     ), "Each of 3 failures must emit exactly one WARNING log"
     for rec in warning_records:
         assert rec.exc_info is not None, "Every retry WARNING must carry a traceback"
+
+
+# ----------------------------------------------------------------------
+# Test 5 -- the retry wrapper's except-arm must close the previous
+# attempt's ``pub_channel`` BEFORE the next retry runs.  Without this
+# cleanup, ``eval_master()`` on the next attempt overwrites
+# ``self.pub_channel`` with a freshly-allocated ``AsyncPubChannel``
+# (new ZMQ Context + SUB socket + SaltEvent + on_recv closure) and the
+# previous channel is orphaned on the ioloop with its recv callback
+# still armed, leaking ~10-20 MB per retry.  Reproduced as a
+# +150-205 MB RSS regression on the marathon_outage_30m resiliency
+# scenario (CI run 52377707122).
+#
+# Scenario: 3 consecutive rebuild failures.  On each failure the
+# wrapper must call the OLD pub_channel's ``on_recv(None)``,
+# ``auth.invalidate()``, ``close()``, then null it.  The next retry's
+# ``eval_master`` assigns a fresh pub_channel mock.  After the 3rd
+# retry, ``self.pub_channel`` references ONLY the newest mock; the two
+# prior mocks must each have been closed exactly once and are no
+# longer reachable through ``self.pub_channel``.
+# ----------------------------------------------------------------------
+async def test_disconnect_rebuild_retry_closes_stale_pub_channel(
+    opts, ioloop_mock, caplog
+):
+    stub = _MinionStub(opts, ioloop_mock)
+
+    # Replace the default pub_channel on the stub with a distinct mock
+    # for attempt 1, so we can track the initial channel independently
+    # from the ones ``fake_rebuild`` installs on subsequent attempts.
+    attempt1_pub = MagicMock(name="pub_channel_attempt1")
+    attempt1_pub.on_recv = MagicMock()
+    attempt1_pub.close = MagicMock()
+    attempt1_pub.auth = MagicMock()
+    attempt1_pub.auth.invalidate = MagicMock()
+    stub.pub_channel = attempt1_pub
+
+    # Build three distinct pub_channel mocks that successive
+    # ``eval_master`` calls (modeled here via ``fake_rebuild``) will
+    # install on the stub.  Attempts 2 and 3 fail; attempt 4 succeeds.
+    pub_channels = []
+    for i in range(2, 5):
+        pc = MagicMock(name=f"pub_channel_attempt{i}")
+        pc.on_recv = MagicMock()
+        pc.close = MagicMock()
+        pc.auth = MagicMock()
+        pc.auth.invalidate = MagicMock()
+        pub_channels.append(pc)
+
+    attempt = {"n": 0}
+
+    async def fake_rebuild(data, failback):
+        attempt["n"] += 1
+        if attempt["n"] <= 3:
+            # Simulate ``eval_master`` overwriting ``self.pub_channel``
+            # with a freshly-allocated channel before the follow-on
+            # send raises.  This is exactly the step that leaks in
+            # production when the except-arm does not close the prior
+            # channel first.
+            stub.req_channel = MagicMock()
+            stub.req_channel.close_async = AsyncMock()
+            stub.pub_channel = pub_channels[attempt["n"] - 1]
+            raise salt.exceptions.SaltReqTimeoutError(f"attempt{attempt['n']}")
+        # Attempt 4: rebuild succeeds; pub_channel is the final mock
+        # from the pub_channels list.  Not strictly needed for this
+        # test but keeps behavior symmetrical with the retry test.
+        stub.connected = True
+        stub.req_channel = MagicMock()
+
+    stub._reconnect_rebuild = fake_rebuild
+
+    caplog.set_level(logging.WARNING, logger="salt.minion")
+    data = {"master": opts["master"]}
+
+    # Attempt 1: starts with attempt1_pub installed on the stub;
+    # ``fake_rebuild`` raises after swapping in pub_channels[0].  The
+    # wrapper's except-arm must close pub_channels[0] (the just-
+    # installed, half-built channel) before scheduling the retry.
+    await salt.minion.Minion._reconnect_rebuild_with_retry(stub, data, failback=False)
+    assert attempt["n"] == 1
+    # After attempt 1's except-arm:
+    #   - pub_channels[0] (the half-built channel) was closed
+    #   - self.pub_channel is None (ready for attempt 2's eval_master)
+    assert pub_channels[0].on_recv.call_count == 1
+    pub_channels[0].on_recv.assert_called_once_with(None)
+    assert pub_channels[0].auth.invalidate.call_count == 1
+    assert pub_channels[0].close.call_count == 1
+    assert (
+        stub.pub_channel is None
+    ), "self.pub_channel must be nulled after except-arm cleanup"
+    # The original (pre-retry) pub_channel we installed on the stub was
+    # replaced by ``fake_rebuild`` BEFORE the raise, so it is not the
+    # object that gets closed; just assert it is no longer referenced.
+    assert stub.pub_channel is not attempt1_pub
+
+    # Attempt 2: ``fake_rebuild`` installs pub_channels[1] then raises;
+    # the except-arm closes pub_channels[1].  pub_channels[0] must NOT
+    # be closed a second time.
+    await _recorded_callbacks(ioloop_mock)[0]()
+    assert attempt["n"] == 2
+    assert pub_channels[1].on_recv.call_count == 1
+    pub_channels[1].on_recv.assert_called_once_with(None)
+    assert pub_channels[1].auth.invalidate.call_count == 1
+    assert pub_channels[1].close.call_count == 1
+    # pub_channels[0] untouched by attempt 2's cleanup.
+    assert pub_channels[0].on_recv.call_count == 1
+    assert pub_channels[0].close.call_count == 1
+    assert stub.pub_channel is None
+    assert stub.pub_channel is not pub_channels[0]
+    assert stub.pub_channel is not pub_channels[1]
+
+    # Attempt 3: same pattern -- pub_channels[2] is installed then
+    # closed by the except-arm.  Prior channels unchanged.
+    await _recorded_callbacks(ioloop_mock)[1]()
+    assert attempt["n"] == 3
+    assert pub_channels[2].on_recv.call_count == 1
+    pub_channels[2].on_recv.assert_called_once_with(None)
+    assert pub_channels[2].auth.invalidate.call_count == 1
+    assert pub_channels[2].close.call_count == 1
+    # Prior channels: still exactly one close each.
+    assert pub_channels[0].close.call_count == 1
+    assert pub_channels[1].close.call_count == 1
+    assert stub.pub_channel is None
+
+    # Three retry schedulings so far (one per failed attempt).
+    assert ioloop_mock.call_later.call_count == 3
