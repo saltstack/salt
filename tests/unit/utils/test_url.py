@@ -436,6 +436,15 @@ class UrlTestCase(TestCase):
             result = salt.utils.url.redact_http_basic_auth(sensitive_output)
             self.assertEqual(result, sanitized)
 
+    def test_redact_http_basic_auth_does_not_span_urls(self):
+        output = (
+            "https://github.com/org/repo.git@v1.0 from https://user:pw@example.com/x"
+        )
+        expected = (
+            "https://github.com/org/repo.git@v1.0 from https://<redacted>@example.com/x"
+        )
+        self.assertEqual(salt.utils.url.redact_http_basic_auth(output), expected)
+
     def test_redact_non_auth_output(self):
         non_auth_output = "This is just normal output"
         self.assertEqual(
