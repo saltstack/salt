@@ -152,8 +152,8 @@ beacon to monitor a file for changes, and then restores the file to its
 original contents if a change was made.
 
 .. note::
-    The inotify beacon requires Pyinotify on the minion, install it using
-    ``salt myminion pkg.install python-inotify``.
+    The inotify beacon works on minions whose kernel supports inotify, such as
+    Linux. It needs no extra Python modules.
 
 Create Watched File
 -------------------

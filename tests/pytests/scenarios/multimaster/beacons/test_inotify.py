@@ -5,21 +5,16 @@ import time
 import pytest
 
 import salt.config
+import salt.utils.inotify
 import salt.version
-
-try:
-    import pyinotify  # pylint: disable=unused-import
-
-    HAS_PYINOTIFY = True
-except ImportError:
-    HAS_PYINOTIFY = False
-
 
 log = logging.getLogger(__name__)
 
 pytestmark = [
     pytest.mark.slow_test,
-    pytest.mark.skipif(HAS_PYINOTIFY is False, reason="pyinotify is not available"),
+    pytest.mark.skipif(
+        not salt.utils.inotify.available(), reason="inotify is not available"
+    ),
     pytest.mark.skipif(
         salt.utils.platform.is_freebsd(),
         reason="Skip on FreeBSD, IN_CREATE event is not supported",
