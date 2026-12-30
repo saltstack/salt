@@ -5633,7 +5633,7 @@ class Minion(MinionBase):
           a silent wedge into a logged :py:exc:`asyncio.TimeoutError`
           + scheduled retry.
 
-        * **Infinite self-rescheduling retry** -- on
+        * **Self-rescheduling retry with cap** -- on
           ``(SaltClientError, SaltReqTimeoutError, asyncio.TimeoutError)``
           the half-built ``req_channel`` is closed, ``self.connected``
           is honestly left at ``False``, the ``__master_alive_<master>``
@@ -5643,7 +5643,12 @@ class Minion(MinionBase):
           ``self.io_loop.call_later`` on this same wrapper.  The retry
           bypasses the ``if self.connected:`` gate on the disconnect-
           event arm; it is the actual retry path (the re-installed
-          schedule is belt-and-braces).
+          schedule is belt-and-braces).  After
+          ``reconnect_rebuild_tries`` consecutive failures (default
+          ``5``; ``-1`` = unlimited) the wrapper logs CRITICAL, flips
+          ``self.restart = True`` and stops the ioloop so the
+          supervisor respawns the minion -- bounding the master-side
+          auth-handshake state leak a wedged minion accumulates.
 
         * **Exponential backoff, capped** -- ``delay = min(base *
           2 ** (attempt - 1), base * 10)`` where ``base =
@@ -5779,12 +5784,39 @@ class Minion(MinionBase):
                         name=master_event(type="alive", master=self.opts["master"]),
                         schedule=alive_schedule,
                     )
+                # Operator-visible retry cap.  Without this, a wedged
+                # reconnect loop lands an auth-handshake on master per
+                # attempt -- master-side session state accumulates and
+                # drives a measurable RSS leak (CI run 52734488951:
+                # +16.5 KB/s over the 10 KB/s threshold).  When the cap
+                # is hit, log CRITICAL, flip ``self.restart = True`` and
+                # stop the ioloop so the supervisor respawns us clean.
+                # ``-1`` preserves the pre-cap infinite-retry behavior
+                # as an operator escape hatch.
+                max_tries = self.opts.get("reconnect_rebuild_tries", 5)
+                if max_tries >= 0 and self._reconnect_rebuild_attempts >= max_tries:
+                    log.critical(
+                        "Reconnect to %s exhausted after %d attempts; "
+                        "marking minion for supervisor respawn",
+                        self.opts["master"],
+                        self._reconnect_rebuild_attempts,
+                    )
+                    self.restart = True
+                    try:
+                        self.io_loop.stop()
+                    except Exception:  # pylint: disable=broad-except
+                        log.debug(
+                            "Error stopping io_loop on retry exhaustion",
+                            exc_info=True,
+                        )
+                    return
                 # Direct retry via io_loop.call_later bypasses the
                 # ``if self.connected:`` gate on the disconnect-event
-                # arm.  Retry is infinite and self-rescheduling (this
-                # same wrapper is the callback) until the rebuild
-                # succeeds.  On success, _reconnect_rebuild_attempts
-                # resets to 0 at the bottom of this coroutine.
+                # arm.  Retry self-reschedules (this same wrapper is the
+                # callback) until the rebuild succeeds or
+                # ``reconnect_rebuild_tries`` is hit.  On success,
+                # _reconnect_rebuild_attempts resets to 0 at the bottom
+                # of this coroutine.
                 self.io_loop.call_later(
                     delay,
                     lambda: asyncio.ensure_future(

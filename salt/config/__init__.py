@@ -1311,6 +1311,13 @@ VALID_OPTS = immutabletypes.freeze(
         # request_channel_timeout x request_channel_tries + 60 =
         # worst-case send budget for two sequential send() calls.
         "reconnect_rebuild_timeout": int,
+        # Max consecutive reconnect-rebuild failures before the minion
+        # marks itself for supervisor respawn.  ``-1`` = infinite retries
+        # (pre-cap behavior).  Prevents runaway master-side state
+        # accumulation (auth-handshake RSS leak) when a minion wedges
+        # against an unreachable master; supervisor restart drops all
+        # half-built channels and re-enters eval_master clean.
+        "reconnect_rebuild_tries": int,
         # RSA encryption for minion
         "encryption_algorithm": str,
         # RSA signing for minion
@@ -1406,6 +1413,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "request_channel_timeout": 60,
         "request_channel_tries": 3,
         "reconnect_rebuild_timeout": 420,
+        "reconnect_rebuild_tries": 5,
         "gpg_cache": False,
         "gpg_cache_ttl": 86400,
         "gpg_cache_backend": "disk",

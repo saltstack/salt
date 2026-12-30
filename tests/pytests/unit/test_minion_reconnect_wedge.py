@@ -474,3 +474,102 @@ async def test_disconnect_rebuild_retry_closes_stale_pub_channel(
 
     # Three retry schedulings so far (one per failed attempt).
     assert ioloop_mock.call_later.call_count == 3
+
+
+# ----------------------------------------------------------------------
+# Test 6 -- retry cap honored.  After ``reconnect_rebuild_tries``
+# consecutive failures the wrapper must log CRITICAL, flip
+# ``self.restart = True`` and stop the ioloop so the supervisor
+# respawns the minion.  No further ``call_later`` retry is scheduled.
+#
+# Motivation: without the cap, a wedged reconnect loop lands an auth
+# handshake on master per attempt and master-side session state
+# accumulates into a measurable RSS leak (CI run 52734488951 tripped
+# the 10 KB/s threshold at +16.5 KB/s).  The cap converts "infinite
+# silent leak" into "fail-fast respawn".
+# ----------------------------------------------------------------------
+async def test_disconnect_rebuild_retry_cap_triggers_respawn(opts, ioloop_mock, caplog):
+    opts["reconnect_rebuild_tries"] = 3
+    stub = _MinionStub(opts, ioloop_mock)
+    # ``io_loop.stop`` must be a MagicMock on the ioloop so the assertion
+    # ``assert_called_once`` is meaningful.  ioloop_mock is already a
+    # MagicMock, so .stop is auto-mocked.
+
+    async def always_fail(data, failback):
+        stub.req_channel = MagicMock()
+        stub.req_channel.close_async = AsyncMock()
+        raise salt.exceptions.SaltReqTimeoutError("always")
+
+    stub._reconnect_rebuild = always_fail
+
+    caplog.set_level(logging.CRITICAL, logger="salt.minion")
+    data = {"master": opts["master"]}
+
+    # Attempt 1 -- failure, retry scheduled.
+    await salt.minion.Minion._reconnect_rebuild_with_retry(stub, data, failback=False)
+    assert stub._reconnect_rebuild_attempts == 1
+    assert ioloop_mock.call_later.call_count == 1
+    assert stub.restart is False
+
+    # Attempt 2 -- failure, retry scheduled.
+    await _recorded_callbacks(ioloop_mock)[0]()
+    assert stub._reconnect_rebuild_attempts == 2
+    assert ioloop_mock.call_later.call_count == 2
+    assert stub.restart is False
+
+    # Attempt 3 -- failure.  Counter hits cap (3); no more retry, flip
+    # restart + stop ioloop.
+    await _recorded_callbacks(ioloop_mock)[1]()
+    assert stub._reconnect_rebuild_attempts == 3
+    # No new call_later scheduled by the cap arm.
+    assert (
+        ioloop_mock.call_later.call_count == 2
+    ), "After cap, no further retry must be scheduled"
+    assert stub.restart is True, "self.restart must be True at the cap"
+    ioloop_mock.stop.assert_called_once()
+
+    # CRITICAL log carries attempt count.
+    critical_records = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.CRITICAL and "exhausted" in r.getMessage()
+    ]
+    assert critical_records, "CRITICAL log must fire at cap"
+    assert "exhausted after 3 attempts" in critical_records[0].getMessage()
+
+
+# ----------------------------------------------------------------------
+# Test 7 -- infinite-retry escape hatch.  ``reconnect_rebuild_tries =
+# -1`` preserves the pre-cap behavior: unlimited self-rescheduling
+# retries, no CRITICAL log, no supervisor respawn.
+# ----------------------------------------------------------------------
+async def test_disconnect_rebuild_retry_cap_disabled_with_negative_one(
+    opts, ioloop_mock, caplog
+):
+    opts["reconnect_rebuild_tries"] = -1
+    stub = _MinionStub(opts, ioloop_mock)
+
+    async def always_fail(data, failback):
+        stub.req_channel = MagicMock()
+        stub.req_channel.close_async = AsyncMock()
+        raise salt.exceptions.SaltReqTimeoutError("always")
+
+    stub._reconnect_rebuild = always_fail
+
+    caplog.set_level(logging.WARNING, logger="salt.minion")
+    data = {"master": opts["master"]}
+
+    # Attempt 1 (direct) + 9 (via recorded callbacks) = 10 failures.
+    await salt.minion.Minion._reconnect_rebuild_with_retry(stub, data, failback=False)
+    for i in range(9):
+        await _recorded_callbacks(ioloop_mock)[i]()
+
+    assert stub._reconnect_rebuild_attempts == 10
+    assert (
+        ioloop_mock.call_later.call_count == 10
+    ), "With tries=-1 every failure must schedule another retry"
+    assert stub.restart is False, "Escape hatch must NOT mark for respawn"
+    ioloop_mock.stop.assert_not_called()
+
+    critical_records = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+    assert not critical_records, "No CRITICAL log in infinite-retry mode"
