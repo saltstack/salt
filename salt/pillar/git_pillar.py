@@ -512,11 +512,23 @@ def ext_pillar(minion_id, pillar, *repos):  # pylint: disable=unused-argument
     # equivalent. The sweep must cover ALL live ``- git:`` entries, not
     # just this call's ``repos`` -- otherwise sibling entries' clones
     # look like orphans and get deleted every compile (Brian #4).
+    #
+    # When the live config intentionally has no remotes (e.g. the last
+    # ``- git:`` entry was edited to ``[]``), sweep with an empty remote
+    # set -- that's the removal case, and every cached clone on disk is
+    # an orphan. Only skip the sweep when we have no live information
+    # at all AND no caller-supplied ``repos`` to sweep against, which
+    # would leave us with nothing to anchor the sweep.
     all_live_remotes = []
     for entry in live_entries:
         all_live_remotes.extend(entry)
-    sweep_remotes = all_live_remotes or list(repos)
-    if sweep_remotes:
+    if live_entries:
+        sweep_remotes = all_live_remotes
+        run_sweep = True
+    else:
+        sweep_remotes = list(repos)
+        run_sweep = bool(sweep_remotes)
+    if run_sweep:
         try:
             sweeper = salt.utils.gitfs.GitPillar(opts, sweep_remotes)
             sweeper.clear_old_remotes()
