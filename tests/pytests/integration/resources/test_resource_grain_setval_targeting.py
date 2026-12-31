@@ -52,6 +52,24 @@ def _poll_for_grain(salt_master, srn, key, expected, timeout=30):
 _ABSENT = object()
 
 
+def _trigger_master_sync(salt_cli):
+    """Force the managing minion to re-register its resource grains.
+
+    Post-#71263 the grain write paths (``setval`` / ``setvals`` /
+    ``append`` / ``delval``) no longer auto-fire
+    ``saltutil.refresh_resources``, so a test that observes the
+    master's ``resource_grains`` bank after a mutation must trigger
+    the register explicitly. This matches stock
+    ``salt.modules.grains.setval`` semantics where the master's cache
+    is only picked up on a later refresh.
+    """
+    salt_cli.run(
+        "saltutil.refresh_resources",
+        minion_tgt=MINION_ID,
+        _timeout=30,
+    )
+
+
 @pytest.fixture
 def clean_overlay(salt_master, salt_cli, salt_minion):
     """
@@ -102,9 +120,10 @@ def test_setval_then_grain_target_matches_only_that_sr(
         "grains.setval", "marker", "primary", minion_tgt=target, _timeout=60
     )
     assert ret.returncode == 0, ret
+    _trigger_master_sync(salt_cli)
 
     # Wait for the master's resource_grains bank to see the overlay
-    # propagated by the minion's background _register_resources_with_master.
+    # propagated by the explicit saltutil.refresh_resources above.
     assert _poll_for_grain(
         salt_master, f"dummy:{target}", "marker", "primary", timeout=30
     ), f"Master never saw marker=primary on {target} within 30s"
@@ -148,6 +167,7 @@ def test_destructive_setval_removes_match(salt_minion, salt_cli, clean_overlay):
         "grains.setval", "marker", "primary", minion_tgt=target, _timeout=60
     )
     assert ret.returncode == 0, ret
+    _trigger_master_sync(salt_cli)
     assert _poll_for_grain(
         salt_master, f"dummy:{target}", "marker", "primary", timeout=30
     ), f"Master never saw marker=primary on {target} within 30s"
@@ -168,6 +188,7 @@ def test_destructive_setval_removes_match(salt_minion, salt_cli, clean_overlay):
         _timeout=60,
     )
     assert ret.returncode == 0, ret
+    _trigger_master_sync(salt_cli)
 
     # Poll the bank for the key to disappear.
     assert _poll_for_grain(
@@ -210,6 +231,7 @@ def test_setval_scalar_types_targetable(salt_minion, salt_cli, clean_overlay):
             "grains.setval", key, cli_val, minion_tgt=target, _timeout=60
         )
         assert ret.returncode == 0, (target, key, ret)
+    _trigger_master_sync(salt_cli)
 
     # Wait for every overlay to land in the master's bank. Values are
     # whatever salt's string->scalar coercion produced on the minion.
