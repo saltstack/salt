@@ -239,8 +239,7 @@ class SaltCMD(salt.utils.parsers.SaltCMDOptionParser):
                 failing_returns = [
                     full_ret
                     for full_ret in ret.values()
-                    if self._get_retcode(full_ret)
-                    != salt.defaults.exitcodes.EX_OK
+                    if self._get_retcode(full_ret) != salt.defaults.exitcodes.EX_OK
                 ]
                 if failing_returns and all(
                     self._is_empty_state_return(full_ret)
@@ -250,7 +249,9 @@ class SaltCMD(salt.utils.parsers.SaltCMDOptionParser):
                         "ERROR: No states were found for the targeted minions\n"
                     )
                 else:
-                    sys.stderr.write("ERROR: Minions returned with non-zero exit code\n")
+                    sys.stderr.write(
+                        "ERROR: Minions returned with non-zero exit code\n"
+                    )
                 sys.exit(salt.defaults.exitcodes.EX_GENERIC)
 
         except (
@@ -600,10 +601,14 @@ class SaltCMD(salt.utils.parsers.SaltCMDOptionParser):
     def _is_empty_state_return(full_ret):
         """Return whether a minion only reports that no states were found."""
         state_ret = full_ret.get("ret") if isinstance(full_ret, dict) else None
-        return isinstance(state_ret, dict) and bool(state_ret) and all(
-            isinstance(result, dict)
-            and result.get("comment") == "No states found for this minion"
-            for result in state_ret.values()
+        return (
+            isinstance(state_ret, dict)
+            and bool(state_ret)
+            and all(
+                isinstance(result, dict)
+                and result.get("comment") == "No states found for this minion"
+                for result in state_ret.values()
+            )
         )
 
     def _format_error(self, minion_error):
