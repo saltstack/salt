@@ -5,7 +5,6 @@ Render the pillar data
 import collections
 import contextvars
 import copy
-import datetime
 import fnmatch
 import logging
 import sys
