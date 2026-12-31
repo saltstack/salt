@@ -3631,6 +3631,27 @@ def test_kernelparams_return_windows():
                 ]
             },
         ),
+        (
+            "root=UUID=1782601d-4dea-4310-a3fa-d64d03ee51fd rootflags=subvol=@root ro",
+            {
+                "kernelparams": [
+                    ("root", "UUID=1782601d-4dea-4310-a3fa-d64d03ee51fd"),
+                    ("rootflags", "subvol=@root"),
+                    ("ro", None),
+                ]
+            },
+        ),
+        (
+            r"\EFI\ubuntu\vmlinuz initrd=EFI\ubuntu\initrd.img",
+            {
+                "kernelparams": [
+                    (r"\EFI\ubuntu\vmlinuz", None),
+                    ("initrd", r"EFI\ubuntu\initrd.img"),
+                ]
+            },
+        ),
+        ("param=it's", {"kernelparams": [("param", "it's")]}),
+        ("param=", {"kernelparams": [("param", "")]}),
     ),
 )
 def test_kernelparams_return_linux(cmdline, expectation):
