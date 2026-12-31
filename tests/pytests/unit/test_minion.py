@@ -5374,6 +5374,72 @@ async def test_pillar_refresh_marks_request_as_regular_fetch():
     assert kwargs["clean_cache"] is True
 
 
+async def test_pillar_refresh_does_not_register_resources():
+    """Regression: pillar_refresh must not trigger a full resource
+    re-registration with the master.
+
+    Context: every ``state.apply`` that passes a ``pillar`` kwarg
+    (VCF Ops drift-check jobs are the common case) fires a
+    pillar_refresh on the minion. If pillar_refresh awaits
+    ``_register_resources_with_master``, each such ``state.apply``
+    serialises behind a full inventory walk -- 2-3 minutes at
+    vCenter scale -- for no correctness benefit: resource identity
+    lives in ``resource_types`` + per-type discovery, not in pillar.
+    Pillar reads of resource grains use the minion's cached state.
+
+    Re-registration continues to fire on minion start / reconnect
+    and on the ``resource_refresh`` event -- just not on pillar
+    refreshes.
+    """
+    minion = MagicMock(
+        opts={
+            "grains": {},
+            "id": "m1",
+            "saltenv": "base",
+            "pillarenv": "dev",
+            "pillar": {},
+        },
+        connected=True,
+    )
+    pillar = MagicMock()
+    pillar.compile_pillar = AsyncMock(return_value={})
+    pillar.aclose = AsyncMock()
+    register = AsyncMock()
+    minion._register_resources_with_master = register
+    with patch("salt.pillar.get_async_pillar", return_value=pillar):
+        with patch("salt.utils.event.get_event"):
+            await salt.minion.Minion.pillar_refresh(minion)
+    register.assert_not_called()
+
+
+def test_resource_refresh_handler_still_registers():
+    """Explicit ``resource_refresh`` event still registers.
+
+    Pairs with ``test_pillar_refresh_does_not_register_resources``:
+    removing the pillar coupling must not break the dedicated path.
+    ``saltutil.refresh_resources`` fires the ``resource_refresh``
+    event on the minion bus; the handler at
+    ``MinionManager.handle_event`` re-builds the resource loaders and
+    kicks ``_register_resources_with_master`` in the background.
+    Rather than exercise the whole dispatch tree we assert the
+    handler source carries both calls -- the behaviour that would
+    regress if someone also deletes this path by accident.
+    """
+    import inspect
+
+    src = inspect.getsource(salt.minion.Minion.handle_event)
+    marker = 'tag.startswith("resource_refresh")'
+    idx = src.index(marker)
+    # Look at the branch body (the handler for resource_refresh)
+    branch = src[idx : idx + 800]
+    assert "_refresh_resource_loaders" in branch
+    assert "_register_resources_with_master" in branch
+    assert "_spawn_background" in branch, (
+        "resource_refresh must stay backgrounded; promoting it to an "
+        "await would re-introduce the 2-3 min block"
+    )
+
+
 def _tune_in_manager(loop, spawn):
     """
     The parts of a MinionManager that ``tune_in`` uses, without building a real one.

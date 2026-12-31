@@ -5255,12 +5255,22 @@ class Minion(MinionBase):
                     # Proxy-scoped so a regular minion pays no extra rebuild.
                     self.module_refresh(force_refresh)
 
-                # Re-register resources with the master.  Inventory lives
-                # in minion opts (``resource_types`` + per-type keys), not
-                # in pillar -- a pillar refresh does not change the ID
-                # set, but we still re-stream so transient loader state
-                # (e.g. newly synced resource modules) is picked up.
-                await self._register_resources_with_master()
+                # Resource re-registration is deliberately NOT triggered
+                # here. A pillar refresh is (a) frequent -- any state.apply
+                # that passes a ``pillar`` kwarg forces one -- and (b)
+                # unrelated to the minion's resource identity: inventory
+                # lives in ``resource_types`` + per-type discovery, not
+                # in pillar. Doing a full re-register on every pillar
+                # refresh is a two-way problem: it serialises every such
+                # job behind an inventory walk (2-3 min at vCenter scale),
+                # and it yields nothing useful because the ID set hasn't
+                # changed. Pillar reads of resource grains use the
+                # minion's own cached resource state. Re-registration
+                # happens only on minion start / reconnect or on an
+                # explicit ``saltutil.refresh_resources`` -- which fires
+                # the ``resource_refresh`` event, handled in the
+                # background in ``Minion.handle_event``'s
+                # ``elif tag.startswith("resource_refresh")`` branch.
             finally:
                 # See ``_post_master_init`` for why aclose is preferred
                 # over sync destroy on ioloop-owning callers.

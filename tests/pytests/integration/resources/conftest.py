@@ -212,10 +212,22 @@ def sync_resources_and_refresh(salt_call_cli, timeout=120):
 
     Used by tests that mutate the dynamic_test ids file or pillar and
     need the master to pick up the change.
+
+    Post-#71263: ``saltutil.refresh_pillar`` no longer awaits
+    ``_register_resources_with_master`` -- pillar refreshes and
+    resource re-registration are independent paths. Callers that
+    need the master's resource_grains bank updated after a pillar
+    mutation must trigger the register explicitly via
+    ``saltutil.refresh_resources``.
     """
     ret = salt_call_cli.run("saltutil.sync_resources", _timeout=timeout)
     assert ret.returncode == 0, ret
     ret = salt_call_cli.run("saltutil.refresh_pillar", wait=True, _timeout=timeout)
+    assert ret.returncode == 0, ret
+    # Explicit register -- see docstring above. The event fires on the
+    # minion bus and :meth:`Minion.handle_event` dispatches the register
+    # to a background task, so a short sleep below lets it land.
+    ret = salt_call_cli.run("saltutil.refresh_resources", _timeout=timeout)
     assert ret.returncode == 0, ret
     # Allow the background _register_resources_with_master to land.
     time.sleep(3)

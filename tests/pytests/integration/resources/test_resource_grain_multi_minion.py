@@ -26,6 +26,24 @@ _OVERLAY_KEYS = ("marker", "color")
 _ABSENT = object()
 
 
+def _trigger_master_sync(salt_cli, managing_minion_id):
+    """Force the managing minion to re-register its resource grains.
+
+    Post-#71263 the grain write paths (``setval`` / ``setvals`` /
+    ``append`` / ``delval``) no longer auto-fire
+    ``saltutil.refresh_resources``, so a test that observes the
+    master's ``resource_grains`` bank after a mutation must trigger
+    the register explicitly. This matches stock
+    ``salt.modules.grains.setval`` semantics where the master's cache
+    is only picked up on a later refresh.
+    """
+    salt_cli.run(
+        "saltutil.refresh_resources",
+        minion_tgt=managing_minion_id,
+        _timeout=30,
+    )
+
+
 def _poll_for_grain(salt_master, srn, key, expected, timeout=30):
     """Poll ``resource.show_grains`` for a key/value on one SR.
 
@@ -100,6 +118,10 @@ def test_setval_on_minion1_sr_does_not_affect_minion2_sr(
         "grains.setval", "marker", "m2", minion_tgt=m2_target, _timeout=60
     )
     assert ret.returncode == 0, ret
+    # Trigger master-sync on each managing minion -- post-#71263
+    # grain writes no longer auto-register.
+    _trigger_master_sync(salt_cli, MINION_ID)
+    _trigger_master_sync(salt_cli, MINION_ID_2)
 
     # Both overlays must land in the master's bank, scoped to their own SR.
     assert _poll_for_grain(
@@ -164,6 +186,7 @@ def test_grain_target_hits_only_setval_target(
 
     ret = salt_cli.run("grains.setval", "color", "blue", minion_tgt=target, _timeout=60)
     assert ret.returncode == 0, ret
+    _trigger_master_sync(salt_cli, MINION_ID_2)
 
     assert _poll_for_grain(
         salt_master, f"dummy:{target}", "color", "blue", timeout=30
