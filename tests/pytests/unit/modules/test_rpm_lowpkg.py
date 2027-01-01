@@ -3,6 +3,7 @@
 """
 
 import random
+import shlex
 import string
 import textwrap
 
@@ -241,6 +242,74 @@ def test_checksum_root():
         assert _called_with_root(mock)
 
 
+# 'verify_signature' function tests: 3
+
+
+def test_verify_signature_unsigned():
+    """
+    An RPM with no GPG signature at all reports "digests OK" and retcode 0
+    from ``rpm -K -v``, but must still be treated as unverified.
+    """
+    file_exists = MagicMock(return_value=True)
+    cmd_run_all = MagicMock(
+        return_value={
+            "retcode": 0,
+            "stdout": "file1.rpm:\n    Header SHA256 digest: OK\n",
+        }
+    )
+    with patch.dict(
+        rpm_lowpkg.__salt__,
+        {"file.file_exists": file_exists, "cmd.run_all": cmd_run_all},
+    ):
+        assert rpm_lowpkg.verify_signature("file1.rpm") == {"file1.rpm": False}
+
+
+def test_verify_signature_untrusted_key():
+    """
+    An RPM signed with a key that isn't imported/trusted fails via retcode,
+    even though the output mentions a signature.
+    """
+    file_exists = MagicMock(return_value=True)
+    cmd_run_all = MagicMock(
+        return_value={
+            "retcode": 1,
+            "stdout": (
+                "file1.rpm:\n"
+                "    Header V4 RSA/SHA256 Signature, key ID 13de907b: NOKEY\n"
+                "    Header SHA256 digest: OK\n"
+            ),
+        }
+    )
+    with patch.dict(
+        rpm_lowpkg.__salt__,
+        {"file.file_exists": file_exists, "cmd.run_all": cmd_run_all},
+    ):
+        assert rpm_lowpkg.verify_signature("file1.rpm") == {"file1.rpm": False}
+
+
+def test_verify_signature_trusted():
+    """
+    An RPM with a valid, trusted signature passes.
+    """
+    file_exists = MagicMock(return_value=True)
+    cmd_run_all = MagicMock(
+        return_value={
+            "retcode": 0,
+            "stdout": (
+                "file1.rpm:\n"
+                "    Header V4 RSA/SHA256 Signature, key ID 350d275d: OK\n"
+                "    Header SHA256 digest: OK\n"
+            ),
+        }
+    )
+    with patch.dict(
+        rpm_lowpkg.__salt__,
+        {"file.file_exists": file_exists, "cmd.run_all": cmd_run_all},
+    ):
+        assert rpm_lowpkg.verify_signature("file1.rpm") == {"file1.rpm": True}
+        assert cmd_run_all.call_args.kwargs["env"] == {"LC_ALL": "C", "LANG": "C"}
+
+
 @pytest.mark.skipif(not HAS_RPM, reason="python rpm module not available")
 def test_version_cmp_rpm_lib():
     """
@@ -262,8 +331,8 @@ def test_version_cmp_rpm_lib():
         assert rpm_lowpkg.version_cmp("3:2.9.1-6.el7.4", "3:2.9.1-6.el7.4") == 0
         assert rpm_lowpkg.version_cmp("3:2.9.1-6.el7.4", "3:2.9.1-7.el7.4") == -1
         assert rpm_lowpkg.version_cmp("3:2.9.1-8.el7.4", "3:2.9.1-7.el7.4") == 1
-        assert rpm_lowpkg.version_cmp("3.23-6.el9", "3.23") == 0
-        assert rpm_lowpkg.version_cmp("3.23", "3.23-6.el9") == 0
+        assert rpm_lowpkg.version_cmp("3.23-6.el9", "3.23") == 1
+        assert rpm_lowpkg.version_cmp("3.23", "3.23-6.el9") == -1
         assert (
             rpm_lowpkg.version_cmp("release_web_294-6", "release_web_294_applepay-1")
             == -1
@@ -509,9 +578,10 @@ VERSION_CASES = [
     ("2.0-1.0.1", "2.0-1.0", 1),
     ("2.0-1.alpha.1", "2.0-1.alpha.2", -1),
     ("2.0-1.alpha.01", "2.0-1.alpha.1", 0),
-    # Empty release equivalence and ordering
-    ("2.0", "2.0-", 0),
-    ("2.0-", "2.0-1", 0),
+    # No release vs empty and non-empty
+    ("2.0-", "2.0", 1),
+    ("2.0", "2.0-", -1),
+    ("2.0-", "2.0-1", -1),
     # Different number of segments
     ("1.0", "1.0.1", -1),
     ("1.0.1", "1.0", 1),
@@ -548,43 +618,43 @@ VERSION_CASES = [
     ("1.0-1.alpha-beta-1", "1.0-1.alpha-beta-2", -1),
     ("1.0-1.alpha-beta-2", "1.0-1.alpha-beta-1", 1),
     # Explicit empty vs multiple-hyphen release forms
-    ("1.0-", "1.0-1-alpha", 0),
-    ("1.0-1-alpha", "1.0-", 0),
+    ("1.0-", "1.0-1-alpha", -1),
+    ("1.0-1-alpha", "1.0-", 1),
     # Longer release wins when numeric/alpha tie in earlier segments
     ("3.0-1.0.0-0", "3.0-1.0.0", 1),
     ("3.0-1.0.0", "3.0-1.0.0-0", -1),
-    # Same version, one side has no release -> treat as equal
-    ("1.0-1", "1.0", 0),
-    ("1.0", "1.0-1", 0),
-    ("2.3.4-5", "2.3.4", 0),
-    ("2.3.4", "2.3.4-5", 0),
-    # Different versions, release ignored if one side missing -> version decides
+    # Same version, one side has no release, couldn't be treated as equal
+    ("1.0-1", "1.0", 1),
+    ("1.0", "1.0-1", -1),
+    ("2.3.4-5", "2.3.4", 1),
+    ("2.3.4", "2.3.4-5", -1),
+    # Different versions -> version decides
     ("1.0-2", "1.1", -1),
     ("1.1", "1.0-2", 1),
     ("2.0-3", "2.0.1", -1),
     ("2.0.1", "2.0-3", 1),
-    # Epoch differences still take precedence even when release missing
+    # Epoch differences still take precedence
     ("1:1.0-1", "1.0", 1),
     ("1.0", "1:1.0-1", -1),
     ("0:2.0-1", "1:1.9", -1),
     ("1:1.9", "0:2.0-1", 1),
-    # Both sides have version segments that compare alphabetically; release ignored when missing
-    ("1.0a-1", "1.0a", 0),
-    ("1.0a", "1.0a-2", 0),
-    ("1.0~rc1-1", "1.0~rc1", 0),
-    ("1.0~rc1", "1.0~rc1-1", 0),
-    # Operator blocks: caret/tilde interactions, release ignored when missing
-    ("1.0^git1-1", "1.0^git1", 0),
-    ("1.0^git1", "1.0^git1-2", 0),
+    # Both sides have version segments that compare alphabetically
+    ("1.0a-1", "1.0a", 1),
+    ("1.0a", "1.0a-2", -1),
+    ("1.0~rc1-1", "1.0~rc1", 1),
+    ("1.0~rc1", "1.0~rc1-1", -1),
+    # Operator blocks: caret/tilde interactions
+    ("1.0^git1-1", "1.0^git1", 1),
+    ("1.0^git1", "1.0^git1-2", -1),
     (
         "1.0~beta-1",
         "1.0",
         -1,
     ),  # tilde makes version older than base even if release present on left
     ("1.0", "1.0~beta-1", 1),
-    # One side has complex release, other has no release; version decides when different
-    ("2.0.1-10.alpha", "2.0.1", 0),
-    ("2.0.1", "2.0.1-10.alpha", 0),
+    # One side has complex release, other has no release
+    ("2.0.1-10.alpha", "2.0.1", 1),
+    ("2.0.1", "2.0.1-10.alpha", -1),
     ("2.0.2-1", "2.0.10", -1),
     ("2.0.10", "2.0.2-1", 1),
     # Special chars in wild
@@ -616,6 +686,11 @@ VERSION_CASES = [
     ("1.0_^git1", "1.0^git1", 0),
     ("1.0+~rc1", "1.0~rc1", 0),
     ("1.0_~rc1", "1.0~rc1", 0),
+    # Some extra pairs to check
+    ("3.20.2-13569.1", "3.20-13457.1", 1),
+    ("3.20-13457.1", "3.20.2-13569.1", -1),
+    ("4.99.1-1", "4.99-2", 1),
+    ("4.99-2", "4.99.1-1", -1),
 ]
 
 
@@ -634,7 +709,10 @@ def test_version_cmp_expected(label1, label2, expected):
 def test_version_cmp_matches_rpm(label1, label2, _):
     evr1 = _parse_label(label1)
     evr2 = _parse_label(label2)
-    py_result = rpm_lowpkg.version_cmp(label1, label2)
+    with patch("salt.modules.rpm_lowpkg.HAS_RPM", False):
+        # Enforce using version comparison from salt.utils.pkg.rpm
+        # to prevent using rpm implementation we are using to check here.
+        py_result = rpm_lowpkg.version_cmp(label1, label2)
     rpm_result = rpm.labelCompare(evr1, evr2)
     assert py_result == rpm_result, (
         f"Mismatch for {label1} vs {label2}: "
@@ -789,3 +867,65 @@ def test_info():
     with patch.dict(rpm_lowpkg.__salt__, dunder_salt):
         result = rpm_lowpkg.info("bash")
         assert result == expected, result
+
+
+# ---------------------------------------------------------------------------
+# Tests for diff command-injection fix (#CVE rpm-lowpkg-cmd-inject)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "package_path,path",
+    [
+        # Injection in path via subshell
+        ("/tmp/legit.rpm", "$(id>/tmp/salt_pwned)"),
+        # Injection in package_path
+        ("/tmp/legit.rpm; id>/tmp/pwned", "/etc/passwd"),
+        # Pipe injection
+        ("/tmp/legit.rpm | cat /etc/shadow", "/etc/passwd"),
+        # Backtick injection
+        ("`id`", "/etc/passwd"),
+    ],
+)
+def test_diff_payloads_are_shell_quoted(package_path, path):
+    """
+    diff() must pass both arguments through shlex.quote so that shell
+    metacharacters are not interpreted by the shell.  We verify that the
+    command string passed to cmd.shell contains the quoted versions and
+    does NOT contain bare metacharacters outside of quotes.
+    """
+    captured = {}
+
+    def fake_shell(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return ""
+
+    with patch.dict(rpm_lowpkg.__salt__, {"cmd.shell": fake_shell}), patch(
+        "salt.utils.path.which", return_value=True
+    ):
+        rpm_lowpkg.diff(package_path, path)
+
+    cmd = captured.get("cmd", "")
+    # Verify both arguments were shell-quoted (shlex.quote form must be present)
+    assert (
+        shlex.quote(package_path) in cmd
+    ), f"package_path not properly shell-quoted in: {cmd!r}"
+    assert shlex.quote(path) in cmd, f"path not properly shell-quoted in: {cmd!r}"
+
+
+def test_diff_legitimate_call_passes_correct_args():
+    """shlex.quote must not mangle a legitimate RPM path and file path."""
+    captured = {}
+
+    def fake_shell(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return ""
+
+    with patch.dict(rpm_lowpkg.__salt__, {"cmd.shell": fake_shell}), patch(
+        "salt.utils.path.which", return_value=True
+    ):
+        rpm_lowpkg.diff("/path/to/apache2-2.4.rpm", "/etc/httpd/conf/httpd.conf")
+
+    cmd = captured["cmd"]
+    assert "/path/to/apache2-2.4.rpm" in cmd
+    assert "/etc/httpd/conf/httpd.conf" in cmd

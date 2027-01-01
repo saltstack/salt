@@ -533,7 +533,10 @@ class RemoteFuncs:
         # Check the permissions for this minion
         perms = []
         for match in self.opts["peer"]:
-            if re.match(match, load["id"]):
+            # fullmatch (not match) is required: match only anchors at the
+            # start of the string, so a pattern meant for minion "web01"
+            # would also match "web01-evil" and grant it the same perms.
+            if re.fullmatch(match, load["id"]):
                 # This is the list of funcs/modules!
                 if isinstance(self.opts["peer"][match], list):
                     perms.extend(self.opts["peer"][match])
@@ -645,7 +648,11 @@ class RemoteFuncs:
                 return {}
             perms = set()
             for match in self.opts["mine_get"]:
-                if re.match(match, load["id"]):
+                # fullmatch (not match) is required: match only anchors at
+                # the start of the string, so a pattern meant for minion
+                # "web01" would also match "web01-evil" and grant it the
+                # same perms.
+                if re.fullmatch(match, load["id"]):
                     if isinstance(self.opts["mine_get"][match], list):
                         perms.update(self.opts["mine_get"][match])
             for fun in functions:
@@ -730,10 +737,14 @@ class RemoteFuncs:
             ckey = load["id"]
             cbank = "mine"
             new_data = load["data"]
-            if not load.get("clear", False):
+            if load.get("clear", False):
+                data = new_data
+            else:
                 data = self.cache.fetch(cbank, ckey)
                 if isinstance(data, dict):
                     data.update(new_data)
+                else:
+                    data = new_data
             self.cache.store(cbank, ckey, data)
         return True
 
@@ -838,10 +849,14 @@ class RemoteFuncs:
             load.get("ext"),
             self.mminion.functions,
             pillar_override=load.get("pillar_override", {}),
+            pillarenv=load.get("pillarenv"),
+            clean_cache=load.get("clean_cache"),
         )
         data = pillar.compile_pillar()
         if self.opts.get("minion_data_cache", False):
             self.cache.store("grains", load["id"], load["grains"])
+            if salt.pillar.update_minion_snapshot(load):
+                self.cache.store("pillar", load["id"], data)
             if self.opts.get("minion_data_cache_events") is True:
                 self.event.fire_event(
                     {"comment": "Minion data cache refresh"},
@@ -948,20 +963,67 @@ class RemoteFuncs:
             return {}
         if any(key not in load for key in ("fun", "arg", "id")):
             return {}
-        perms = set()
+
+        # Build auth_list from peer_run entries matching this minion ID.
+        # Each entry may be a plain string pattern (function name glob/regex)
+        # or a dict in spec_check format that also constrains arguments.
+        auth_list = []
         for match in self.opts["peer_run"]:
-            if re.match(match, load["id"]):
-                # This is the list of funcs/modules!
-                if isinstance(self.opts["peer_run"][match], list):
-                    perms.update(self.opts["peer_run"][match])
-        good = False
-        for perm in perms:
-            if re.match(perm, load["fun"]):
-                good = True
-        if not good:
-            # The minion is not who it says it is!
-            # We don't want to listen to it!
-            log.warning("Minion id %s is not who it says it is!", load["id"])
+            # fullmatch (not match) is required: match only anchors at the
+            # start of the string, so a pattern meant for minion "web01"
+            # would also match "web01-evil" and grant it the same perms.
+            if re.fullmatch(match, load["id"]):
+                perms = self.opts["peer_run"][match]
+                if isinstance(perms, list):
+                    auth_list.extend(perms)
+
+        if not auth_list:
+            log.warning("Minion id %s is not authorized via peer_run", load["id"])
+            return {}
+
+        # The documented peer_run config format uses plain function-name
+        # patterns (e.g. ``match.compound_matches``), but ``spec_check``
+        # (via ``runner_check``) only accepts string ACL entries prefixed
+        # with ``@`` (e.g. ``@runner``) or dicts whose sole key starts
+        # with ``@``. Normalize plain-string / plain-dict entries into the
+        # ``@runner``-namespaced form so the shipping/documented config
+        # keeps working after the CVE-2026-47804 fix routed peer_run auth
+        # through spec_check.
+        normalized_auth_list = []
+        wrapped_conds = []
+        for entry in auth_list:
+            if isinstance(entry, str):
+                if entry and entry[0] == "@":
+                    normalized_auth_list.append(entry)
+                else:
+                    wrapped_conds.append(entry)
+            elif isinstance(entry, dict) and len(entry) == 1:
+                key = next(iter(entry))
+                if isinstance(key, str) and key and key[0] == "@":
+                    normalized_auth_list.append(entry)
+                else:
+                    wrapped_conds.append(entry)
+            else:
+                normalized_auth_list.append(entry)
+        if wrapped_conds:
+            normalized_auth_list.append({"@runner": wrapped_conds})
+
+        # Parse the raw arg list into positional + keyword components so that
+        # spec_check can apply argument-level ACL rules (if configured).
+        parsed = salt.utils.args.parse_input(
+            load["arg"], no_parse=load.get("no_parse", [])
+        )
+        arg_dict = {
+            "arg": parsed if isinstance(parsed, list) else [],
+            "kwarg": load.get("kwarg", {}),
+        }
+
+        if not self.ckminions.runner_check(normalized_auth_list, load["fun"], arg_dict):
+            log.warning(
+                "Minion id %s is not authorized to run runner %s",
+                load["id"],
+                load["fun"],
+            )
             return {}
         # Prepare the runner object
         opts = {}
@@ -969,9 +1031,7 @@ class RemoteFuncs:
         opts.update(
             {
                 "fun": load["fun"],
-                "arg": salt.utils.args.parse_input(
-                    load["arg"], no_parse=load.get("no_parse", [])
-                ),
+                "arg": arg_dict["arg"],
                 "id": load["id"],
                 "doc": False,
                 "conf_file": self.opts["conf_file"],

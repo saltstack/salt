@@ -208,7 +208,7 @@ gitdb==4.0.12
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   gitpython
-gitpython==3.2.0
+gitpython==3.2.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -363,6 +363,10 @@ mdurl==0.1.2
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   markdown-it-py
+mock==5.2.0
+    # via
+    #   -c requirements/static/ci/py3.11/linux.lock
+    #   -r requirements/pytest.txt
 more-itertools==11.1.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
@@ -385,7 +389,7 @@ msgpack==1.2.4
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   -r requirements/base.txt
     #   pytest-salt-factories
-multidict==6.7.1
+multidict==7.2.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -469,6 +473,7 @@ packaging==26.3
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
     #   -r requirements/base.txt
+    #   -r requirements/pytest.txt
     #   pytest
     #   virtualenv
 paramiko==5.0.0
@@ -546,7 +551,7 @@ py-cpuinfo==9.0.0
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   pytest-benchmark
-pyasn1==0.6.4
+pyasn1==0.6.5
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock
@@ -840,7 +845,7 @@ toml==0.10.2
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -r requirements/static/ci/common.txt
-tornado==6.5.10
+tornado==6.6.1
     # via
     #   -c requirements/static/ci/py3.11/linux.lock
     #   -c requirements/static/pkg/py3.11/linux.lock

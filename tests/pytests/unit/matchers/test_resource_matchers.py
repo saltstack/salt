@@ -104,15 +104,67 @@ def test_resource_match_ssh_full_srn(opts_with_resources):
     assert resource_match.match("ssh:node1", opts=opts_with_resources) is True
 
 
-def test_resource_match_no_resources(opts_no_resources):
-    """T@dummy returns False when opts has no resource_types configured."""
-    assert resource_match.match("dummy", opts=opts_no_resources) is False
+def test_resource_match_no_resources_but_discover_loaded(opts_no_resources):
+    """
+    T@dummy matches when ``opts['resource_types']`` is unset but the loader
+    has a ``dummy.discover`` registered (the ``patched_loader`` fixture
+    installs one): the matcher falls back to "if the loader knows about
+    this type, this minion manages it", which correctly handles deployments
+    where ``resource_types`` isn't populated at match-time but the module
+    overlay has clearly discovered the type.
+    """
+    assert resource_match.match("dummy", opts=opts_no_resources) is True
 
 
-def test_resource_match_empty_resources(minion_opts):
-    """T@dummy returns False when opts['resource_types'] is an empty list."""
+def test_resource_match_empty_resources_fallback_to_loader(minion_opts):
+    """
+    T@dummy matches when ``opts['resource_types'] == []`` but the loader
+    knows the type -- same widening path as
+    :func:`test_resource_match_no_resources_but_discover_loaded`.
+    """
     minion_opts["resource_types"] = []
-    assert resource_match.match("dummy", opts=minion_opts) is False
+    assert resource_match.match("dummy", opts=minion_opts) is True
+
+
+def test_resource_match_unknown_type_still_false(opts_with_resources):
+    """
+    T@totally_made_up still returns False: neither in enabled nor registered
+    with the loader. The widening path doesn't make the matcher accept
+    unknown types.
+    """
+    assert resource_match.match("totally_made_up", opts=opts_with_resources) is False
+
+
+def test_resource_match_srn_wildcard_degenerates_to_bare(opts_with_resources):
+    """
+    T@dummy:* matches when the type has any resources (short-circuits on the
+    first discovered id). Previously this was treated as a literal id ``*``
+    and never matched.
+    """
+    assert resource_match.match("dummy:*", opts=opts_with_resources) is True
+
+
+def test_resource_match_srn_empty_id_degenerates_to_bare(opts_with_resources):
+    """
+    T@dummy: (empty id after the colon) is treated the same as ``T@dummy:*``
+    -- degenerate to bare-type matching.
+    """
+    assert resource_match.match("dummy:", opts=opts_with_resources) is True
+
+
+def test_resource_match_srn_glob_hits(opts_with_resources):
+    """T@dummy:dummy-0* matches every discovered id of the prefix form."""
+    assert resource_match.match("dummy:dummy-0*", opts=opts_with_resources) is True
+
+
+def test_resource_match_srn_glob_miss(opts_with_resources):
+    """T@dummy:nope-* does not match -- no discovered id fits the glob."""
+    assert resource_match.match("dummy:nope-*", opts=opts_with_resources) is False
+
+
+def test_resource_match_srn_character_class(opts_with_resources):
+    """T@dummy:dummy-0[12] matches dummy-01 / dummy-02 (character class glob)."""
+    assert resource_match.match("dummy:dummy-0[12]", opts=opts_with_resources) is True
 
 
 def test_resource_match_srn_short_circuits_on_first_hit(opts_with_resources):

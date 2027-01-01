@@ -54,7 +54,24 @@ def format_payload(enc, **kwargs):
     return package(payload)
 
 
-def loads(msg, encoding=None, raw=False):
+# Default maximum size for a single deserialized msgpack message (100 MiB).
+# Override with the ``max_payload_size`` master/minion config option.
+_DEFAULT_MAX_PAYLOAD_SIZE = 104857600
+
+# Bounds on individual msgpack elements during decode, independent of the
+# overall message byte-size cap above. A message within the byte-size limit
+# can still decode into a vastly larger Python object graph if it consists
+# mostly of framing (e.g. millions of tiny array/map elements) -- these
+# limits bound that decoded-object memory amplification (CVE-2026-47820).
+_DEFAULT_MSGPACK_UNPACK_LIMITS = {
+    "max_str_len": 50 * 1024 * 1024,
+    "max_bin_len": 50 * 1024 * 1024,
+    "max_array_len": 1_000_000,
+    "max_map_len": 1_000_000,
+}
+
+
+def loads(msg, encoding=None, raw=False, max_size=None):
     """
     Run the correct loads serialization format
 
@@ -70,7 +87,17 @@ def loads(msg, encoding=None, raw=False):
                      been lost in this case) to what the encoding is
                      set as. In this case, it will fail if any of
                      the contents cannot be converted.
+    :param max_size: Maximum permitted byte length of ``msg`` before
+                     deserialization.  Defaults to _DEFAULT_MAX_PAYLOAD_SIZE.
+                     Pass 0 to disable the check.
     """
+    limit = _DEFAULT_MAX_PAYLOAD_SIZE if max_size is None else max_size
+    if limit and len(msg) > limit:
+        raise SaltDeserializationError(
+            "msgpack message exceeds maximum allowed size ({} > {} bytes)".format(
+                len(msg), limit
+            )
+        )
     try:
 
         def ext_type_decoder(code, data):
@@ -84,6 +111,7 @@ def loads(msg, encoding=None, raw=False):
 
         gc.disable()  # performance optimization for msgpack
         loads_kwargs = {"use_list": True, "ext_hook": ext_type_decoder}
+        loads_kwargs.update(_DEFAULT_MSGPACK_UNPACK_LIMITS)
         if encoding is None:
             loads_kwargs["raw"] = True
         else:

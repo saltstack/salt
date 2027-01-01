@@ -695,7 +695,7 @@ class SourcesList:
                     for line in f:
                         source = SourceEntry(line, file_path)
                         self.list.append(source)
-        except Exception as exc:  # pylint: disable=broad-except
+        except Exception:  # pylint: disable=broad-except
             log.error("Could not parse source file '%s'", file_path, exc_info=True)
 
     def index(self, entry):
@@ -793,12 +793,16 @@ def _get_opts(line):
     opts = get_opts.group(0).strip("[]")
     architectures = []
     for opt in opts.split():
-        if opt.startswith("arch"):
+        # Match the option name exactly. "arch+=" and "arch-=" add to or
+        # remove from the default architectures; they are not "arch=" and
+        # are kept as they are.
+        opt_name = opt.split("=", 1)[0]
+        if opt_name == "arch":
             architectures.extend(opt.split("=", 1)[1].split(","))
             ret["arch"] = {}
             ret["arch"]["full"] = opt
             ret["arch"]["value"] = architectures
-        elif opt.startswith("signed-by"):
+        elif opt_name == "signed-by":
             ret["signedby"] = {}
             ret["signedby"]["full"] = opt
             ret["signedby"]["value"] = opt.split("=", 1)[1]

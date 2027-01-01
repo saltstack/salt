@@ -18,7 +18,7 @@ import salt.utils.path
 import salt.utils.platform
 import salt.utils.validate.net
 from salt._compat import ipaddress
-from salt.exceptions import CommandExecutionError
+from salt.exceptions import CommandExecutionError, SaltInvocationError
 
 log = logging.getLogger(__name__)
 
@@ -1781,7 +1781,7 @@ def connect(host, port=None, **kwargs):
         else:
             skt.connect(_address)
             skt.shutdown(2)
-    except Exception as exc:  # pylint: disable=broad-except
+    except Exception:  # pylint: disable=broad-except
         ret["result"] = False
         ret["comment"] = "Unable to connect to {} ({}) on {} port {}".format(
             host, _address[0], proto, port
@@ -1845,12 +1845,26 @@ def reverse_ip(ip_addr):
     return ipaddress.ip_address(ip_addr).reverse_pointer
 
 
+_IFACE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,64}$")
+
+
+def _validate_iface(iface):
+    """Raise SaltInvocationError if iface contains shell-unsafe characters."""
+    if not _IFACE_RE.match(iface):
+        raise SaltInvocationError(
+            "Invalid interface name '{}': only alphanumeric characters, "
+            "dots, colons, at-signs, hyphens, and underscores are allowed.".format(
+                iface
+            )
+        )
+
+
 def _get_bufsize_linux(iface):
     """
     Return network interface buffer information using ethtool
     """
     ret = {"result": False}
-
+    _validate_iface(iface)
     cmd = f"/sbin/ethtool -g {iface}"
     out = __salt__["cmd.run"](cmd)
     pat = re.compile(r"^(.+):\s+(\d+)$")
@@ -1867,7 +1881,7 @@ def _get_bufsize_linux(iface):
     if not ret["result"]:
         parts = out.split()
         # remove shell cmd prefix from msg
-        if parts[0].endswith("sh:"):
+        if parts and parts[0].endswith("sh:"):
             out = " ".join(parts[1:])
         ret["comment"] = out
     return ret
@@ -1898,6 +1912,7 @@ def _mod_bufsize_linux(iface, *args, **kwargs):
         "result": False,
         "comment": "Requires rx=<val> tx==<val> rx-mini=<val> and/or rx-jumbo=<val>",
     }
+    _validate_iface(iface)
     cmd = "/sbin/ethtool -G " + iface
     if not kwargs:
         return ret
@@ -2056,9 +2071,16 @@ def get_route(ip):
         salt '*' network.get_route 10.10.10.10
     """
 
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError as exc:
+        raise SaltInvocationError(
+            f"Invalid IP address '{ip}': must be a valid IPv4 or IPv6 address."
+        ) from exc
+
     if __grains__["kernel"] == "Linux":
-        cmd = f"ip route get {ip}"
-        out = __salt__["cmd.run"](cmd, python_shell=True)
+        cmd = ["ip", "route", "get", ip]
+        out = __salt__["cmd.run"](cmd, python_shell=False)
         regexp = re.compile(
             r"(via\s+(?P<gateway>[\w\.:]+))?\s+dev\s+(?P<interface>[\w\.\:\-]+)\s+.*src\s+(?P<source>[\w\.:]+)"
         )
@@ -2081,7 +2103,7 @@ def get_route(ip):
         #      flags: <UP,DONE,KERNEL>
         # recvpipe  sendpipe  ssthresh    rtt,ms rttvar,ms  hopcount      mtu     expire
         #       0         0         0         0         0         0      1500         0
-        cmd = f"/usr/sbin/route -n get {ip}"
+        cmd = ["/usr/sbin/route", "-n", "get", ip]
         out = __salt__["cmd.run"](cmd, python_shell=False)
 
         ret = {"destination": ip, "gateway": None, "interface": None, "source": None}
@@ -2110,7 +2132,7 @@ def get_route(ip):
         #      flags: <UP,GATEWAY,DONE,STATIC>
         #     use       mtu    expire
         # 8352657         0         0
-        cmd = f"route -n get {ip}"
+        cmd = ["route", "-n", "get", ip]
         out = __salt__["cmd.run"](cmd, python_shell=False)
 
         ret = {"destination": ip, "gateway": None, "interface": None, "source": None}
@@ -2138,7 +2160,7 @@ def get_route(ip):
         #     flags: <UP,GATEWAY,HOST,DONE,STATIC>
         # recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire
         #      0         0         0         0         0         0         0    -68642
-        cmd = f"route -n get {ip}"
+        cmd = ["route", "-n", "get", ip]
         out = __salt__["cmd.run"](cmd, python_shell=False)
 
         ret = {"destination": ip, "gateway": None, "interface": None, "source": None}

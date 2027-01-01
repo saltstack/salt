@@ -133,7 +133,15 @@ class Client:
         Return the local location to cache the file, cache dirs will be made
         """
         cachedir = self.get_cachedir(cachedir)
-        dest = salt.utils.path.join(cachedir, "files", saltenv, path)
+        root_path = salt.utils.path.join(cachedir, "files", saltenv)
+        dest = salt.utils.path.join(root_path, path)
+        # clean_path resolves symlinks before checking containment; join()'s
+        # leading-".."-stripping is purely lexical and cannot detect a
+        # symlink placed inside root_path that points outside of it.
+        if not salt.utils.verify.clean_path(root_path, dest, subdir=True):
+            raise CommandExecutionError(
+                f"Invalid path '{path}': would escape cache root '{root_path}'"
+            )
         destdir = os.path.dirname(dest)
         with salt.utils.files.set_umask(0o077):
             # remove destdir if it is a regular file to avoid an OSError when
@@ -660,7 +668,8 @@ class Client:
                 raise MinionError(f"Could not fetch from {url}. Exception: {exc}")
         if url_data.scheme == "ftp":
             try:
-                ftp = ftplib.FTP()  # nosec
+                # The user asked for an ftp:// source, so plain FTP is expected.
+                ftp = ftplib.FTP()  # nosec  # noqa: S321
                 ftp_port = url_data.port
                 if not ftp_port:
                     ftp_port = 21
@@ -1537,7 +1546,7 @@ class RemoteClient(Client):
         hash_result = self.hash_file(path, saltenv)
         try:
             path = self._check_proto(path)
-        except MinionError as err:
+        except MinionError:
             if not os.path.isfile(path):
                 return hash_result, None
             else:

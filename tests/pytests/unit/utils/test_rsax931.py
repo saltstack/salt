@@ -210,7 +210,16 @@ def test_find_libcrypto_darwin_catalina():
 
     with patch.object(salt.utils.platform, "is_darwin", lambda: True), patch.object(
         platform, "mac_ver", lambda: ("10.15.2", (), "")
-    ), patch.object(sys, "platform", "macosx"), patch.object(glob, "glob", test_glob):
+    ), patch.object(sys, "platform", "macosx"), patch.object(
+        glob, "glob", test_glob
+    ), patch.object(
+        # _find_libcrypto() also looks for libcrypto.dylib relative to the python
+        # binary. When using /usr/bin/python, that resolves to
+        # /usr/lib/libcrypto.dylib, which is in the fake list above.
+        sys,
+        "executable",
+        "/some/other/prefix/bin/python3",
+    ):
         lib_path = _find_libcrypto()
     assert "/usr/lib/libcrypto.44.dylib" == lib_path
 
@@ -342,6 +351,27 @@ def test_find_libcrypto_unsupported():
         OSError
     ):
         _find_libcrypto()
+
+
+def test_find_libcrypto_linux_without_find_library(tmp_path):
+    """
+    Ensure that _find_libcrypto falls back to the libcrypto bundled next to
+    Python (the onedir layout) when ctypes.util.find_library finds nothing,
+    as on hosts without ldconfig, gcc or ld.
+    """
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir()
+    (lib_dir / "libcrypto.so.3").touch()
+    with patch.object(ctypes.util, "find_library", lambda a: None), patch.object(
+        sys, "platform", "linux"
+    ), patch.object(sys, "prefix", str(tmp_path)), patch.object(
+        salt.utils.platform, "is_darwin", lambda: False
+    ), patch.object(
+        salt.utils.platform, "is_sunos", lambda: False
+    ), patch.object(
+        salt.utils.platform, "is_aix", lambda: False
+    ):
+        assert _find_libcrypto() == str(lib_dir / "libcrypto.so.3")
 
 
 def test_load_libcrypto():

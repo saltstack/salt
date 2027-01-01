@@ -10,6 +10,7 @@ import re
 from collections.abc import Iterable
 
 import salt.utils.args
+import salt.utils.data
 import salt.utils.platform
 import salt.utils.stringutils
 from salt.exceptions import CommandNotFoundError
@@ -139,10 +140,13 @@ def which(exe=None):
             res = readlink(path)
 
             # if the link points to a relative target, then convert it to an
-            # absolute path relative to the original path
+            # absolute path relative to the original path.
+            # Use os.path.join (not salt.utils.path.join) so that legitimate
+            # ".." components in symlink targets are resolved correctly rather
+            # than being stripped by the CVE-2026-47799 traversal guard.
             if not os.path.isabs(res):
                 directory, _ = os.path.split(path)
-                res = join(directory, res)
+                res = os.path.normpath(os.path.join(directory, res))
             path = res
         return path
 
@@ -223,7 +227,7 @@ def which(exe=None):
             pext = p + ext
             try:
                 rp = resolve(pext)
-            except OSError as exc:
+            except OSError:
                 continue
             if is_executable(rp):
                 return p + ext
@@ -287,7 +291,16 @@ def join(*parts, **kwargs):
     if not parts:
         ret = root
     else:
-        stripped = [p.lstrip(os.sep) for p in parts]
+        stripped = []
+        for p in parts:
+            # Strip leading path separators (prevents absolute-path override).
+            # Also strip leading '..' components to prevent directory traversal
+            # beyond the root — mirrors the lstrip(os.sep) treatment above.
+            p = p.lstrip(os.sep)
+            comps = p.replace("\\", "/").split("/")
+            while comps and comps[0] == "..":
+                comps.pop(0)
+            stripped.append("/".join(comps) if comps else ".")
         ret = pathlib.join(root, *salt.utils.data.decode(stripped))
     return pathlib.normpath(ret)
 
@@ -382,10 +395,24 @@ def os_walk(top, *args, **kwargs):
     """
     This is a helper than ensures that all paths returned from os.walk are
     unicode.
+
+    ``salt.utils.data.decode`` builds new lists, so the directory names yielded
+    here are not the list ``os.walk`` recurses into. In-place edits of that
+    yielded list (``dirs[:] = []``, ``dirs.clear()``, ``dirs.remove(...)``)
+    are copied back after the caller resumes. That keeps pruning working for
+    callers such as ``file.find`` maxdepth.
     """
     top_query = salt.utils.stringutils.to_str(top)
-    for item in os.walk(top_query, *args, **kwargs):
-        yield salt.utils.data.decode(item, preserve_tuples=True)
+    for root, dirs, files in os.walk(top_query, *args, **kwargs):
+        decoded_dirs = salt.utils.data.decode(dirs)
+        yield (
+            salt.utils.data.decode(root),
+            decoded_dirs,
+            salt.utils.data.decode(files),
+        )
+        # os.walk consults dirs only after a top-down yield. Re-encode so a
+        # caller that pruned or reordered the decoded list changes the walk.
+        dirs[:] = [salt.utils.stringutils.to_str(name) for name in decoded_dirs]
 
 
 def expand(path):

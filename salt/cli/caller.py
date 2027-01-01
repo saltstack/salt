@@ -20,6 +20,7 @@ import salt.utils.files
 import salt.utils.jid
 import salt.utils.minion
 import salt.utils.profile
+import salt.utils.state
 import salt.utils.stringutils
 from salt._logging import LOG_LEVELS
 from salt.exceptions import (
@@ -53,6 +54,18 @@ class BaseCaller:
         """
         self.opts = opts
         self.opts["caller"] = True
+
+        # salt-call never runs ``salt.cli.daemons.Minion.prepare`` and
+        # therefore has no daemon-lifecycle hook for recovering a
+        # ``queue.lock`` left behind by a SIGKILLed prior invocation.
+        # Run the per-master cleanup here. The PID-liveness guard in
+        # ``cleanup_stale_queue_lock`` makes this safe to call even when
+        # a concurrent salt-call already holds the lock.
+        try:
+            salt.utils.state.cleanup_queue_state(self.opts)
+        except Exception:  # pylint: disable=broad-except
+            log.debug("queue.lock cleanup from salt-call failed", exc_info=True)
+
         # Handle this here so other deeper code which might
         # be imported as part of the salt api doesn't do  a
         # nasty sys.exit() and tick off our developer users
@@ -334,16 +347,7 @@ class BaseCaller:
             log.exception("Failed to resolve resource targets for -r dispatch")
             resource_targets = []
 
-        # When the target is purely T@/M@ compound terms (e.g.
-        # ``T@dummy:dummy-01``), the managing minion should NOT also receive
-        # the call — the operator is addressing resources, not the minion.
-        # Mirrors Minion._target_load behaviour for master-driven jobs.
-        is_pure_resource_tgt = self.minion._is_pure_resource_target(load)
-        minion_matches = (
-            False
-            if is_pure_resource_tgt
-            else self._target_matches_managing_minion(tgt, tgt_type)
-        )
+        minion_matches = self._target_matches_managing_minion(tgt, tgt_type)
 
         # Argument parsing — pick any reachable copy of the function so
         # ``load_args_and_kwargs`` can introspect its signature.
@@ -467,6 +471,8 @@ class BaseCaller:
         if match_fn is None:
             return False
         try:
+            if tgt_type == "compound":
+                return bool(match_fn(tgt, match_resources=False))
             if tgt_type in ("grain", "grain_pcre", "pillar", "pillar_pcre"):
                 delimiter = self.opts.get("delimiter") or ":"
                 return bool(match_fn(tgt, delimiter=delimiter))

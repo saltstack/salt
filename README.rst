@@ -28,11 +28,6 @@
 * `Latest Salt Documentation`_
 * `Open an issue`_ (bug report, feature request, etc.)
 
-.. note::
-   When using ``salt-cloud -p`` with a profile, pass only the VM name on the
-   command line. Specify VM attributes (memory, cpu, vcpu, etc.) in the profile
-   configuration, not as command-line arguments.
-
 *Salt is the world's fastest, most intelligent and scalable automation*
 *engine.*
 
@@ -167,7 +162,7 @@ If you have additional questions, email us at saltproject.pdl@broadcom.com or re
 directly to the Community Discord. We'd be glad to have you join our community!
 
 License
-=======
+========
 Salt is licensed under the Apache 2.0 license. Please
 see the
 `LICENSE file <https://github.com/saltstack/salt/blob/master/LICENSE>`_ for the

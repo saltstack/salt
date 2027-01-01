@@ -9,6 +9,7 @@ import asyncio
 import asyncio.exceptions
 import errno
 import inspect
+import ipaddress
 import logging
 import multiprocessing
 import os
@@ -30,7 +31,6 @@ import tornado.tcpclient
 import tornado.tcpserver
 import tornado.util
 
-import salt.master
 import salt.payload
 import salt.transport.base
 import salt.transport.frame
@@ -673,7 +673,7 @@ class PublishClient(salt.transport.base.PublishClient):
                 try:
                     # XXX This is handled better in the websocket transport work
                     tasks.append(asyncio.create_task(callback(msg)))
-                except Exception as exc:  # pylint: disable=broad-except
+                except Exception:  # pylint: disable=broad-except
                     log.error(
                         "Unhandled exception while running callback %r",
                         self,
@@ -972,7 +972,10 @@ class SaltMessageServer(tornado.tcpserver.TCPServer):
             # dispatching to ``handle_stream``, so we set the attribute here.
             stream.max_write_buffer_size = self.max_write_buffer_size
         self.clients.append((stream, address))
-        unpacker = salt.utils.msgpack.Unpacker()
+        unpacker = salt.utils.msgpack.Unpacker(
+            max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+            **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+        )
         try:
             while True:
                 wire_bytes = await stream.read_bytes(4096, partial=True)
@@ -994,11 +997,20 @@ class SaltMessageServer(tornado.tcpserver.TCPServer):
                             self.asyncio_loop.create_task(result)
         except _StreamClosedError:
             log.trace("req client disconnected %s", address)
-            unpacker = salt.utils.msgpack.Unpacker()
+            del unpacker
+            unpacker = salt.utils.msgpack.Unpacker(
+                max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+                **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+            )
             self.remove_client((stream, address))
         except Exception as e:  # pylint: disable=broad-except
             log.trace("other master-side exception: %s", e, exc_info=True)
-            unpacker = salt.utils.msgpack.Unpacker()
+            del e
+            del unpacker
+            unpacker = salt.utils.msgpack.Unpacker(
+                max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+                **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+            )
             self.remove_client((stream, address))
             stream.close()
 
@@ -1068,6 +1080,25 @@ class LoadBalancerWorker(SaltMessageServer):
             pass
 
 
+def _tls_server_name(opts):
+    """
+    The name a minion checks the master's certificate against: the configured
+    ``master`` when it is a host name. The minion connects to the address it
+    resolved, and without this the certificate is checked against that
+    address. Returns None for anything else, which keeps the address check.
+    """
+    if opts.get("__role") != "minion":
+        return None
+    name = opts.get("master")
+    if not isinstance(name, str) or not name:
+        return None
+    try:
+        ipaddress.ip_address(name.strip("[]"))
+    except ValueError:
+        return name
+    return None
+
+
 class TCPClientKeepAlive(tornado.tcpclient.TCPClient):
     """
     Override _create_stream() in TCPClient to enable keep alive support.
@@ -1076,6 +1107,23 @@ class TCPClientKeepAlive(tornado.tcpclient.TCPClient):
     def __init__(self, opts, resolver=None):
         self.opts = opts
         super().__init__(resolver=resolver)
+
+    async def connect(
+        self, host, port, *args, ssl_options=None, **kwargs
+    ):  # pylint: disable=arguments-differ
+        """
+        Check the server certificate against the minion's configured master
+        name instead of the address it connects to.
+        """
+        server_name = _tls_server_name(self.opts) if ssl_options else None
+        if server_name is None:
+            return await super().connect(
+                host, port, *args, ssl_options=ssl_options, **kwargs
+            )
+        stream = await super().connect(host, port, *args, **kwargs)
+        return await stream.start_tls(
+            False, ssl_options=ssl_options, server_hostname=server_name
+        )
 
     def _create_stream(
         self, max_buffer_size, af, addr, **kwargs
@@ -1112,6 +1160,7 @@ class Subscriber:
         # per-connection 1 MiB msgpack ``Unpacker`` buffer.
         self._read_task = None
         self.id_ = None
+        self.deltaproxy = False
         self._creator_pid = os.getpid()
 
     def close(self):
@@ -1229,7 +1278,10 @@ class PubServer(tornado.tcpserver.TCPServer):
     async def _stream_read(
         self, client, _StreamClosedError=tornado.iostream.StreamClosedError
     ):
-        unpacker = salt.utils.msgpack.Unpacker()
+        unpacker = salt.utils.msgpack.Unpacker(
+            max_buffer_size=salt.payload._DEFAULT_MAX_PAYLOAD_SIZE,
+            **salt.payload._DEFAULT_MSGPACK_UNPACK_LIMITS,
+        )
         try:
             while not self._closing:
                 try:
@@ -1251,13 +1303,13 @@ class PubServer(tornado.tcpserver.TCPServer):
                             # runs. Sync callbacks return a value directly.
                             if asyncio.iscoroutine(result):
                                 await result
-                except _StreamClosedError as e:
+                except _StreamClosedError:
                     log.debug("tcp stream to %s closed, unable to recv", client.address)
                     client.close()
                     self.remove_presence_callback(client)
                     self.clients.discard(client)
                     break
-                except Exception as e:  # pylint: disable=broad-except
+                except Exception:  # pylint: disable=broad-except
                     log.error(
                         "Exception parsing response from %s",
                         client.address,
@@ -1394,13 +1446,13 @@ class PubServer(tornado.tcpserver.TCPServer):
         cert = None
         try:
             cert = stream.socket.getpeercert()
-        except AttributeError as exc:
+        except AttributeError:
             # AttributeError: socket has no SSL
             if self.ssl is not None:
                 # Server requires SSL but client didn't provide it
                 stream.close()
                 return
-        except ValueError as exc:
+        except ValueError:
             # ValueError: SSL handshake not done yet
             # When SSL is required, we need to wait for the handshake to complete
             # to verify the client provided a valid certificate
@@ -1452,7 +1504,7 @@ class PubServer(tornado.tcpserver.TCPServer):
                 cert = stream.socket.getpeercert()
 
                 # If server requires client cert but none provided, reject
-                if not cert:
+                if not cert and self.ssl.verify_mode == ssl.CERT_REQUIRED:
                     stream.close()
                     return
 
@@ -1466,16 +1518,16 @@ class PubServer(tornado.tcpserver.TCPServer):
                 # ``Unpacker`` local.  See ``handle_stream`` for details.
                 client._read_task = self.io_loop.create_task(self._stream_read(client))
                 return
-            except AttributeError as exc:
+            except AttributeError:
                 # Socket has no SSL - this shouldn't happen here but reject just in case
                 stream.close()
                 return
-            except ValueError as exc:
+            except ValueError:
                 # SSL handshake not done yet - wait a bit and retry
                 if attempt < 9:  # Don't sleep on last attempt
                     await asyncio.sleep(0.05)  # Short delay
                 continue
-            except ssl.SSLError as exc:
+            except ssl.SSLError:
                 # SSL handshake failed
                 stream.close()
                 return
@@ -1606,11 +1658,17 @@ class PubServer(tornado.tcpserver.TCPServer):
             payload = salt.transport.frame.frame_msg(package)
         to_remove = []
         if topic_list:
+            sent_clients = set()
             for topic in topic_list:
                 sent = False
                 for client in list(self.clients):
-                    if topic == client.id_:
-                        if self._submit_write(client, payload, to_remove):
+                    # DeltaProxy children have no subscription of their own.
+                    # Forward to their controller for local target matching.
+                    if topic == client.id_ or client.deltaproxy:
+                        if client in sent_clients:
+                            sent = True
+                        elif self._submit_write(client, payload, to_remove):
+                            sent_clients.add(client)
                             sent = True
                 if not sent:
                     log.debug("Publish target %s not connected %r", topic, self.clients)
@@ -2200,12 +2258,23 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
     ):  # pylint: disable=invalid-overridden-method
         """
         Publish "load" to minions
+
+        :param int timeout: Upper bound in seconds for the send on the
+                            local publish channel. A wedged pull side
+                            raises ``TimeoutError`` to the caller instead
+                            of blocking it forever (#69824). Optional;
+                            when omitted the send is unbounded, matching
+                            the other transports' ``publish``.
         """
+        timeout = kwargs.get("timeout")
         if not self._async_mworker:
             # REMOVE-WITH-FLAG(master_async_mworker): original path, unchanged.
             if not self.pub_sock:
                 self.connect()
-            self.pub_sock.send(payload)
+            if timeout is None:
+                self.pub_sock.send(payload)
+            else:
+                self.pub_sock.send(payload, timeout=timeout)
             return
         loop, (_, lock) = self._publisher_for_loop()
         async with lock:
@@ -2246,8 +2315,43 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
                     salt.utils.asynchronous.SyncWrapper.close(self.pub_sock)
                 else:
                     self.pub_sock.close()
-            except Exception:  # pylint: disable=broad-except
-                pass
+            except Exception as exc:  # pylint: disable=broad-except
+                # Historically this swallowed silently, then ``self.pub_sock =
+                # None`` ran unconditionally -- orphaning the still-open
+                # SyncWrapper whose only strong reference was
+                # ``PublishServer.pub_sock``.  Because ``self._closing`` is
+                # already True the outer wrapper's ``__del__`` warn is
+                # suppressed, but the orphaned SyncWrapper (and the inner
+                # ``_TCPPubServerPublisher`` it wraps) still get finalized by
+                # GC and emit the two-warnings-without-outer signature seen
+                # on minion daemon-restart retry cycles when the asyncio loop
+                # has already been torn down (typical trigger:
+                # ``RuntimeError: Event loop is closed`` from
+                # ``asyncio.all_tasks()`` / ``run_until_complete()`` inside
+                # ``SyncWrapper.close``).  Log the raising exception with a
+                # traceback and best-effort close the wrapped
+                # ``_TCPPubServerPublisher`` directly so its socket FD +
+                # msgpack ``Unpacker`` buffer are released even when the
+                # SyncWrapper's loop-teardown machinery fails.
+                # ``_TCPPubServerPublisher.close`` is idempotent
+                # (early-return on ``self._closing``) so this is safe even
+                # if the SyncWrapper's inner ``self.obj.close()`` partially
+                # ran before the exception surfaced.
+                log.exception(
+                    "SyncWrapper.close() failed on pub_sock; attempting "
+                    "direct fallback close on the wrapped "
+                    "_TCPPubServerPublisher to avoid orphaning the "
+                    "ResourceWarning cascade at GC: %s",
+                    exc,
+                )
+                try:
+                    inner = getattr(self.pub_sock, "obj", None)
+                    if inner is not None and not getattr(inner, "_closing", True):
+                        inner.close()
+                except Exception:  # pylint: disable=broad-except
+                    log.exception(
+                        "Fallback direct close on _TCPPubServerPublisher also failed"
+                    )
             self.pub_sock = None
         # PATCH: Bug 1's async-context bypass caches a raw
         # ``_TCPPubServerPublisher`` per running loop in
@@ -2276,11 +2380,22 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
                 try:
                     pub.close()
                 except Exception:  # pylint: disable=broad-except
-                    pass
+                    # Same rationale as the pub_sock branch above: swallowing
+                    # silently orphans the cached ``_TCPPubServerPublisher``
+                    # and produces a "unclosed publisher client"
+                    # ``ResourceWarning`` at GC.  Log with a traceback so a
+                    # failure here is observable in the operator log.
+                    log.exception(
+                        "Error closing cached _TCPPubServerPublisher during "
+                        "PublishServer.close; the cache entry will still be "
+                        "dropped."
+                    )
             try:
                 per_loop.clear()
             except Exception:  # pylint: disable=broad-except
-                pass
+                log.exception(
+                    "Error clearing _async_pub_by_loop cache during PublishServer.close"
+                )
             self._async_pub_by_loop = None
         if self.pub_server:
             try:
@@ -2377,6 +2492,35 @@ def _socket_family(host):
         return socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)[0][0]
     except socket.gaierror:
         return socket.AF_INET6 if ":" in (host or "") else socket.AF_INET
+
+
+def _observe_late_write(write):
+    """Consume a timed-out write's late outcome.
+
+    ``_TCPPubServerPublisher.send`` stops waiting for a wedged write
+    without cancelling it.  Retrieve the result or exception -- now if
+    the write already settled (a failure completing in the cancellation
+    or timeout race window), otherwise from a done callback -- so the
+    late completion, failure or cancellation produces neither an
+    unretrieved-exception warning nor an unhandled callback error on the
+    loop.
+    """
+
+    def _consume(future):
+        try:
+            future.result()
+        except (Exception, asyncio.CancelledError):  # pylint: disable=broad-except
+            # The caller already stopped waiting for this write; its
+            # late failure or cancellation is expected, not an error.
+            # The catch is deliberately wide: the observer's contract is
+            # to consume ANY late outcome of a write the caller gave up
+            # on, and the stream can surface arbitrary write errors.
+            pass
+
+    if write.done():
+        _consume(write)
+    else:
+        write.add_done_callback(_consume)
 
 
 class _TCPPubServerPublisher:
@@ -2538,6 +2682,13 @@ class _TCPPubServerPublisher:
             connecting_future.set_exception(
                 ClosingError("Publisher closed before connect completed")
             )
+        elif connecting_future is not None and not connecting_future.cancelled():
+            # A completed future can still carry an exception nobody
+            # consumed -- ``connect()`` only reads ``.exception()`` off a
+            # *previous* future when it is called again.  Retrieve it here
+            # so dropping the future does not surface a "Future exception
+            # was never retrieved" error at GC (issue #71064).
+            connecting_future.exception()
 
         log.debug("Closing %s instance", self.__class__.__name__)
 
@@ -2659,7 +2810,6 @@ class _TCPPubServerPublisher:
     def __exit__(self, *args):
         self.close()
 
-    # FIXME timeout unimplemented
     # FIXME tries unimplemented
     async def send(self, msg, timeout=None, tries=None):
         """
@@ -2668,12 +2818,36 @@ class _TCPPubServerPublisher:
         If the socket is not currently connected, a connection will be established.
 
         :param dict msg: The message to be sent
-        :param int timeout: Timeout when sending message (Currently unimplemented)
+        :param int timeout: Timeout in seconds when sending the message. A
+                            write that does not complete within ``timeout``
+                            raises ``TimeoutError`` to the caller instead of
+                            waiting forever (#69824).
         """
         if not self.connected():
             await self.connect()
         pack = salt.transport.frame.frame_msg_ipc(msg, raw_body=True)
-        await self.stream.write(pack)
+        # FIXME tries unimplemented
+        if timeout is None:
+            await self.stream.write(pack)
+            return
+        write = self.stream.write(pack)
+        try:
+            # asyncio.wait does NOT cancel the pending write on timeout:
+            # cancelling could drop bytes the stream may still flush and
+            # races a write completing at the same moment.  The caller
+            # stops waiting; the late completion is observed so it can
+            # neither leak nor warn.
+            done, _ = await asyncio.wait({write}, timeout=timeout)
+        except BaseException:
+            _observe_late_write(write)
+            raise
+        if write not in done:
+            _observe_late_write(write)
+            # ``asyncio.TimeoutError`` is only the builtin ``TimeoutError``
+            # on Python >= 3.11.  Raise the builtin so callers see one
+            # exception type on every supported Python.
+            raise TimeoutError(f"send did not complete within {timeout} seconds")
+        write.result()  # propagate StreamClosedError and friends
 
 
 class _AsyncPubServerPublisher(_TCPPubServerPublisher):

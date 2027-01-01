@@ -1,9 +1,11 @@
 import asyncio
+import ipaddress
 import logging
 import multiprocessing
 import os
 import socket
 import time
+import urllib.parse
 
 import aiohttp
 import aiohttp.web
@@ -13,6 +15,7 @@ import salt.payload
 import salt.transport.base
 import salt.transport.frame
 import salt.utils.asynchronous
+import salt.utils.network
 import salt.utils.resource_warnings
 from salt.transport.tcp import (
     USE_LOAD_BALANCER,
@@ -20,9 +23,130 @@ from salt.transport.tcp import (
     _get_bind_addr,
     _get_socket,
     _set_tcp_keepalive,
+    _tls_server_name,
 )
 
 log = logging.getLogger(__name__)
+
+
+def _same_address(left, right):
+    """
+    Whether two host strings name the same address.
+
+    IP literals compare as addresses, so ``::1`` equals
+    ``0:0:0:0:0:0:0:1`` and a bracketed ``[fd00::5]`` equals ``fd00::5``.
+    A value that is not an IP address is not the same address.
+    """
+    try:
+        left_s = salt.utils.network.ip_bracket(left, strip=True)
+        right_s = salt.utils.network.ip_bracket(right, strip=True)
+    except ValueError:
+        return False
+    try:
+        return ipaddress.ip_address(left_s) == ipaddress.ip_address(right_s)
+    except ValueError:
+        return left_s == right_s
+
+
+def _format_host_header(name, port):
+    """
+    Format ``name:port`` for an HTTP Host header.
+
+    IPv6 literals are wrapped in brackets so the port stays unambiguous
+    (``[fd00::5]:4506``). Hostnames are used as given.
+    """
+    text = str(name).strip("[]")
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return f"{text}:{port}"
+    if addr.version == 6:
+        return f"[{addr.compressed}]:{port}"
+    return f"{addr}:{port}"
+
+
+def _master_host_header(opts, host, port):
+    """
+    Host header to send when ``host`` is the resolved IP of a configured
+    master hostname.
+
+    Websocket clients connect to ``master_ip``, so failover and DNS
+    resolution stay unchanged. A proxy that routes on the Host header
+    still needs the name from ``master``. The choice matches TLS server
+    name selection: use the configured hostname only when ``host`` is
+    that name's resolved ``master_ip``.
+
+    Returns None when aiohttp should keep its default Host. That is an
+    ipc or unix socket connection (no host or port), ``master`` unset,
+    empty, or a list, a connection target other than ``master_ip``, or a
+    ``master`` that is itself an IP address.
+    """
+    if not host or port is None or not isinstance(opts, dict):
+        return None
+    master = opts.get("master")
+    master_ip = opts.get("master_ip")
+    if not isinstance(master, str) or not master or not master_ip:
+        return None
+    if not _same_address(host, master_ip):
+        return None
+    try:
+        master_host, _port = salt.utils.network.parse_host_port(master)
+    except ValueError:
+        master_host = master
+    if not master_host:
+        return None
+    try:
+        ipaddress.ip_address(str(master_host).strip("[]"))
+    except ValueError:
+        return {"Host": _format_host_header(master_host, port)}
+    return None
+
+
+def _host_port_from_url(url):
+    """
+    Return ``(hostname, port)`` from a websocket URL.
+
+    ``None, None`` when the URL has no host, or when an unbracketed IPv6
+    address makes the URL unparsable. Callers then skip the Host override
+    and still connect.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+        return parsed.hostname, parsed.port
+    except ValueError:
+        return None, None
+
+
+def _observe_late_task(task):
+    """Consume a timed-out task's late outcome.
+
+    ``PublishServer.publish`` and ``PublishServer.publish_payload`` stop
+    waiting for a wedged write without cancelling it.  Retrieve the
+    result or exception -- now if the task already settled (a failure
+    completing in the cancellation or timeout race window), otherwise
+    from a done callback -- so the late completion, failure or
+    cancellation produces neither an unretrieved-exception warning nor
+    an unhandled callback error on the loop.
+
+    Duplicated from ``salt.transport.tcp._observe_late_write``; keeping
+    it local to the ws module avoids a cross-transport import.
+    """
+
+    def _consume(future):
+        try:
+            future.result()
+        except (Exception, asyncio.CancelledError):  # pylint: disable=broad-except
+            # The caller already stopped waiting for this task; its
+            # late failure or cancellation is expected, not an error.
+            # The catch is deliberately wide: the observer's contract
+            # is to consume ANY late outcome of a write the caller
+            # gave up on, and the stream can surface arbitrary errors.
+            pass
+
+    if task.done():
+        _consume(task)
+    else:
+        task.add_done_callback(_consume)
 
 
 class PublishClient(salt.transport.base.PublishClient):
@@ -134,11 +258,15 @@ class PublishClient(salt.transport.base.PublishClient):
         while ws is None and (not self._closed and not self._closing):
             try:
                 ctx = None
+                headers = None
                 if self.ssl is not None:
                     ctx = salt.transport.base.ssl_context(self.ssl, server_side=False)
                 if self.host and self.port:
                     conn = aiohttp.TCPConnector()
                     session = aiohttp.ClientSession(connector=conn)
+                    # Stay on the resolved address. A hostname master is
+                    # sent as Host so a proxy can route on the configured name.
+                    headers = _master_host_header(self.opts, self.host, self.port)
                     if self.ssl:
                         url = f"https://{self.host}:{self.port}/ws"
                     else:
@@ -151,8 +279,17 @@ class PublishClient(salt.transport.base.PublishClient):
                     else:
                         url = "http://ipc.saltproject.io/ws"
                 log.debug("pub client connect %r %r", url, ctx)
+                connect_kwargs = {"ssl": ctx}
+                if self.ssl:
+                    server_name = _tls_server_name(self.opts)
+                    if server_name is not None:
+                        # The URL still routes to the resolved address; SNI
+                        # and certificate verification use the configured
+                        # master name. See salt.transport.tcp._tls_server_name.
+                        connect_kwargs["server_hostname"] = server_name
+                connect_kwargs["headers"] = headers
                 ws = await asyncio.wait_for(
-                    session.ws_connect(url, ssl=ctx),
+                    session.ws_connect(url, **connect_kwargs),
                     timeout if timeout is not None else 5,
                 )
                 # For SSL connections, give handshake time to complete and fail if invalid
@@ -227,6 +364,16 @@ class PublishClient(salt.transport.base.PublishClient):
             return await asyncio.wait_for(self.recv(), timeout=timeout)
         else:
             while True:
+                if self._ws is None:
+                    # The publish connection was closed; reconnect before
+                    # waiting for messages again.
+                    await self.connect()
+                    if self._ws is None:
+                        # connect() returned without raising but did not
+                        # establish the websocket; back off before trying
+                        # again instead of hot-looping.
+                        await asyncio.sleep(self.backoff)
+                    continue
                 raw_msg = await self._ws.receive()
                 if raw_msg.type == aiohttp.WSMsgType.TEXT:
                     if raw_msg.data == "close":
@@ -238,6 +385,33 @@ class PublishClient(salt.transport.base.PublishClient):
                         "ws connection closed with exception %s",
                         self._ws.exception(),
                     )
+                if raw_msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.ERROR,
+                ):
+                    # The connection is closed and receive() returns
+                    # immediately; drop it so the reconnect above runs
+                    # instead of spinning on a dead websocket. Wait the
+                    # reconnect backoff first: a master or proxy that
+                    # accepts and immediately closes would otherwise see
+                    # every minion reconnect as fast as it can.
+                    log.warning(
+                        "ws publish connection to %s:%s closed (%s, close code %s),"
+                        " reconnecting in %s seconds",
+                        self.host,
+                        self.port,
+                        raw_msg.type.name,
+                        self._ws.close_code,
+                        self.backoff,
+                    )
+                    self.connected = False
+                    if self._session is not None:
+                        await self._session.close()
+                        self._session = None
+                    await self._ws.close()
+                    self._ws = None
+                    await asyncio.sleep(self.backoff)
 
     async def on_recv_handler(self, callback):
         while not self._ws:
@@ -513,12 +687,47 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
         self, payload, **kwargs
     ):  # pylint: disable=invalid-overridden-method
         """
-        Publish "load" to minions
+        Publish "load" to minions.
+
+        :param int timeout: Optional timeout in seconds for the drain,
+                            passed via ``kwargs``.  A drain that does not
+                            complete within ``timeout`` raises
+                            ``TimeoutError`` instead of waiting forever.
+                            ``None`` (the default) preserves the
+                            pre-#70938 unbounded path.  The kwarg-only
+                            plumbing keeps this method's signature
+                            identical to the abstract
+                            ``DaemonizedPublishServer.publish`` so
+                            ``test_transport_publishserver_has_method_signatures``
+                            still pins a single cross-transport shape.
         """
+        timeout = kwargs.get("timeout")
         if not self.pub_writer:
             await self.connect()
         self.pub_writer.write(salt.payload.dumps(payload, use_bin_type=True))
-        await self.pub_writer.drain()
+        if timeout is None:
+            await self.pub_writer.drain()
+            return
+        drain = asyncio.ensure_future(self.pub_writer.drain())
+        try:
+            # asyncio.wait does NOT cancel the pending drain on timeout:
+            # cancelling could drop bytes the stream may still flush and
+            # races a drain completing at the same moment.  The caller
+            # stops waiting; the late completion is observed so it can
+            # neither leak nor warn.
+            done, _ = await asyncio.wait({drain}, timeout=timeout)
+        except BaseException:
+            _observe_late_task(drain)
+            raise
+        if drain not in done:
+            _observe_late_task(drain)
+            # ``asyncio.TimeoutError`` is only the builtin ``TimeoutError``
+            # on Python >= 3.11.  Raise the builtin so callers see one
+            # exception type on every supported Python.
+            raise TimeoutError(
+                f"ws publish drain did not complete within {timeout} seconds"
+            )
+        drain.result()  # propagate stream errors
 
     async def publish_payload(self, payload, topic_list=None, raw_payload=None):
         # ``raw_payload`` is accepted for interface parity with the
@@ -526,10 +735,43 @@ class PublishServer(salt.transport.base.DaemonizedPublishServer):
         # msgpack round-trip on the EP fan-out hot path.  The ws
         # transport frames with ``salt.payload.dumps`` below, so the
         # unframed passthrough shortcut doesn't apply here.
+        #
+        # The per-subscriber send timeout is read from
+        # ``self._publish_payload_timeout`` instead of a kwarg so this
+        # method's signature stays identical to the abstract
+        # ``DaemonizedPublishServer.publish_payload``.  That keeps the
+        # cross-transport signature pin
+        # (``test_transport_publishserver_has_method_signatures``)
+        # green while still letting operators or tests bound the
+        # fan-out drain.  ``None`` (the default) preserves the
+        # pre-#70938 unbounded path.
+        timeout = getattr(self, "_publish_payload_timeout", None)
         payload = salt.payload.dumps(payload, use_bin_type=True)
         for ws in list(self.clients):
             try:
-                await ws.send_bytes(payload)
+                if timeout is None:
+                    await ws.send_bytes(payload)
+                    continue
+                send = asyncio.ensure_future(ws.send_bytes(payload))
+                try:
+                    done, _ = await asyncio.wait({send}, timeout=timeout)
+                except BaseException:
+                    _observe_late_task(send)
+                    raise
+                if send not in done:
+                    # Stalled subscriber: drop it (same remediation as
+                    # ``ConnectionResetError``) and continue the fan-
+                    # out so one slow minion cannot stop publishes to
+                    # every other minion.  Observe the pending send so
+                    # a late failure neither leaks nor warns.
+                    _observe_late_task(send)
+                    log.warning(
+                        "Dropping ws publish subscriber that stalled for %.1fs",
+                        timeout,
+                    )
+                    self.clients.discard(ws)
+                    continue
+                send.result()  # propagate stream errors
             except ConnectionResetError:
                 self.clients.discard(ws)
 
@@ -681,6 +923,7 @@ class RequestClient(salt.transport.base.RequestClient):
             ctx = salt.transport.base.ssl_context(self.ssl, server_side=False)
 
         master_uri = self.opts.get("master_uri", "")
+        headers = None
         if master_uri.startswith("ipc://"):
             socket_path = master_uri[6:]
             connector = aiohttp.UnixConnector(path=socket_path)
@@ -689,9 +932,20 @@ class RequestClient(salt.transport.base.RequestClient):
         else:
             self.session = aiohttp.ClientSession()
             URL = self.get_master_uri(self.opts)
+            host, port = _host_port_from_url(URL)
+            headers = _master_host_header(self.opts, host, port)
 
         log.debug("Connect to %s %s", URL, ctx)
-        self.ws = await self.session.ws_connect(URL, ssl=ctx)
+        connect_kwargs = {"ssl": ctx}
+        if self.ssl:
+            server_name = _tls_server_name(self.opts)
+            if server_name is not None:
+                # The URL still routes to the resolved address; SNI and
+                # certificate verification use the configured master name.
+                # See salt.transport.tcp._tls_server_name.
+                connect_kwargs["server_hostname"] = server_name
+        connect_kwargs["headers"] = headers
+        self.ws = await self.session.ws_connect(URL, **connect_kwargs)
 
     async def send(self, load, timeout=60):
         if self.sending or self._closing:
@@ -723,7 +977,16 @@ class RequestClient(salt.transport.base.RequestClient):
         if self._closing:
             return
         self._closing = True
-        self.close_task = asyncio.create_task(self._close())
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Sync callers such as ReqChannel/SyncWrapper close this transport
+            # after the owning loop has stopped.  create_task() would raise and
+            # leave the websocket and ClientSession open until GC, so drain the
+            # cleanup here while the loop is still usable.
+            self.io_loop.run_until_complete(self._close())
+        else:
+            self.close_task = asyncio.create_task(self._close())
 
     def get_master_uri(self, opts):
         if "master_uri" in opts:
