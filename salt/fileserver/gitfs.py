@@ -54,7 +54,11 @@ Walkthrough <tutorial-gitfs>`.
 """
 
 import logging
+import weakref
 
+import tornado.ioloop
+
+import salt.utils.config_refresh
 import salt.utils.gitfs
 from salt.exceptions import FileserverConfigError
 
@@ -65,10 +69,46 @@ __virtualname__ = "gitfs"
 __virtual_aliases__ = ("git",)
 
 
+# Gitfs subset the live-reload path watches.
+_GITFS_KEYS = frozenset({"fileserver_backend", "gitfs_provider", "gitfs_remotes"})
+_GITFS_PREFIXES = ("gitfs_",)
+
+# Per-IOLoop last-seen opts fingerprint. ``_LAST_OPTS`` used to be a
+# module-level scalar; with that shape, two IOLoops co-existing in the
+# same process (not the dominant salt-master shape, where MWorkers are
+# separate processes, but reachable via test harnesses and some
+# libraries) would share a single fingerprint. After loop A observed a
+# change and wrote its fresh opts into the scalar, loop B's next call
+# compared identical fresh opts against the already-updated fingerprint
+# and skipped its own pop, retaining a stale ``GitFS``.
+# WeakKeyDictionary keyed by ``tornado.ioloop.IOLoop.current()`` matches
+# the key shape ``GitFS.instance_map`` itself uses, so each loop tracks
+# independently.
+_LAST_OPTS = weakref.WeakKeyDictionary()
+
+
 def _gitfs(init_remotes=True):
+    """Return the GitFS instance for this process, rebuilt on config change.
+
+    The master config is re-read from disk whenever any of its watched files
+    has its mtime bumped (mirrors :mod:`salt.crypt`'s mtime-keyed key cache).
+    When the rebuilt opts show a different gitfs subset, the process-local
+    GitFS singleton for the current IOLoop is evicted so this call returns a
+    fresh instance with the new remotes. The fast path (nothing changed) is
+    one stat per watched file plus a hash lookup.
+    """
+    opts = salt.utils.config_refresh.fresh_master_opts(
+        __opts__, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES
+    )
+    loop = tornado.ioloop.IOLoop.current()
+    if salt.utils.config_refresh.dynamic_subset_changed(
+        _LAST_OPTS.get(loop), opts, keys=_GITFS_KEYS, prefixes=_GITFS_PREFIXES
+    ):
+        salt.utils.gitfs.GitFS.instance_map.pop(loop, None)
+        _LAST_OPTS[loop] = opts
     return salt.utils.gitfs.GitFS(
-        __opts__,
-        __opts__["gitfs_remotes"],
+        opts,
+        opts["gitfs_remotes"],
         init_remotes=init_remotes,
     )
 
