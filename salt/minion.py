@@ -5645,10 +5645,14 @@ class Minion(MinionBase):
           event arm; it is the actual retry path (the re-installed
           schedule is belt-and-braces).  After
           ``reconnect_rebuild_tries`` consecutive failures (default
-          ``5``; ``-1`` = unlimited) the wrapper logs CRITICAL, flips
+          ``20``; ``-1`` = unlimited) the wrapper logs CRITICAL, flips
           ``self.restart = True`` and stops the ioloop so the
           supervisor respawns the minion -- bounding the master-side
           auth-handshake state leak a wedged minion accumulates.
+          Default ``20`` spans the exponential backoff ceiling
+          (30 + 60 + 120 + 240 + 300 + 15*300 = ~63 min of total
+          retry budget) so sustained-outage-then-recovery scenarios
+          don't prematurely trip cap before the master returns.
 
         * **Exponential backoff, capped** -- ``delay = min(base *
           2 ** (attempt - 1), base * 10)`` where ``base =
