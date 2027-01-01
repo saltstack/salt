@@ -22,6 +22,8 @@ import time
 import pytest
 from saltfactories.utils import random_string
 
+from tests.conftest import FIPS_TESTRUN
+
 pytestmark = [
     pytest.mark.slow_test,
     pytest.mark.skipif(shutil.which("git") is None, reason="git CLI not installed"),
@@ -181,6 +183,15 @@ def master(salt_factories, include_dir, tmp_path_factory):
         "ext_pillar": [{"git": []}],
         "include": [str(include_dir / "*.conf")],
         "cachedir": str(cache),
+        # On FIPS Photon runners the minion and master must negotiate
+        # matching signing / encryption algorithms or AsyncAuth loops
+        # until the factory start-timeout fires.
+        "fips_mode": FIPS_TESTRUN,
+        "publish_signing_algorithm": (
+            "PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"
+        ),
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+        "encryption_algorithm": "OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1",
     }
     factory = salt_factories.salt_master_daemon(
         random_string("live-reload-master-"),
@@ -200,7 +211,17 @@ def minion(master):
     and into an MWorker, exercising the ``_gitfs()`` code path on a
     worker with its own frozen ``__opts__``.
     """
-    factory = master.salt_minion_daemon(random_string("live-reload-minion-"))
+    overrides = {
+        # Must match the master's FIPS-aware crypto config above; without
+        # these the minion's AsyncAuth retries forever on FIPS runners.
+        "fips_mode": FIPS_TESTRUN,
+        "encryption_algorithm": "OAEP-SHA224" if FIPS_TESTRUN else "OAEP-SHA1",
+        "signing_algorithm": ("PKCS1v15-SHA224" if FIPS_TESTRUN else "PKCS1v15-SHA1"),
+    }
+    factory = master.salt_minion_daemon(
+        random_string("live-reload-minion-"),
+        overrides=overrides,
+    )
     with factory.started():
         yield factory
 
