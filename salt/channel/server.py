@@ -3218,6 +3218,76 @@ class MasterPubServerChannel:
         expires = payload.get("expires")
         ring = salt.cache._cluster_replicator._get_resource_index_ring()
         if ring is None or not ring.nodes():
+            # [NF2] Distinguish "ring not configured cluster-wide"
+            # (legit broadcast fallback) from "ring configured but
+            # this master is not a founding voter" (must not
+            # broadcast -- non-member masters in a cluster/ring
+            # split deployment receiving ring-routed writes would
+            # fan out to every cluster member and defeat ring
+            # mode).  The routing table (``_ROUTING``) is populated
+            # cluster-wide via ``RoutingStateMachine``; only the
+            # per-ring ``_RINGS`` entry is founder-only.  So if
+            # any data_type is routed to the resource_index ring,
+            # the ring exists -- we're just not a member.
+            from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
+                RING_STATUS_ACTIVE,
+                LogEntryType,
+            )
+            from salt.utils.resource_registry import (  # pylint: disable=import-outside-toplevel
+                RESOURCE_INDEX_RING_NAME,
+            )
+
+            # [NF2] Detect "ring configured cluster-wide but this
+            # master is not a founder" by scanning the committed
+            # log for any RING_REGISTRY entry naming this ring.
+            # The SM path is unreliable on daemon restart -- a
+            # master without a snapshot has ``last_applied ==
+            # commit_index`` after state.p load, so apply_entries'
+            # replay doesn't re-fire on_change and the per-process
+            # registry_sm stays empty.  Scanning log.entries is
+            # O(N) but N is bounded by snapshot compaction.
+            ring_exists = False
+            svc = getattr(self, "_raft_service", None)
+            if svc is not None:
+                node = getattr(svc, "_node", None)
+                log_ = getattr(node, "log", None) if node is not None else None
+                entries = getattr(log_, "entries", None) if log_ is not None else None
+                if entries:
+                    try:
+                        latest = None
+                        for entry in entries:
+                            if entry.type != LogEntryType.RING_REGISTRY:
+                                continue
+                            cmd = entry.cmd
+                            if isinstance(cmd, (bytes, bytearray)):
+                                try:
+                                    import json  # pylint: disable=import-outside-toplevel
+
+                                    cmd = json.loads(bytes(cmd).decode("utf-8"))
+                                except Exception:  # pylint: disable=broad-except
+                                    continue
+                            if not isinstance(cmd, dict):
+                                continue
+                            if cmd.get("ring_id") != RESOURCE_INDEX_RING_NAME:
+                                continue
+                            latest = cmd
+                        if latest is not None:
+                            ring_exists = (
+                                latest.get("status", RING_STATUS_ACTIVE)
+                                == RING_STATUS_ACTIVE
+                            )
+                    except Exception:  # pylint: disable=broad-except
+                        ring_exists = False
+            if ring_exists:
+                log.warning(
+                    "cache-replicate: ring %r configured but not hosted "
+                    "on this master; dropping ring-routed write for "
+                    "bank=%r (operator LB should route writes for "
+                    "ring-routed data_types to a ring member)",
+                    RESOURCE_INDEX_RING_NAME,
+                    bank,
+                )
+                return
             log.debug(
                 "cache-replicate: ring unavailable for %s; broadcasting",
                 bank,
@@ -3392,6 +3462,67 @@ class MasterPubServerChannel:
             return
         ring = salt.cache._cluster_replicator._get_resource_index_ring()
         if ring is None or not ring.nodes():
+            # [NF2] Mirror write-side: drop on non-member masters
+            # when the ring is configured cluster-wide.
+            from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
+                RING_STATUS_ACTIVE,
+                LogEntryType,
+            )
+            from salt.utils.resource_registry import (  # pylint: disable=import-outside-toplevel
+                RESOURCE_INDEX_RING_NAME,
+            )
+
+            # [NF2] Detect "ring configured cluster-wide but this
+            # master is not a founder" by scanning the committed
+            # log for any RING_REGISTRY entry naming this ring.
+            # The SM path is unreliable on daemon restart -- a
+            # master without a snapshot has ``last_applied ==
+            # commit_index`` after state.p load, so apply_entries'
+            # replay doesn't re-fire on_change and the per-process
+            # registry_sm stays empty.  Scanning log.entries is
+            # O(N) but N is bounded by snapshot compaction.
+            ring_exists = False
+            svc = getattr(self, "_raft_service", None)
+            if svc is not None:
+                node = getattr(svc, "_node", None)
+                log_ = getattr(node, "log", None) if node is not None else None
+                entries = getattr(log_, "entries", None) if log_ is not None else None
+                if entries:
+                    try:
+                        latest = None
+                        for entry in entries:
+                            if entry.type != LogEntryType.RING_REGISTRY:
+                                continue
+                            cmd = entry.cmd
+                            if isinstance(cmd, (bytes, bytearray)):
+                                try:
+                                    import json  # pylint: disable=import-outside-toplevel
+
+                                    cmd = json.loads(bytes(cmd).decode("utf-8"))
+                                except Exception:  # pylint: disable=broad-except
+                                    continue
+                            if not isinstance(cmd, dict):
+                                continue
+                            if cmd.get("ring_id") != RESOURCE_INDEX_RING_NAME:
+                                continue
+                            latest = cmd
+                        if latest is not None:
+                            ring_exists = (
+                                latest.get("status", RING_STATUS_ACTIVE)
+                                == RING_STATUS_ACTIVE
+                            )
+                    except Exception:  # pylint: disable=broad-except
+                        ring_exists = False
+            if ring_exists:
+                log.warning(
+                    "cache-replicate: ring %r configured but not hosted "
+                    "on this master; dropping ring-routed flush for "
+                    "bank=%r key=%r",
+                    RESOURCE_INDEX_RING_NAME,
+                    bank,
+                    key,
+                )
+                return
             log.debug(
                 "cache-replicate: ring unavailable for flush %s/%s; broadcasting",
                 bank,

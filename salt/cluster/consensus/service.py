@@ -226,6 +226,23 @@ class RaftService:
         # that this node already persisted at a known-good
         # ``commit_index`` are safe to re-apply (the SMs are idempotent
         # under ``_applied_config_index`` / ``_applied_index`` guards).
+        # [NF2] Force-reset ``last_applied`` to the snapshot boundary
+        # (or -1 if no snapshot) BEFORE calling apply_entries.  Without
+        # this, a restart where both ``commit_index`` and
+        # ``last_applied`` were persisted at the same index leaves the
+        # condition above False -- apply_entries no-ops, and the
+        # newly-registered SMs (``ring_registry_sm``, ``routing_sm``,
+        # per-ring ``ring_sm``) never receive on_change callbacks,
+        # which means ``_RINGS`` / ``_ROUTING`` / the per-ring Raft
+        # node bring-up all stay empty on restart.  Replaying the
+        # committed suffix on every start is idempotent: the
+        # application SM uses ``_applied_index`` guards, membership_sm
+        # uses ``_applied_config_index``, and the cluster-side
+        # on_change callbacks (``_on_ring_registry_change``,
+        # ``_on_route_change``, ``_on_ring_config_change_for``) are
+        # all idempotent by design (set-semantics or no-op-if-already-
+        # there checks).
+        self._node.log.last_applied = self._node.log.last_included_index
         if self._node.log.commit_index > self._node.log.last_applied:
             log.info(
                 "RaftService: replaying committed suffix on startup "
@@ -502,6 +519,20 @@ class RaftService:
         # ``Node.__init__`` already; reconcile fires on_change to
         # rebuild peer flags.
         ring_node.reconcile_membership()
+
+        # [NF2] Mirror the cluster-Node force-replay: per-ring
+        # ``last_applied`` also persists across restart.  Without this
+        # reset, a restarted master that WAS a ring founder never
+        # re-fires the per-ring ``RingConfigStateMachine`` on_change,
+        # so ``ring_membership.rebuild(ring_id, voters, replicas)``
+        # never re-populates the local HashRing and ring-mode writes
+        # fall back to broadcast on founders too.  Idempotent: per-ring
+        # on_change callbacks (``_on_ring_config_change_for``,
+        # per-ring ``_on_ring_membership_change_for``) are
+        # set-semantics rebuilds.
+        ring_node.log.last_applied = ring_node.log.last_included_index
+        if ring_node.log.commit_index > ring_node.log.last_applied:
+            ring_node.apply_entries()
 
         self._nodes[ring_id] = ring_node
         # Mirror the registration into the dispatcher's routing
