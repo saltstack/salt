@@ -854,11 +854,105 @@ class FileserverUpdate(salt.utils.process.SignalHandlingProcess):
         super().__init__(**kwargs)
         self.opts = opts
         self.update_threads = {}
+        # Signalled by :meth:`maybe_refresh_opts` when the live-reload path
+        # notices a change in the watched config subset: update threads
+        # see it via the ``stop_event`` arg to :meth:`update` and exit
+        # promptly, then :meth:`run` respawns threads against the new
+        # ``self.buckets``. Each respawn resets this event.
+        self._refresh_event = threading.Event()
         # Avoid circular import
         import salt.fileserver
 
         self.fileserver = salt.fileserver.Fileserver(self.opts)
         self.fill_buckets()
+        # Fingerprint of the subset of opts we last filled buckets against.
+        # Used by :meth:`maybe_refresh_opts` to detect a live-reload-driven
+        # change to the fileserver backend list / per-backend intervals.
+        self._last_fileserver_opts = self._fileserver_opts_fingerprint()
+
+    def _fileserver_opts_fingerprint(self):
+        """Return the opts subset that drives bucket composition.
+
+        Concretely: the list of backends and every ``*_update_interval``
+        key. A change in any of these means ``fill_buckets`` would now
+        produce a different plan.
+        """
+        snap = {
+            "fileserver_backend": list(self.opts.get("fileserver_backend") or []),
+            "gitfs_remotes": list(self.opts.get("gitfs_remotes") or []),
+            "ext_pillar": list(self.opts.get("ext_pillar") or []),
+        }
+        snap.update(
+            {
+                key: value
+                for key, value in self.opts.items()
+                if isinstance(key, str) and key.endswith("_update_interval")
+            }
+        )
+        return snap
+
+    def maybe_refresh_opts(self):
+        """Re-read the live config and refill buckets if any watched
+        file has changed. Called from the run-loop tick.
+
+        Regression fix for saltstack/salt#71207 review (BrianHa94 #1).
+        ``fill_buckets`` runs once in ``__init__`` and ``run()`` spawns
+        update threads from that snapshot. Without this hook, a
+        gitfs_remote added via live-reload after master start is never
+        touched by the background fetcher -- ``file_list`` keeps
+        returning nothing for it.
+        """
+        import salt.fileserver
+        import salt.utils.config_refresh
+
+        # Only the live-reload-tracked subsystems (gitfs, git_pillar)
+        # affect the backend / interval plan today. Keep the request
+        # tight so an operator twiddling an unrelated opt doesn't
+        # kick the fileserver updater.
+        fresh = salt.utils.config_refresh.fresh_master_opts(
+            self.opts,
+            keys={
+                "fileserver_backend",
+                "gitfs_remotes",
+                "ext_pillar",
+                "git_pillar_provider",
+                "gitfs_provider",
+            },
+            prefixes=("gitfs_", "git_pillar_"),
+        )
+        # Push the fresh subset into ``self.opts`` so the fingerprint
+        # reflects the live state. ``_do_update`` captures
+        # ``self.buckets[interval]`` dict references at thread-start;
+        # we mutate those in place via ``fill_buckets`` below so running
+        # threads see the refreshed bucket contents on their next tick.
+        _WATCHED_KEYS = {
+            "fileserver_backend",
+            "gitfs_remotes",
+            "ext_pillar",
+            "git_pillar_provider",
+            "gitfs_provider",
+        }
+        _WATCHED_PREFIXES = ("gitfs_", "git_pillar_")
+        if fresh is not self.opts:
+            for key, value in fresh.items():
+                if key in _WATCHED_KEYS or (
+                    isinstance(key, str) and key.startswith(_WATCHED_PREFIXES)
+                ):
+                    self.opts[key] = value
+        new_fingerprint = self._fileserver_opts_fingerprint()
+        if new_fingerprint == self._last_fileserver_opts:
+            return False
+        # Rebuild the Fileserver against the fresh opts and refill
+        # buckets.
+        self.fileserver = salt.fileserver.Fileserver(self.opts)
+        self.fill_buckets()
+        self._last_fileserver_opts = new_fingerprint
+        # Signal running update threads to exit so :meth:`run` can
+        # respawn them against the new buckets. Without this, threads
+        # keep calling ``gitfs.update(remotes=<stale list>)`` forever
+        # and the newly-added remote never gets fetched.
+        self._refresh_event.set()
+        return True
 
     def fill_buckets(self):
         """
@@ -940,13 +1034,22 @@ class FileserverUpdate(salt.utils.process.SignalHandlingProcess):
                 )
 
     @classmethod
-    def update(cls, interval, backends, timeout):
+    def update(cls, interval, backends, timeout, stop_event=None):
         """
-        Threading target which handles all updates for a given wait interval
+        Threading target which handles all updates for a given wait interval.
+
+        When ``stop_event`` is provided and gets set, the thread exits at
+        the next check — either the pre-update guard at the top of the
+        loop or a short-circuited ``stop_event.wait(interval)`` in place
+        of the fixed condition-wait. The live-reload path in
+        :meth:`maybe_refresh_opts` uses this so a newly-added remote
+        gets fetched without waiting out the full interval.
         """
         start = time.time()
         condition = threading.Condition()
         while time.time() - start < timeout:
+            if stop_event is not None and stop_event.is_set():
+                return
             log.debug(
                 "Performing fileserver updates for items with an update interval of %d",
                 interval,
@@ -958,12 +1061,32 @@ class FileserverUpdate(salt.utils.process.SignalHandlingProcess):
                 interval,
                 interval,
             )
-            with condition:
-                condition.wait(interval)
+            if stop_event is not None:
+                if stop_event.wait(interval):
+                    return
+            else:
+                with condition:
+                    condition.wait(interval)
 
     def run(self):
         """
-        Start the update threads
+        Start the update threads and poll for live-reload-driven opts changes.
+
+        The run loop does two things in parallel:
+
+        * One background thread per unique ``*_update_interval`` fetches
+          the backends in its bucket. Threads exit either when their
+          ``fileserver_interval`` cap elapses (historical behaviour) or
+          when :attr:`_refresh_event` is set.
+        * The run thread itself periodically calls
+          :meth:`maybe_refresh_opts` to detect live-reload-driven config
+          changes (BrianHa94 #71207 review #1). On a change, it waits
+          for the signalled update threads to exit, then respawns a
+          fresh set of threads against the refilled buckets.
+
+        When all update threads exit naturally with no outstanding
+        refresh request, :meth:`run` returns — matching the pre-fix
+        termination semantics.
         """
         if (
             self.opts["fileserver_update_niceness"]
@@ -978,22 +1101,50 @@ class FileserverUpdate(salt.utils.process.SignalHandlingProcess):
         # Clean out the fileserver backend cache
         salt.daemons.masterapi.clean_fsbackend(self.opts)
 
-        for interval in self.buckets:
-            self.update_threads[interval] = threading.Thread(
-                target=self.update,
-                args=(
-                    interval,
-                    self.buckets[interval],
-                    self.opts["fileserver_interval"],
-                ),
-            )
-            self.update_threads[interval].start()
+        # Cadence for the live-reload poll. Capped at the fileserver
+        # interval so a daemon configured with a tight fileserver_interval
+        # (as tests do) doesn't out-sleep its own timeout.
+        poll_interval = max(
+            min(5, int(self.opts.get("fileserver_interval", 3600))),
+            1,
+        )
 
-        while self.update_threads:
-            for name, thread in list(self.update_threads.items()):
-                thread.join(1)
-                if not thread.is_alive():
-                    self.update_threads.pop(name)
+        while True:
+            self._refresh_event.clear()
+            self.update_threads = {}
+            for interval in self.buckets:
+                self.update_threads[interval] = threading.Thread(
+                    target=self.update,
+                    args=(
+                        interval,
+                        self.buckets[interval],
+                        self.opts["fileserver_interval"],
+                        self._refresh_event,
+                    ),
+                )
+                self.update_threads[interval].start()
+
+            # Inner loop: sleep + live-reload poll until the refresh
+            # event fires OR every thread naturally exits.
+            while self.update_threads and not self._refresh_event.is_set():
+                time.sleep(poll_interval)
+                self.maybe_refresh_opts()
+                if self._refresh_event.is_set():
+                    break
+                for name, thread in list(self.update_threads.items()):
+                    if not thread.is_alive():
+                        self.update_threads.pop(name)
+
+            if not self._refresh_event.is_set():
+                # All threads exited naturally. Done -- preserve the
+                # historical termination semantics.
+                return
+
+            # Refresh signalled: join threads (they wake fast off the
+            # stop_event), then loop back to respawn against the new
+            # buckets.
+            for thread in list(self.update_threads.values()):
+                thread.join(poll_interval + 2)
 
 
 class Master(SMaster):
