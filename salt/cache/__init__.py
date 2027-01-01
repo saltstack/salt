@@ -484,7 +484,7 @@ class Cache:
         fun = f"{self.driver}.updated"
         return self.modules[fun](bank, key, **self.kwargs)
 
-    def flush(self, bank, key=None):
+    def flush(self, bank, key=None, _already_replicated=False):
         """
         Remove the key from the cache bank with all the key content. If no key is specified remove
         the entire bank with all keys and sub-banks inside.
@@ -498,12 +498,106 @@ class Cache:
             the data. File extensions should not be provided, as they will be
             added by the driver itself.
 
+        :param _already_replicated:
+            Internal flag used by the cluster-cache replication facade.
+            When True the local flush proceeds but no cross-master
+            fan-out is performed.  The peer-side handler passes this
+            when applying an incoming flush event so the same flush
+            doesn't bounce back to every peer again.  The shed path
+            also passes True because a shed-driven flush deletes this
+            master's own stale copy; replicating it would erase the
+            legitimate replicas on peers.  Not part of the public API.
+
         :raises SaltCacheError:
             Raises an exception if cache driver detected an error accessing data
             in the cache backend (auth, permissions, etc).
         """
         fun = f"{self.driver}.flush"
-        return self.modules[fun](bank, key=key, **self.kwargs)
+        result = self.modules[fun](bank, key=key, **self.kwargs)
+        if not _already_replicated and not _is_already_replicated():
+            self._maybe_replicate_flush(bank, key)
+        return result
+
+    def _maybe_replicate_flush(self, bank, key):
+        """
+        Fan a local cache flush out to cluster peers.
+
+        Mirrors :meth:`_maybe_replicate_write` but gated additionally on
+        ``cluster_cache_flush_replication`` so operators can disable
+        flush fan-out independently from write fan-out.  The three
+        routing modes behave as follows:
+
+        * **replicate** -> emit ``cluster/runner/delegate_cache_flush``
+          with no ``target_master`` -- every peer applies the flush
+          locally.
+        * **ring** -> fan to every member of
+          :meth:`HashRing.get_replicas` for *key* except self.
+          Matches the N-way write dispatch so a flush under ring
+          routing hits exactly the peers that hold replicas.
+        * **none** -> no-op; the bank owns its own replication
+          transport.
+
+        The ``_already_replicated`` thread-local + ``originating_master``
+        checks in the peer-side handler close the loop safety story
+        the same way :meth:`_maybe_replicate_write` does.
+
+        A flush with ``key=None`` (bank-wide drop) is routed by the
+        publish daemon as a broadcast to every ring member (every peer
+        must drop its slice of the bank).  See
+        :meth:`salt.channel.server.MasterPubServerChannel._run_delegate_cache_flush_ring`
+        -- ``None`` cannot be hashed by :meth:`HashRing.get_replicas`
+        (xxhash requires a buffer), so the bank-wide case is handled
+        via an unconditional broadcast before any ring lookup.  Bank-
+        wide flushes under ring routing are rare in practice (shed is
+        the only hot path and shed passes ``_already_replicated=True``).
+        """
+        opts = self.opts or {}
+        if not opts.get("cluster_id"):
+            return
+        if not opts.get("cluster_isolated_filesystem"):
+            return
+        # [P1.2] Flush replication is a subset of cache replication:
+        # if write replication is disabled, flushes replicating
+        # produces the silent-empty-peer scenario (A's writes stay
+        # local, A's flushes still reach B/C and delete legitimate
+        # peer-local copies).  Couple the two knobs: writes-off
+        # implies flushes-off.
+        if opts.get("cluster_cache_replication") is False:
+            return
+        if opts.get("cluster_cache_flush_replication") is False:
+            return
+        from salt.config import (
+            get_cluster_cache_routing,  # pylint: disable=import-outside-toplevel
+        )
+
+        routing = get_cluster_cache_routing(opts)
+        mode = _resolve_bank_routing(routing, bank)
+        if mode == "none":
+            return
+        if mode == "ring":
+            from salt.cache._cluster_replicator import (  # pylint: disable=import-outside-toplevel
+                fire_delegate_cache_flush,
+            )
+
+            fire_delegate_cache_flush(self.opts, bank, key)
+        elif mode == "replicate":
+            from salt.cache._cluster_replicator import (  # pylint: disable=import-outside-toplevel
+                fire_peer_cache_flush,
+            )
+
+            fire_peer_cache_flush(self.opts, bank, key)
+        else:
+            log.warning(
+                "cluster-cache-replication: unknown routing %r for bank %r; "
+                "treating flush as 'replicate'",
+                mode,
+                bank,
+            )
+            from salt.cache._cluster_replicator import (  # pylint: disable=import-outside-toplevel
+                fire_peer_cache_flush,
+            )
+
+            fire_peer_cache_flush(self.opts, bank, key)
 
     def list(self, bank):
         """
@@ -756,7 +850,7 @@ class MemCache(Cache):
                     storage.popitem(last=False)
             storage[(bank, key)] = [time.time(), expires, data]
 
-    def flush(self, bank, key=None):
+    def flush(self, bank, key=None, _already_replicated=False):
         storage = self.storage
         with MemCache._lock:
             if key is None:
@@ -766,4 +860,9 @@ class MemCache(Cache):
             else:
                 storage.pop((bank, key), None)
         # ``super().flush`` hits the driver; keep it off the lock.
-        super().flush(bank, key)
+        # Only forward the replication flag when set so pre-existing
+        # mock-based tests keep seeing the original call shape.
+        if _already_replicated:
+            super().flush(bank, key, _already_replicated=True)
+        else:
+            super().flush(bank, key)

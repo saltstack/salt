@@ -250,6 +250,30 @@ class HashRing:
                 return next(iter(self._nodes)) == node_id
             return self._find_owner_locked(_key_hash(key)) == node_id
 
+    def owns_any(self, key, node_id: str) -> bool:
+        """
+        Return ``True`` if *node_id* is any of the replicas for *key*.
+
+        Parallel to :meth:`owns` but for N-way replicated banks: returns
+        ``True`` iff ``node_id in self.get_replicas(key)``.  Empty-ring
+        semantics match :meth:`owns` — a standalone / un-populated ring
+        returns ``True`` for every key so broadcast behaviour is
+        preserved.
+
+        Used by the shed path (``cluster.shed_unowned`` /
+        :func:`salt.cluster.migration.perform_shed`) so a key is kept
+        when this master is in the replica set, and dropped only when
+        it has fallen out of every replica slot.  The single-writer
+        ``owns``/``owns_for`` gate is unchanged for jobs-writer and
+        other call sites that must stay 1-of-N.
+        """
+        with self._lock:
+            if not self._nodes:
+                return True
+        # ``get_replicas`` re-acquires the lock, so release first to
+        # avoid holding the lock across the ring walk.
+        return node_id in self.get_replicas(key)
+
     def get_owner(self, key) -> str | None:
         """
         Return the node ID that owns *key*.

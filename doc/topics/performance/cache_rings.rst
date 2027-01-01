@@ -272,8 +272,8 @@ form is what the routine migration uses.
 ------------------------------
 
 Replica count and membership mode live on the *ring's own* Raft log.
-Must be invoked on a master that is leader of the named ring's group
-(find it via ``cluster.members``).
+Must be invoked on a master that is a member of the named ring's
+group (find it via ``cluster.members``).
 
 .. code-block:: bash
 
@@ -289,6 +289,43 @@ Must be invoked on a master that is leader of the named ring's group
 Partial updates are honoured — omit a knob to keep its current value.
 After a policy change, re-run ``cluster.shed_unowned_all ring=<name>``
 to realign on-disk state.
+
+``replicas = N`` is a live durability knob:
+
+* **cache writes** fan out to every replica of each key (N-of-M
+  dispatch).  A ``replicas = 2`` ring on a 3-master cluster means
+  every write lands on 2 masters.
+* **cache flushes** fan out to the same N replicas so cross-master
+  cache state stays convergent after a delete.
+* **shed** keeps a key on *any* of the N replica slots.  A master
+  only sheds keys whose replica set does **not** include it.
+
+Operators can see the committed replica factor per ring via
+``cluster.rings``.  Every ring's entry in the returned ``rings``
+dict carries a ``replicas`` field.  (``cluster.ring_info``
+deliberately does **not** report ``replicas``: the runner
+subprocess never receives RING_CONFIG applies, so any value it
+could surface would always be the empty-ring default of 1, which
+would mislead operators about actual durability.  See the
+Troubleshooting section below for the stage-2 follow-up.)
+
+``replicas = N`` only affects keys written **after** the ring-set
+commits.  Pre-existing keys written under ``replicas = 1`` stay on
+their single replica until the next write for that key.  A full
+retroactive rebalance runner is deferred; operators who need
+immediate N-way durability for a long-lived bank should re-write
+the affected keys (for grains: ``saltutil.refresh_grains``).
+
+.. note::
+
+    ``cluster.route_set`` refuses to route ``resource_grains`` to a
+    ring.  The cache side of ring routing is N-way (``replicas = N``)
+    but the resource-registry side is still 1-of-N; routing
+    ``resource_grains`` would create a split-durability footgun
+    where the grain cache lives on N replicas while the backing
+    registry is on 1 primary, and a dispatcher resolving a grain
+    match on a non-primary master would miss the registry entry.
+    A future PR shipping resource-registry N-way lifts this gate.
 
 6. Reverse a sharded cache
 --------------------------
@@ -365,8 +402,11 @@ Troubleshooting
     Expected in 3008.x.  The runner runs in its own subprocess and
     cannot see the publish-daemon's ring instance; the design puts a
     shared-memory ring behind the runner surface as a later stage
-    (see ``GAPS.md``).  Use ``cluster.rings`` for authoritative ring
-    state and the master log for gate-side state.
+    (see ``GAPS.md``).  ``cluster.ring_info`` is intentionally a stub
+    with a stable shape -- it does NOT surface ``replicas``; use
+    ``cluster.rings`` for authoritative ring state (including the
+    committed replica factor per ring, derived from the per-ring
+    Raft log replay).  Use the master log for gate-side state.
 
 Writes for a routed cache seem to still fan out
     Either the route has not committed (``cluster.routes`` to confirm),

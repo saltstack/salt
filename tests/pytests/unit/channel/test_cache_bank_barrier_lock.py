@@ -176,7 +176,14 @@ def test_locked_variants_assume_lock_held(opts):
     with lock:
         assert ch._cache_bank_barrier_active_locked("grains/m1") is True
         ch._queue_cache_bank_delta_locked("grains/m1", {"bank": "grains/m1"})
-    assert ch._cache_bank_barriers["sess-1"]["grains"] == [{"bank": "grains/m1"}]
+    # [A9] The queued payload is now tagged with an _enqueued_at
+    # sentinel for TTL eviction; drain pops it before replay so
+    # downstream handlers never see it.  Strip here for the
+    # equality assertion.
+    enqueued = ch._cache_bank_barriers["sess-1"]["grains"]
+    assert len(enqueued) == 1
+    stripped = {k: v for k, v in enqueued[0].items() if k != "_enqueued_at"}
+    assert stripped == {"bank": "grains/m1"}
 
 
 def test_release_runs_handler_outside_lock(opts):
@@ -219,3 +226,258 @@ def test_drain_snapshots_under_lock_then_releases(opts):
         ch._drain_cache_bank_barrier("sess-1")
 
     assert ch._cache_bank_barriers.get("sess-1") is None
+
+
+# ---------------------------------------------------------------------------
+# [P0.4 regression] flush honours the same state-sync bank barrier
+# ---------------------------------------------------------------------------
+
+
+def test_flush_queues_under_barrier_and_drains_as_flush(opts):
+    """
+    [P0.4 regression]  ``_handle_delegate_cache_flush`` must gate on
+    the bank barrier the same way ``_handle_delegate_cache_write``
+    does; a flush arriving while a ``bank_sync:<bank>`` channel is
+    still catching up is queued, and the release-drain re-dispatches
+    it through the FLUSH handler (not the write handler) in FIFO
+    order so the originator's write-then-flush intent is preserved.
+
+    Pre-fix: the flush bypassed the barrier, ran immediately, hit a
+    not-yet-present key on the joiner (no-op), then the snapshot
+    chunk arrived and installed the key -- resurrecting a value the
+    originator deleted.
+
+    Post-fix: flush payload is stored in the barrier queue tagged as
+    ``_barrier_kind="flush"``; release-drain routes it to the flush
+    handler.
+    """
+    ch = _make_channel(opts)
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+
+    flush_calls = []
+    write_calls = []
+
+    def _fake_flush(_opts, payload):
+        flush_calls.append(payload)
+
+    def _fake_write(_opts, payload):
+        write_calls.append(payload)
+
+    flush_payload = {"bank": "grains/minion-1", "key": "k"}
+
+    # Flush arrives while the barrier is active -> must enqueue, NOT
+    # immediately apply.
+    with patch.object(
+        _crep, "_handle_delegate_cache_flush", side_effect=_fake_flush
+    ), patch.object(_crep, "_handle_delegate_cache_write", side_effect=_fake_write):
+        ch._handle_delegate_cache_flush(flush_payload)
+        # Nothing applied yet.
+        assert flush_calls == []
+        assert write_calls == []
+        # Payload lives in the barrier queue with the flush tag.
+        queue = ch._cache_bank_barriers["sess-1"]["grains"]
+        assert len(queue) == 1
+        assert queue[0]["_barrier_kind"] == "flush"
+        assert queue[0]["bank"] == "grains/minion-1"
+        assert queue[0]["key"] == "k"
+
+        # Barrier release: drain re-dispatches the flush through the
+        # flush handler (not the write handler).
+        ch._release_cache_bank_barrier("sess-1", "grains")
+
+    assert len(flush_calls) == 1
+    assert flush_calls[0]["bank"] == "grains/minion-1"
+    assert flush_calls[0]["key"] == "k"
+    # The sentinel is popped during drain -- must NOT appear on the
+    # drained payload the flush handler sees.
+    assert "_barrier_kind" not in flush_calls[0]
+    assert write_calls == []
+
+
+def test_flush_applies_live_when_no_barrier_is_active(opts):
+    """
+    Negative control: a flush for a bank that has no active state-sync
+    session falls through to the free-function handler immediately
+    (no queueing, no tag).
+    """
+    ch = _make_channel(opts)
+    # No barrier set up.
+    flush_calls = []
+
+    def _fake_flush(_opts, payload):
+        flush_calls.append(payload)
+
+    with patch.object(_crep, "_handle_delegate_cache_flush", side_effect=_fake_flush):
+        ch._handle_delegate_cache_flush({"bank": "grains/m1", "key": "k"})
+
+    assert len(flush_calls) == 1
+    assert "_barrier_kind" not in flush_calls[0]
+
+
+def test_write_then_flush_barrier_drain_preserves_order(opts):
+    """
+    Under a barrier: enqueue a write, then a flush, then release.  The
+    drain must dispatch write BEFORE flush (FIFO), which gives the
+    peer the same final state the originator intended: write then
+    delete -> key absent.
+    """
+    ch = _make_channel(opts)
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+
+    applied = []
+
+    def _fake_write(_opts, payload):
+        applied.append(("write", payload.get("key")))
+
+    def _fake_flush(_opts, payload):
+        applied.append(("flush", payload.get("key")))
+
+    with patch.object(
+        _crep, "_handle_delegate_cache_write", side_effect=_fake_write
+    ), patch.object(_crep, "_handle_delegate_cache_flush", side_effect=_fake_flush):
+        ch._handle_delegate_cache_write({"bank": "grains/m1", "key": "k", "data": "v"})
+        ch._handle_delegate_cache_flush({"bank": "grains/m1", "key": "k"})
+        ch._release_cache_bank_barrier("sess-1", "grains")
+
+    assert applied == [("write", "k"), ("flush", "k")]
+
+
+# ---------------------------------------------------------------------------
+# [A9] Barrier queue cap + TTL
+# ---------------------------------------------------------------------------
+
+
+def test_barrier_queue_evicts_oldest_on_cap_overflow(opts, caplog):
+    """
+    [A9 regression]  Pre-A9 ``_queue_cache_bank_delta_locked``
+    appended with no bound.  A long state-sync + a noisy bank could
+    grow memory into the GB.  Post-A9 the queue is capped by
+    ``cluster_cache_barrier_max_events``; overflow evicts the
+    oldest and emits a coalesced WARN.
+    """
+    opts = dict(opts)
+    opts["cluster_cache_barrier_max_events"] = 3
+    # Keep TTL very large so TTL is never the eviction cause here.
+    opts["cluster_cache_barrier_ttl"] = 10_000.0
+    ch = _make_channel(opts)
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+
+    # Reset the coalesced-log state so the WARN definitely fires.
+    import salt.channel.server as server_mod
+
+    with server_mod._CACHE_BANK_BARRIER_LOG_LOCK:
+        server_mod._CACHE_BANK_BARRIER_LOG_LAST.clear()
+
+    caplog.set_level("WARNING")
+
+    # 5 events against a cap of 3 -> 2 evictions.
+    for i in range(5):
+        with ch._ensure_cache_bank_barrier_lock():
+            ch._queue_cache_bank_delta_locked("grains", {"k": f"v{i}"})
+
+    queue = ch._cache_bank_barriers["sess-1"]["grains"]
+    assert len(queue) == 3, f"queue should cap at 3; got {len(queue)}"
+    # Oldest two evicted -> v0, v1 should be gone; v2..v4 survive.
+    assert [p["k"] for p in queue] == ["v2", "v3", "v4"]
+    # Coalesced WARN captured.
+    assert any(
+        "dropped" in rec.message and "overflow" in rec.message for rec in caplog.records
+    ), f"no A9 overflow WARN captured; records={[r.message for r in caplog.records]!r}"
+
+
+def test_barrier_queue_evicts_ttl_expired_entries(opts):
+    """
+    [A9 regression]  Entries older than
+    ``cluster_cache_barrier_ttl`` are evicted at enqueue time.
+    """
+    opts = dict(opts)
+    opts["cluster_cache_barrier_max_events"] = 1000  # cap not active here
+    opts["cluster_cache_barrier_ttl"] = 0.05  # 50ms
+    ch = _make_channel(opts)
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+
+    with ch._ensure_cache_bank_barrier_lock():
+        ch._queue_cache_bank_delta_locked("grains", {"k": "stale"})
+    # Let the first entry age past TTL.
+    time.sleep(0.1)
+    with ch._ensure_cache_bank_barrier_lock():
+        ch._queue_cache_bank_delta_locked("grains", {"k": "fresh"})
+
+    queue = ch._cache_bank_barriers["sess-1"]["grains"]
+    assert len(queue) == 1
+    assert queue[0]["k"] == "fresh"
+
+
+def test_barrier_queue_default_cap_applies_when_opts_missing(opts):
+    """
+    [A9 regression]  Defaults work out of the box.  Not configuring
+    the knob leaves the default (10_000) in force.  A write with no
+    overrides still has an upper bound.
+    """
+    ch = _make_channel(opts)
+    # No cluster_cache_barrier_* knob set in opts.
+    ch._cache_bank_barriers["sess-1"] = {"grains": []}
+    with ch._ensure_cache_bank_barrier_lock():
+        ch._queue_cache_bank_delta_locked("grains", {"k": "v1"})
+    # Just enqueued -- queue length 1, well under the 10_000 default.
+    assert len(ch._cache_bank_barriers["sess-1"]["grains"]) == 1
+
+
+def test_barrier_drain_skips_entries_past_ttl(opts, monkeypatch, caplog):
+    """
+    [R3.4 regression]  A9's enqueue-side TTL trim only runs on NEW
+    enqueues, head-only.  An IDLE bank whose queue sat past the TTL
+    (e.g., an hour of silence followed by state-sync releasing the
+    barrier) replays the stale writes -- clobbering the
+    authoritative snapshot the state-sync chunk just installed.
+
+    R3.4 adds a drain-time TTL filter.  Entries whose
+    ``_enqueued_at`` is older than ``cluster_cache_barrier_ttl``
+    are SKIPPED (not replayed) and a coalesced WARN fires.
+
+    Test shape: seed a queue with three entries aged past TTL + one
+    fresh entry.  Call ``_release_cache_bank_barrier`` and assert
+    the fresh entry is replayed but the stale entries are NOT.
+    """
+    import logging as _logging
+
+    import salt.channel.server as _server
+
+    opts = dict(opts)
+    opts["cluster_cache_barrier_ttl"] = 1.0  # 1s TTL
+    ch = _make_channel(opts)
+
+    # Freeze a reference "now" for the queue.  Entries will be stamped
+    # with ``_enqueued_at`` relative to this frozen origin.
+    now = 1000.0
+    # Three stale writes (2s old at drain time) and one fresh write.
+    stale_a = {"bank": "grains", "key": "stale-a", "_enqueued_at": now}
+    stale_b = {"bank": "grains", "key": "stale-b", "_enqueued_at": now}
+    stale_c = {"bank": "grains", "key": "stale-c", "_enqueued_at": now}
+    fresh = {"bank": "grains", "key": "fresh", "_enqueued_at": now + 1.5}
+    ch._cache_bank_barriers["sess-1"] = {"grains": [stale_a, stale_b, stale_c, fresh]}
+
+    # Make time.monotonic() return now + 2.0 during drain so stale_*
+    # are 2s old (past 1s TTL) and fresh is 0.5s old (under TTL).
+    monkeypatch.setattr(_server.time, "monotonic", lambda: now + 2.0)
+
+    seen = []
+
+    def _handler(_opts, payload):
+        seen.append(payload.get("key"))
+
+    # Reset coalesce state so our WARN fires.
+    _server._CACHE_BANK_BARRIER_LOG_LAST.clear()
+    caplog.set_level(_logging.WARNING, logger="salt.channel.server")
+    with patch.object(_crep, "_handle_delegate_cache_write", side_effect=_handler):
+        ch._release_cache_bank_barrier("sess-1", "grains")
+
+    # Only the fresh entry replayed.
+    assert seen == [
+        "fresh"
+    ], f"stale queue entries past TTL must NOT replay; got handler keys={seen}"
+    # Coalesced WARN reports 3 TTL drops.
+    matching = [rec for rec in caplog.records if "dropped 3" in rec.message]
+    assert (
+        matching
+    ), f"expected drain-time TTL coalesced WARN; got {[r.message for r in caplog.records]!r}"

@@ -69,6 +69,34 @@ def test_enumerate_replicate_banks_empty_cachedir(tmp_path):
     assert ss.enumerate_replicate_banks(opts) == []
 
 
+def test_enumerate_replicate_banks_includes_ring_banks(tmp_path):
+    """
+    [P2.2 regression]  Ring-routed banks must be included in the
+    join-time catch-up enumeration so a joiner gets a snapshot.
+    Pre-fix the enumeration filtered to ``mode == "replicate"`` only
+    and ring-routed banks were silently skipped -- the joiner's
+    replica slot stayed empty until the next lazy write arrived,
+    which for low-write-velocity caches (grains / resources) could
+    be weeks.  The per-key owns_any filter on the sender side
+    (P0.3) ensures the joiner only receives keys the ring says it
+    should hold.
+    """
+    cachedir = tmp_path / "cache"
+    cachedir.mkdir()
+    for name in ("grains", "resources"):
+        (cachedir / name).mkdir()
+    opts = {
+        "cachedir": str(cachedir),
+        "cluster_cache_routing": {
+            "grains": "ring",
+            "resources": "ring",
+        },
+    }
+    banks = ss.enumerate_replicate_banks(opts)
+    assert "grains" in banks
+    assert "resources" in banks
+
+
 # ---------------------------------------------------------------------------
 # iter_cache_bank_chunks (byte-budget chunking)
 # ---------------------------------------------------------------------------

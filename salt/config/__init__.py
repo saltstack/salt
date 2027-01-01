@@ -50,6 +50,19 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
+# [R3.1] ``apply_master_config`` runs on every salt-run / salt-key /
+# salt-call invocation, not just master startup.  A6 (resource_grains
+# routed to ring) and A12 (stale flush-replication combo) landed as
+# plain log.warning() calls -- the fix reports and changelog described
+# them as "one-time startup" but in practice they re-emit on every
+# subprocess that loads master.conf.  This module-level set records
+# which config fingerprints have already emitted the WARN in the
+# current process; when an operator changes the config the fingerprint
+# changes and the WARN fires again (desired).  Keys are
+# ``("a6", cluster_id, cluster_cache_routing_repr)`` or
+# ``("a12", cluster_id, replication, flush_replication)``.
+_WARNED_ROUTING_ONCE: set = set()
+
 _DFLT_REFSPECS = ["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"]
 DEFAULT_INTERVAL = 60
 DEFAULT_HASH_TYPE = "sha256"
@@ -256,6 +269,21 @@ VALID_OPTS = immutabletypes.freeze(
         # False``) don't need the fan-out -- they already see each
         # other's writes on disk / in mmap.
         "cluster_cache_replication": (bool, type(None)),
+        # Master switch for cluster cache *flush* replication at the
+        # :class:`salt.cache.Cache` facade.  When True (the default) a
+        # ``cache.flush(bank, key)`` call on a clustered master fans
+        # out the flush to peers using the same per-bank routing table
+        # as writes (``replicate`` -> every peer, ``ring`` -> every
+        # replica of the key, ``none`` -> local-only).  When False
+        # flushes stay local -- today's pre-flush-replication
+        # behaviour.  Independent from ``cluster_cache_replication``
+        # because flushes have an outsized destructive effect (one
+        # local flush, no fan-out = silently stale peer copies) that
+        # some operators may prefer to control separately from the
+        # per-write fan-out.  The shed path never fans flushes out
+        # regardless of this knob -- see
+        # ``salt.cluster.migration.perform_shed``.
+        "cluster_cache_flush_replication": bool,
         # Per-bank routing mode for cache writes on a clustered master.
         # The value is a dict ``{bank_name: "ring" | "replicate" |
         # "none"}``.  Banks (or bank prefixes -- longest-prefix match
@@ -303,6 +331,13 @@ VALID_OPTS = immutabletypes.freeze(
         # flush time with a coalesced INFO/WARN, independent of the
         # per-peer cap.
         "cluster_cache_replicate_pending_ttl": float,
+        # [A9] Caps on the state-sync bank-barrier queue (one queue
+        # per (session, bank) tagged while a bank is catching up).
+        # The pre-A9 queue was unbounded; a long state-sync on a
+        # noisy bank could grow 1-2 GB RSS during the barrier
+        # window.  Same shape as the pending-replication knobs.
+        "cluster_cache_barrier_max_events": int,
+        "cluster_cache_barrier_ttl": float,
         # Join-time catch-up for replicate-mode cache banks.  When True
         # (the default when ``cluster_cache_replication`` is True) a
         # newly-joining master receives every replicate-mode bank's
@@ -2145,6 +2180,21 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         # Operators can force True/False explicitly in the master
         # config.
         "cluster_cache_replication": None,
+        # Default-True so flush replication just works on a clustered
+        # isolated-FS deployment without an opt-in.  Operators that
+        # want to keep the pre-flush-replication behaviour (flushes
+        # stay local, peers converge on next write or next shed) can
+        # set this False in master config.
+        #
+        # Flush replication is a subset of cache replication:
+        # ``cluster_cache_replication=False`` disables flush
+        # replication regardless of this knob's value.  The two knobs
+        # are consulted on both the originator-outbound side AND the
+        # peer-inbound side, so setting either False on a given master
+        # fully opts THAT master out of flush cross-traffic (it will
+        # not fan outbound flushes to peers, and it will drop any
+        # inbound flushes from peers).
+        "cluster_cache_flush_replication": True,
         # Per-bank routing dict; ``"jobs": "ring"`` default is merged
         # in ``apply_master_config`` so operator overrides can still
         # expand or override it.  See ``cluster_cache_replication``.
@@ -2153,6 +2203,9 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
         "cluster_cache_replicate_require_joined": True,
         "cluster_cache_replicate_pending_max_events": 10000,
         "cluster_cache_replicate_pending_ttl": 300.0,
+        # [A9] Bounds on the state-sync bank-barrier queue.
+        "cluster_cache_barrier_max_events": 10000,
+        "cluster_cache_barrier_ttl": 300.0,
         # Join-time cache-bank catch-up default -- resolved in
         # ``apply_master_config`` to match ``cluster_cache_replication``.
         "cluster_state_sync_cache_banks": None,
@@ -5013,6 +5066,86 @@ def apply_master_config(overrides=None, defaults=None):
     # Merge the default per-bank routing map via the public resolver so
     # the merge rule has a single source of truth.
     opts["cluster_cache_routing"] = get_cluster_cache_routing(opts)
+
+    # [A6] Validate that the merged routing map does NOT route
+    # ``resource_grains`` to a ring.  Pre-A6 the runner-side gate in
+    # ``cluster.route_set`` caught the obvious footgun but an
+    # operator who put the identical routing in master.conf as
+    # ``cluster_cache_routing: {resource_grains: ring}`` (or any
+    # longest-prefix-matching entry like ``{resource: ring}``)
+    # bypassed the gate entirely.  Result: the grain cache goes
+    # N-way but the backing resource-registry stays 1-of-N -- split
+    # durability.  Resolve through the SAME helper the cache
+    # dispatcher uses (longest-prefix match) so the gate catches the
+    # LPM case too.
+    try:
+        from salt.cache import (  # pylint: disable=import-outside-toplevel
+            _resolve_bank_routing,
+        )
+        from salt.utils.resource_registry import (  # pylint: disable=import-outside-toplevel
+            RESOURCE_GRAINS_BANK,
+        )
+    except ImportError:  # pragma: no cover - minimal-install safety
+        pass
+    else:
+        resolved = _resolve_bank_routing(
+            opts["cluster_cache_routing"], RESOURCE_GRAINS_BANK
+        )
+        if resolved == "ring":
+            # [R3.1] gate on a module-level warned-once set so the WARN
+            # does not spam on every salt-run / salt-key / salt-call
+            # invocation (apply_master_config re-runs for each).  Key
+            # includes the routing dict's sorted-repr so an operator who
+            # edits the config will see the WARN again on the NEXT
+            # subprocess that picks up the change.
+            fp = (
+                "a6",
+                opts.get("cluster_id"),
+                repr(sorted(opts["cluster_cache_routing"].items())),
+            )
+            if fp not in _WARNED_ROUTING_ONCE:
+                _WARNED_ROUTING_ONCE.add(fp)
+                log.warning(
+                    "cluster_cache_routing: %r resolves to 'ring' for the "
+                    "'%s' bank -- this produces split durability (grain cache "
+                    "N-way, backing resource-registry 1-of-N) and will be "
+                    "refused by cluster.route_set.  Remove the entry or "
+                    "change the mode to 'replicate'.",
+                    dict(opts["cluster_cache_routing"]),
+                    RESOURCE_GRAINS_BANK,
+                )
+
+    # [A12] Pre-P1.2 operators could set a legal
+    # cluster_cache_replication=False + cluster_cache_flush_replication=True
+    # combo (local-only writes, replicated flushes).  P1.2 coupled the
+    # two knobs: flush replication is suppressed when the write knob is
+    # False, so this combo silently drops flushes from fanning out on
+    # upgrade.  Emit a one-time WARN at startup so an operator who had
+    # this combo pre-P1.2 sees it in the master log on first restart.
+    if (
+        opts.get("cluster_cache_replication") is False
+        and opts.get("cluster_cache_flush_replication") is True
+    ):
+        # [R3.1] gate on a module-level warned-once set so the WARN
+        # does not spam on every salt-run / salt-key / salt-call
+        # invocation.  Key is the offending knob combo; if the operator
+        # flips either knob in master.conf the fingerprint changes and
+        # the WARN fires again on the NEXT subprocess.
+        fp = (
+            "a12",
+            opts.get("cluster_id"),
+            opts.get("cluster_cache_replication"),
+            opts.get("cluster_cache_flush_replication"),
+        )
+        if fp not in _WARNED_ROUTING_ONCE:
+            _WARNED_ROUTING_ONCE.add(fp)
+            log.warning(
+                "cluster_cache_replication=False suppresses flush replication "
+                "too; peer flushes will not fan out from this master even "
+                "though cluster_cache_flush_replication is True.  Set both "
+                "knobs explicitly if you want local-only writes with "
+                "convergent flushes (see changelog upgrade note for guidance)."
+            )
 
     # Enabling open mode requires that the value be set to True, and
     # nothing else!

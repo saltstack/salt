@@ -55,6 +55,112 @@ def test_ring_info_after_rebuild():
     assert info["vnodes"] >= 1
 
 
+def test_ring_info_does_not_report_replicas_field():
+    """
+    [A2 regression] ``ring_info`` must NOT expose a ``replicas``
+    field.  Pre-A2 (post-P2.4) the field was sourced from the runner
+    subprocess's empty HashRing's ``_replicas`` attribute, which is
+    always 1 regardless of what ``cluster.ring_set replicas=N``
+    actually committed.  Operators who trusted the field made wrong
+    scaling decisions.
+
+    The committed replicas factor lives in the per-ring Raft log; the
+    authoritative surface is ``cluster.rings`` (see A2 test coverage
+    there).  ``ring_info`` is a stub until stage 2 shares the ring
+    across the runner subprocess + daemon.
+    """
+    info = cluster_runner.ring_info()
+    assert "replicas" not in info
+    # Shape also verified: the authoritative keys are still present.
+    assert set(info) == {"is_clustered", "node_count", "nodes", "vnodes"}
+
+
+def test_rings_surfaces_committed_replicas_factor(_runner_opts):
+    """
+    [A2 regression]  ``cluster.rings`` replays the per-ring Raft log
+    and surfaces the committed ``replicas`` factor from the
+    RingConfigStateMachine.  Pre-A2 (post-P2.4) the only replicas
+    surface was ``ring_info``, which lied.  Post-A2 the authoritative
+    surface is this one.
+    """
+    node_id = _runner_opts["id"]
+    # Seed the cluster registry with an active ring.
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    # Commit a RING_CONFIG into the ring's own log and persist the
+    # ring's commit_index so the replay honours it.
+    from salt.cluster.consensus.raft.log import LogEntry, LogEntryType
+    from salt.cluster.consensus.storage import SaltStorage
+
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    ring_storage.append_log(
+        LogEntry(
+            term=1,
+            index=1,
+            cmd={"replicas": 3, "members": "voters"},
+            type=LogEntryType.RING_CONFIG,
+        )
+    )
+    # Mark the entry committed; absent this the commit_bound guard
+    # would skip the entry.
+    ring_storage.save_state(term=1, voted_for=None, commit_index=1)
+
+    result = cluster_runner.rings()
+    assert result["rings"]["jobs"]["replicas"] == 3
+
+
+def test_rings_surfaces_leader_id_from_per_ring_state(_runner_opts):
+    """
+    [R3.2 regression]  A8's ``ring_set`` preflight directs the operator
+    to ``cluster.rings`` to find the per-ring leader when the master
+    they invoked on is a founder but not the leader.  Pre-R3.2
+    ``cluster.rings`` did NOT surface ``leader_id`` -- the operator
+    was redirected to a runner that could not answer the question, and
+    had to either SSH to disk or fire ``ring_set`` at every voter.
+
+    ``leader_id`` is already persisted on-disk at ``state.p`` by every
+    ring's own Raft log (``SaltStorage.save_state(leader_id=...)``)
+    and read by the preflight itself.  R3.2 extends the runner's
+    return shape to include it.
+    """
+    node_id = _runner_opts["id"]
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    # Persist a leader_id into the ring's state file.  This is the
+    # same shape the preflight reads from.
+    ring_storage.save_state(term=5, voted_for=None, leader_id="m2")
+
+    result = cluster_runner.rings()
+    ring_entry = result["rings"]["jobs"]
+    assert "leader_id" in ring_entry, (
+        f"cluster.rings must surface leader_id per ring; got keys "
+        f"{sorted(ring_entry)}"
+    )
+    assert ring_entry["leader_id"] == "m2"
+
+
+def test_rings_leader_id_none_when_never_observed(_runner_opts):
+    """
+    [R3.2 regression]  When no leader has been observed yet (fresh
+    ring, no ``save_state(leader_id=...)`` call), the field must
+    still be present and set to ``None`` -- callers always get the
+    documented shape.
+    """
+    node_id = _runner_opts["id"]
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    # No save_state call -- leader_id has never been persisted.
+
+    result = cluster_runner.rings()
+    ring_entry = result["rings"]["jobs"]
+    assert "leader_id" in ring_entry
+    assert ring_entry["leader_id"] is None
+
+
 def test_ring_set_validates_required_name():
     """
     ``cluster.ring_set`` requires a ring name — every per-ring
@@ -146,6 +252,36 @@ def test_members_replays_committed_config_entries(_runner_opts):
     assert result["membership_version"] == 1
     assert result["voter_count"] == 3
     assert result["learner_count"] == 1
+
+
+def test_members_accepts_master_suffixed_opts_id(_runner_opts):
+    """
+    [NF1 regression]  ``apply_master_config`` appends ``_master`` to
+    ``opts["id"]`` when no explicit ``id:`` is configured.  The daemon
+    keys its ``SaltStorage`` by the STRIPPED node id (via
+    ``salt.cluster.node_id``); the runner must match or it reads from
+    an empty path and silently returns no voters.
+
+    Pre-fix: ``members()`` used raw ``__opts__["id"]`` -> for every
+    master without explicit ``id:`` the runner opened a different
+    (empty) SaltStorage than the one the daemon writes to.
+    """
+    _runner_opts["id"] = "m1_master"
+    # Seed storage with the STRIPPED node_id, matching how the daemon
+    # writes it in production.
+    storage = SaltStorage("m1", _runner_opts)
+    storage.append_log(
+        LogEntry(
+            term=1,
+            index=0,
+            cmd={"voters": ["m1", "m2", "m3"], "learners": []},
+            type=LogEntryType.CONFIG,
+        )
+    )
+
+    result = cluster_runner.members()
+    assert result["voters"] == ["m1", "m2", "m3"]
+    assert result["voter_count"] == 3
 
 
 def test_members_surfaces_persisted_leader(_runner_opts):
@@ -421,8 +557,26 @@ def test_route_set_validates_inputs(_runner_opts):
         cluster_runner.route_set(data_type="jobs", ring="")
 
 
+def test_route_set_rejects_resource_grains_ring_routing(_runner_opts, monkeypatch):
+    """
+    [P1.3 regression] Routing ``resource_grains`` to a ring would
+    produce split durability: the grain cache goes N-way (this PR)
+    but the backing resource-registry stays 1-of-N.  The runner must
+    refuse the configuration with a clear error message.
+    """
+    _runner_opts["cluster_id"] = "test_cluster"
+    fired = _intercept_event_bus(monkeypatch)
+    with pytest.raises(ValueError, match="resource_grains"):
+        cluster_runner.route_set(data_type="resource_grains", ring="any-ring")
+    # The event must NOT have fired -- bail before the ROUTE proposal.
+    assert fired == []
+
+
 def test_ring_set_fires_event_with_partial_update(_runner_opts, monkeypatch):
     _runner_opts["cluster_id"] = "test_cluster"
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[_runner_opts["id"]]
+    )
     fired = _intercept_event_bus(monkeypatch)
     cluster_runner.ring_set(name="jobs", members="voters")
     assert fired == [
@@ -435,9 +589,217 @@ def test_ring_set_fires_event_with_partial_update(_runner_opts, monkeypatch):
 
 def test_ring_set_fires_event_with_replicas(_runner_opts, monkeypatch):
     _runner_opts["cluster_id"] = "test_cluster"
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[_runner_opts["id"]]
+    )
     fired = _intercept_event_bus(monkeypatch)
     cluster_runner.ring_set(name="jobs", replicas=2)
     assert fired == [("cluster/runner/ring_set", {"ring_id": "jobs", "replicas": 2})]
+
+
+def test_ring_set_rejects_on_non_member_master(_runner_opts, monkeypatch):
+    """
+    [P1.4 regression]  ring_set must fail LOUD when invoked on a
+    master that is not a founding voter of the named ring.  Pre-fix
+    the runner returned 'fan-out initiated' from _fire_cluster_event
+    unconditionally; the publish daemon then logged a warning and
+    silently no-op'd.  Operator believed they bumped replicas but
+    nothing happened.
+
+    [R3.6 regression]  A10 changed the error message to point
+    operators at ``cluster.rings`` (not the ring-blind
+    ``cluster.members``).  Pre-R3.6 no test asserted the substring
+    so an attacker could silently revert the redirect.  This test
+    now pins the ``cluster.rings`` substring too.
+    """
+    _runner_opts["cluster_id"] = "test_cluster"
+    # Ring exists but this master ("127.0.0.1") is NOT in the founding
+    # voters.
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=["other-master-1", "other-master-2"]
+    )
+    fired = _intercept_event_bus(monkeypatch)
+    with pytest.raises(ValueError, match="not a founding voter") as exc:
+        cluster_runner.ring_set(name="jobs", replicas=2)
+    # [R3.6] A10 directs the operator at cluster.rings (which carries
+    # founding_voters + leader_id per ring) rather than the ring-blind
+    # cluster.members.
+    assert "cluster.rings" in str(exc.value), (
+        f"A10's cluster.rings redirect is missing from the error "
+        f"message: {str(exc.value)!r}"
+    )
+    # And NOT at cluster.members (which was the pre-A10 misdirect).
+    assert "cluster.members" not in str(exc.value), (
+        f"A10 removed the cluster.members redirect; it must not be "
+        f"re-added: {str(exc.value)!r}"
+    )
+    # Event MUST NOT have fired.
+    assert fired == []
+
+
+def test_ring_set_rejects_on_unknown_ring(_runner_opts, monkeypatch):
+    """
+    [P1.4 regression]  ring_set must fail LOUD when the named ring
+    does not exist in the registry (typo, never created, destroyed
+    later).  Pre-fix the runner returned success unconditionally.
+    """
+    _runner_opts["cluster_id"] = "test_cluster"
+    # No RING_REGISTRY entry seeded.
+    fired = _intercept_event_bus(monkeypatch)
+    with pytest.raises(ValueError, match="not active in the cluster registry"):
+        cluster_runner.ring_set(name="nonexistent", replicas=2)
+    assert fired == []
+
+
+def test_ring_set_rejects_on_non_leader_voter(_runner_opts, monkeypatch):
+    """
+    [A8 regression]  P1.4 claimed the raft group would forward
+    proposals to the leader so a follower could still invoke
+    ``ring_set`` and have it committed.  No such forwarding exists
+    (the daemon handler at ``salt/channel/server.py`` logs 'not
+    leader' and silently returns on followers).  A8 adds a best-
+    effort leader-check: if this master's on-disk ring state
+    records a DIFFERENT leader than itself, reject -- the daemon
+    handler would just silently no-op anyway.
+
+    The check uses the persisted ``leader_id`` from the ring's
+    state.p; stale/missing data defaults to no reject, so the
+    pre-existing "softer" code path still works for a very
+    recently elected leader that has not yet persisted.
+    """
+    from salt.cluster.consensus.storage import SaltStorage
+
+    _runner_opts["cluster_id"] = "test_cluster"
+    node_id = _runner_opts["id"]
+    # Seed the registry with this master as a founding voter.
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    # Persist a leader_id on the ring state pointing at a DIFFERENT
+    # founding voter.  This simulates "I'm a follower, I know who
+    # the leader is."
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    ring_storage.save_state(term=5, voted_for="m2", leader_id="m2")
+
+    fired = _intercept_event_bus(monkeypatch)
+    with pytest.raises(ValueError, match="is not its leader"):
+        cluster_runner.ring_set(name="jobs", replicas=3)
+    assert fired == []
+
+
+def test_ring_set_allows_leader(_runner_opts, monkeypatch):
+    """
+    [A8 negative control]  When the persisted ``leader_id`` names
+    THIS master, the preflight passes and the event fires.
+    """
+    from salt.cluster.consensus.storage import SaltStorage
+
+    _runner_opts["cluster_id"] = "test_cluster"
+    node_id = _runner_opts["id"]
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=[node_id, "m2", "m3"]
+    )
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    ring_storage.save_state(term=5, voted_for=node_id, leader_id=node_id)
+
+    fired = _intercept_event_bus(monkeypatch)
+    cluster_runner.ring_set(name="jobs", replicas=3)
+    assert fired == [("cluster/runner/ring_set", {"ring_id": "jobs", "replicas": 3})]
+
+
+def test_ring_set_decodes_bytes_registry_entry(_runner_opts, monkeypatch):
+    """
+    [A7 regression]  ``LogEntry.cmd`` is typed as ``bytes`` and the
+    service's ``_seed_membership_from_log`` defensively decodes
+    bytes-cmd entries.  The ring_set preflight did NOT mirror that
+    decode: a bytes RING_REGISTRY entry would silently early-return
+    in ``RingRegistryStateMachine.apply`` (non-dict guard), leaving
+    the registry view empty.  Then the preflight would raise
+    ``ValueError: ring '...' is not active in the cluster registry``
+    on a master whose on-disk log clearly carried the entry -- just
+    in bytes form.
+
+    A7 mirrors the decode in the preflight so a bytes-cmd entry is
+    applied as a decoded dict and the preflight succeeds.
+    """
+    import json
+
+    from salt.cluster.consensus.raft.log import LogEntry, LogEntryType
+    from salt.cluster.consensus.storage import SaltStorage
+
+    _runner_opts["cluster_id"] = "test_cluster"
+
+    # Seed the cluster log with a BYTES-encoded RING_REGISTRY entry
+    # (same shape _seed_membership_from_log defensively decodes).
+    node_id = _runner_opts["id"]
+    cluster_storage = SaltStorage(node_id, _runner_opts, ring_id="cluster")
+    registry_cmd = {
+        "ring_id": "jobs",
+        "founding_voters": [node_id, "m2", "m3"],
+        "status": "active",
+    }
+    cluster_storage.append_log(
+        LogEntry(
+            term=1,
+            index=0,
+            cmd=json.dumps(registry_cmd).encode("utf-8"),
+            type=LogEntryType.RING_REGISTRY,
+        )
+    )
+    # Ring storage: minimal (the preflight only consults registry).
+    ring_storage = SaltStorage(node_id, _runner_opts, ring_id="jobs")
+    ring_storage.append_log(
+        LogEntry(
+            term=1,
+            index=0,
+            cmd={"voters": [node_id, "m2", "m3"], "learners": []},
+            type=LogEntryType.CONFIG,
+        )
+    )
+
+    fired = _intercept_event_bus(monkeypatch)
+    # Pre-A7: raised ValueError('not active in the cluster registry').
+    # Post-A7: decodes bytes, finds the entry, preflight succeeds.
+    cluster_runner.ring_set(name="jobs", replicas=3)
+    assert fired == [("cluster/runner/ring_set", {"ring_id": "jobs", "replicas": 3})]
+
+
+def test_ring_set_accepts_master_suffixed_opts_id(_runner_opts, monkeypatch, tmp_path):
+    """
+    [A1 regression]  ``apply_master_config`` appends ``_master`` to
+    ``opts["id"]`` when no explicit ``id:`` is configured.  The
+    cluster-wide node id (what Raft service uses to key storage and
+    to write into founding_voters) is the STRIPPED form -- see
+    ``salt.cluster.node_id``.
+
+    Pre-fix the P1.4 preflight compared the raw ``opts["id"]`` -> for
+    every master without explicit ``id:``, the check was e.g.
+    ``"m1_master" not in ["m1","m2","m3"]`` -> raised ValueError.
+    Effectively broke ``cluster.ring_set`` on every production master
+    that relied on the default ``_master`` suffix.
+
+    This test seeds storage keyed by the STRIPPED node id ("m1"), the
+    same way the raft service in the publish daemon keys its storage
+    via ``salt.cluster.node_id(opts)``.  The runner's ``__opts__["id"]``
+    is set to the raw suffixed form ("m1_master") -- mirroring what
+    ``apply_master_config`` produces when no explicit ``id:`` is in
+    master.conf.
+
+    Post-fix the preflight strips the suffix before BOTH the storage
+    lookup AND the voter comparison, so the event fires.
+    """
+    _runner_opts["cluster_id"] = "test_cluster"
+    _runner_opts["id"] = "m1_master"
+    # ``_seed_registry_and_ring_membership`` keys storage off
+    # ``opts["interface"]``; we want storage keyed by the STRIPPED
+    # node_id so it matches how the daemon writes it in production.
+    _runner_opts["interface"] = "m1"
+    _seed_registry_and_ring_membership(
+        _runner_opts, ring="jobs", voters=["m1", "m2", "m3"]
+    )
+    fired = _intercept_event_bus(monkeypatch)
+    cluster_runner.ring_set(name="jobs", replicas=3)
+    assert fired == [("cluster/runner/ring_set", {"ring_id": "jobs", "replicas": 3})]
 
 
 # ---------------------------------------------------------------------------
@@ -777,9 +1139,27 @@ def test_rings_surfaces_active_and_destroyed_entries(_runner_opts):
     )
 
     result = cluster_runner.rings()
+    # [A2] Each ring entry now carries ``replicas`` -- the committed
+    # factor from the per-ring Raft log's RingConfigStateMachine.
+    # Rings that have never had ``cluster.ring_set replicas=N``
+    # committed report 1 (pre-N-way default).
+    # [R3.2] Each ring entry also carries ``leader_id`` -- the last
+    # observed leader persisted on-disk (``None`` when no leader has
+    # been observed yet, which is the case for these freshly-seeded
+    # rings with no ``save_state(leader_id=...)`` call).
     assert result["rings"] == {
-        "jobs": {"founding_voters": ["m1", "m2", "m3"], "status": "active"},
-        "events": {"founding_voters": ["m1", "m2"], "status": "destroyed"},
+        "jobs": {
+            "founding_voters": ["m1", "m2", "m3"],
+            "status": "active",
+            "replicas": 1,
+            "leader_id": None,
+        },
+        "events": {
+            "founding_voters": ["m1", "m2"],
+            "status": "destroyed",
+            "replicas": 1,
+            "leader_id": None,
+        },
     }
     assert result["active_rings"] == ["jobs"]
     assert result["registry_version"] == 2
@@ -833,6 +1213,29 @@ def test_routes_surfaces_route_entries_and_clears(_runner_opts):
     result = cluster_runner.routes()
     assert result["routes"] == {"jobs": "jobs_ring", "events": None}
     assert result["routing_version"] == 2
+
+
+def test_routes_accepts_master_suffixed_opts_id(_runner_opts):
+    """
+    [NF1 regression]  Same shape as
+    :func:`test_members_accepts_master_suffixed_opts_id` but for
+    ``cluster.routes``.  The runner must strip the ``_master`` suffix
+    before opening SaltStorage or it reads from an empty path.
+    """
+    _runner_opts["id"] = "m1_master"
+    storage = SaltStorage("m1", _runner_opts)
+    storage.append_log(
+        LogEntry(
+            term=1,
+            index=0,
+            cmd={"data_type": "jobs", "ring_id": "jobs_ring"},
+            type=LogEntryType.ROUTE,
+        )
+    )
+
+    result = cluster_runner.routes()
+    assert result["routes"] == {"jobs": "jobs_ring"}
+    assert result["routing_version"] == 0
 
 
 def test_routes_surfaces_drop_stats(_runner_opts):

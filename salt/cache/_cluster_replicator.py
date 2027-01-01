@@ -1003,6 +1003,136 @@ def _shutdown_peer_apply_executors():
 atexit.register(_shutdown_peer_apply_executors)
 
 
+# [P1.1] Per-(originating_master, bank) FIFO executors for peer-side
+# cache write + flush apply.  The default shared ThreadPoolExecutor
+# guarantees task-submission ordering but NOT task-completion ordering,
+# so a fast flush can run before an earlier-submitted slow store on the
+# same (bank, key).  On localfs that results in: flush is a no-op (file
+# not written yet), subsequent store creates the file -> flush is lost,
+# peer diverges from originator.
+#
+# A single-worker executor per (originating_master, bank) gives natural
+# FIFO ordering for every event dispatched through this function, which
+# preserves the originator's write-then-flush ordering on the peer.
+# The sender-side per-peer latch already gives in-order DELIVERY to the
+# peer; this executor gives in-order APPLICATION on the peer.
+#
+# Keyed on (originating_master, bank) -- NOT per-key -- to bound memory:
+# per-key would be unbounded in the number of minion IDs; per-bank is
+# bounded by the small number of operator-configured banks.  Different
+# banks (or different originators) run in parallel; same-bank-same-key
+# from a given originator serialises FIFO.
+# [A15] OrderedDict for LRU eviction.  The dict never evicted before A15,
+# so stale originators (a master renamed or evicted from the cluster) or
+# a bug that generates unsanitised bank names leaked a persistent thread
+# per (originator, bank) forever.  Default cap 1024 covers any realistic
+# N-masters x operator-banks fan-out (e.g., 7 masters x 20 banks = 140).
+_CACHE_APPLY_EXECUTORS = collections.OrderedDict()
+_CACHE_APPLY_EXECUTORS_GUARD = threading.Lock()
+_CACHE_APPLY_EXECUTORS_DEFAULT_MAX = 1024
+
+
+def _get_cache_apply_executor(originating_master, bank, max_entries=None):
+    """
+    Return the dedicated single-worker executor for peer-side cache
+    write/flush apply keyed on (originating_master, bank).
+
+    Created lazily on first use.  Different originating masters / banks
+    each get their own executor and run in parallel; same-originator-
+    same-bank traffic serialises FIFO so the originator's write-then-
+    flush ordering is preserved on the peer.
+
+    [A15] Dict is LRU-capped at ``max_entries`` (default 1024); the
+    oldest entry is shutdown and evicted on insert overflow so a
+    stale-originator leak cannot grow worker threads without bound.
+    Each access bumps the entry's position to most-recently-used so a
+    hot (originator, bank) pair stays in the dict.
+    """
+    # Normalise the key so a missing originator or bank still produces a
+    # stable tuple -- a payload without originating_master falls into a
+    # single serialised stream rather than every invocation sharing the
+    # default executor with no ordering.
+    exec_key = (originating_master or "", bank or "")
+    cap = max_entries if max_entries is not None else _CACHE_APPLY_EXECUTORS_DEFAULT_MAX
+    evicted = []
+    with _CACHE_APPLY_EXECUTORS_GUARD:
+        executor = _CACHE_APPLY_EXECUTORS.get(exec_key)
+        if executor is not None:
+            # Touch: bump to MRU so hot keys stay resident.
+            _CACHE_APPLY_EXECUTORS.move_to_end(exec_key)
+            return executor
+        # Bank names may contain '/' and other characters that the
+        # thread-name prefix normalises; truncate to keep the
+        # prefix readable.
+        prefix = f"cache-apply-{(bank or 'default')[:16]}"
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix=prefix,
+        )
+        _CACHE_APPLY_EXECUTORS[exec_key] = executor
+        # LRU eviction: shed oldest until size <= cap.  Collect the
+        # evicted key alongside the executor so [R3.3] can log the
+        # (originator, bank) + pending-task count out-of-band before
+        # ``shutdown(cancel_futures=True)`` silently cancels every
+        # queued-but-not-yet-started peer-apply task.
+        while len(_CACHE_APPLY_EXECUTORS) > cap:
+            stale_key, stale = _CACHE_APPLY_EXECUTORS.popitem(last=False)
+            evicted.append((stale_key, stale))
+    # Shutdown evicted executors OUTSIDE the lock -- shutdown() may
+    # block if a submitted task is still running.
+    for stale_key, stale in evicted:
+        # [R3.3] Resource-exhaustion signal.  When an (originator, bank)
+        # pair gets evicted via LRU, every task still queued on its
+        # single-worker executor is silently cancelled by
+        # ``cancel_futures=True`` -- the Future is discarded at the
+        # dispatch site so operators have zero visibility of the loss.
+        # Sample the ThreadPoolExecutor's internal work queue BEFORE
+        # calling shutdown so the count reflects what will actually be
+        # dropped.  SimpleQueue.qsize() is approximate but good enough
+        # for a WARN threshold signal; the raised log level + the
+        # (originator, bank) key is the actionable bit -- the operator
+        # should raise ``_CACHE_APPLY_EXECUTORS_DEFAULT_MAX`` or
+        # investigate why so many hot (originator, bank) pairs exist.
+        pending = 0
+        try:
+            work_queue = getattr(stale, "_work_queue", None)
+            if work_queue is not None:
+                qsize = getattr(work_queue, "qsize", None)
+                if callable(qsize):
+                    pending = int(qsize())
+        except Exception:  # pylint: disable=broad-except
+            pending = 0
+        log.warning(
+            "cache-apply: LRU-evicting executor for originator=%r bank=%r; "
+            "cancel_futures=True will drop ~%d queued peer-apply task(s). "
+            "Raise cluster_cache_apply_executor_cap or audit hot (originator, "
+            "bank) churn.",
+            stale_key[0],
+            stale_key[1],
+            pending,
+        )
+        try:
+            stale.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # pylint: disable=broad-except
+            pass
+    return executor
+
+
+def _shutdown_cache_apply_executors():
+    """Best-effort teardown of every per-(originator, bank) apply executor."""
+    with _CACHE_APPLY_EXECUTORS_GUARD:
+        execs = list(_CACHE_APPLY_EXECUTORS.values())
+        _CACHE_APPLY_EXECUTORS.clear()
+    for ex in execs:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
+atexit.register(_shutdown_cache_apply_executors)
+
+
 def _handle_cache_key(opts):
     """Compose a (sock_dir, master_id, pid) key for the handle cache."""
     return (opts.get("sock_dir"), opts.get("id"), os.getpid())
@@ -1171,6 +1301,53 @@ def fire_delegate_cache_write(opts, bank, key, data, expires=None):
 def fire_delegate_cache_write_many(opts, bank, items, expires=None):
     """Batched 1-of-N ring-delegation variant of :func:`fire_peer_cache_write_many`."""
     fire_peer_cache_write_many(opts, bank, items, expires=expires, write_kind="ring")
+
+
+def _fire_flush_event(opts, write_kind, bank, key):
+    """
+    Common implementation: fire ``cluster/runner/delegate_cache_flush``
+    with the given write_kind.  The master's publish daemon intercepts
+    the event and either fans it out to every peer (``replicate``) or
+    routes it to the ring replicas (``ring``).
+
+    Separate tag from writes so the publish daemon can dispatch flush
+    independently of the write-path handshake-barrier logic without
+    piggy-backing on the write payload schema.
+    """
+    payload = {
+        "bank": bank,
+        "key": key,
+        "write_kind": write_kind,
+        "originating_master": opts.get("id"),
+    }
+    _fire_payload(opts, payload, tag="cluster/runner/delegate_cache_flush")
+
+
+def fire_peer_cache_flush(opts, bank, key):
+    """
+    Fan a cache flush out to every peer master (N-of-N replication).
+
+    Called by :meth:`salt.cache.Cache.flush` when the per-bank routing
+    resolves to ``"replicate"`` (the default).  Mirrors
+    :func:`fire_peer_cache_write` but for flushes.
+
+    The single seam tests patch to observe flush fan-out intent
+    without a real event bus.
+    """
+    _fire_flush_event(opts, "replicate", bank, key)
+
+
+def fire_delegate_cache_flush(opts, bank, key):
+    """
+    Route a cache flush to the ring replica set (1-of-N / N-of-M
+    delegation depending on the ring's ``replicas`` factor).
+
+    Called by :meth:`salt.cache.Cache.flush` when the per-bank routing
+    resolves to ``"ring"``.  The publish daemon's dispatch
+    (``_run_delegate_cache_flush``) consults the ring and publishes a
+    per-replica flush event to every non-self replica.
+    """
+    _fire_flush_event(opts, "ring", bank, key)
 
 
 def _partition_resources_by_ring(ring, resources):
@@ -1418,6 +1595,22 @@ def _handle_delegate_cache_write(opts, payload):
     """
     if payload.get("originating_master") == opts.get("id"):
         return False
+    # [A3] Symmetric opt-out: a master with
+    # ``cluster_cache_replication=False`` has already disabled its
+    # outbound fan-out via ``_maybe_replicate_store``.  Pre-A3 the
+    # inbound WRITE handler had no mirror gate -- peers whose config
+    # left the default True could still mutate THIS master's cache.
+    # Operator expected "no peer cross-traffic mutates local cache
+    # state"; got surprising peer-driven writes.  P1.2 added the
+    # mirror gate on the flush side; A3 closes the write-side half.
+    if opts.get("cluster_cache_replication") is False:
+        log.debug(
+            "cache-replicate: dropping incoming write for %s/%s; "
+            "cluster_cache_replication is disabled locally",
+            payload.get("bank"),
+            payload.get("key"),
+        )
+        return False
     bank = payload.get("bank")
     if not bank:
         log.warning(
@@ -1472,6 +1665,83 @@ def _handle_delegate_cache_write(opts, payload):
     except Exception:  # pylint: disable=broad-except
         log.exception(
             "cache-replicate: failed to apply replicated write for %s/%s",
+            bank,
+            key,
+        )
+        return False
+
+
+def _handle_delegate_cache_flush(opts, payload):
+    """
+    Apply a peer-originated cache flush locally.
+
+    Mirrors :func:`_handle_delegate_cache_write` but for flushes.  Two
+    loop-safety guards:
+
+    1. Drop the event if ``originating_master`` matches this master's
+       ``opts["id"]`` -- bus bounce-back must not become a flush.
+    2. Pass ``_already_replicated=True`` to :meth:`salt.cache.Cache.flush`
+       so the peer-side flush does NOT re-broadcast the flush event
+       to every peer again.
+
+    Idempotency comes from the cache driver's flush semantics --
+    duplicate deliveries converge to the same final state (the entry
+    is gone).  A flush for a bank/key that doesn't exist is a no-op
+    for every driver, so a race against a concurrent write on this
+    master is at worst "the write wins and the flush is a no-op" --
+    the same race that exists for the originator's local flush+write
+    ordering.
+
+    :param opts:    Master opts dict (must contain ``id``).
+    :param payload: Decoded event payload with keys ``originating_master``,
+                    ``bank``, optional ``key`` (None => full-bank flush).
+    :returns:       ``True`` if the flush was applied, ``False`` if
+                    dropped (loop-guard or malformed payload).
+    """
+    if payload.get("originating_master") == opts.get("id"):
+        return False
+    # [P1.2] Honour the local opt-out knobs on the receive side too.
+    # An operator who set cluster_cache_replication=False (or
+    # cluster_cache_flush_replication=False) on THIS master expects
+    # no peer cross-traffic to mutate local cache state.  The
+    # originator-side gate suppresses OUTBOUND fanout; this gate
+    # suppresses INBOUND application.  Without this, a peer that
+    # left both knobs defaulted-True can still delete keys off a
+    # replication-opted-out master.
+    if opts.get("cluster_cache_replication") is False:
+        log.debug(
+            "cache-replicate: dropping incoming flush for %s/%s; "
+            "cluster_cache_replication is disabled locally",
+            payload.get("bank"),
+            payload.get("key"),
+        )
+        return False
+    if opts.get("cluster_cache_flush_replication") is False:
+        log.debug(
+            "cache-replicate: dropping incoming flush for %s/%s; "
+            "cluster_cache_flush_replication is disabled locally",
+            payload.get("bank"),
+            payload.get("key"),
+        )
+        return False
+    bank = payload.get("bank")
+    if not bank:
+        log.warning(
+            "cache-replicate: incoming flush event missing bank; dropping %r", payload
+        )
+        return False
+    key = payload.get("key")
+    try:
+        cache = _get_peer_apply_cache(opts)
+    except Exception:  # pylint: disable=broad-except
+        log.exception("cache-replicate: failed to obtain shared Cache for flush apply")
+        return False
+    try:
+        cache.flush(bank, key=key, _already_replicated=True)
+        return True
+    except Exception:  # pylint: disable=broad-except
+        log.exception(
+            "cache-replicate: failed to apply replicated flush for %s/%s",
             bank,
             key,
         )

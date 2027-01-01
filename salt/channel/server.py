@@ -224,6 +224,88 @@ def filter_non_founder_cluster_aes_from_join_reply(inner, opts):
     return inner, False
 
 
+# [A9] Defaults for the state-sync bank-barrier queue.
+# Mirrors the shape of cluster_cache_replicate_pending_* so operator
+# mental model is consistent across the two queues.
+_CACHE_BANK_BARRIER_DEFAULT_MAX = 10_000
+_CACHE_BANK_BARRIER_DEFAULT_TTL = 300.0
+# Coalesced-log state for barrier-queue drops.
+_CACHE_BANK_BARRIER_LOG_LAST = {}  # key: (session_id, bank) -> monotonic ts
+_CACHE_BANK_BARRIER_LOG_LOCK = threading.Lock()
+_CACHE_BANK_BARRIER_LOG_INTERVAL = 30.0  # seconds
+
+
+def _log_cache_bank_barrier_overflow(
+    session_id, bank, dropped_ttl, dropped_overflow, queue_len
+):
+    """Emit a rate-limited WARN when the barrier queue drops entries."""
+    key = (session_id, bank)
+    now = time.monotonic()
+    emit = False
+    with _CACHE_BANK_BARRIER_LOG_LOCK:
+        last = _CACHE_BANK_BARRIER_LOG_LAST.get(key, 0.0)
+        if now - last >= _CACHE_BANK_BARRIER_LOG_INTERVAL:
+            _CACHE_BANK_BARRIER_LOG_LAST[key] = now
+            emit = True
+    if not emit:
+        return
+    log.warning(
+        "state-sync barrier queue for %s/%s dropped %d entries (TTL) and "
+        "%d entries (overflow); queue now holds %d entries",
+        session_id,
+        bank,
+        dropped_ttl,
+        dropped_overflow,
+        queue_len,
+    )
+
+
+def _dispatch_background_task(coro, name=None):
+    """
+    Schedule *coro* as a fire-and-forget asyncio task with a
+    done-callback that logs any uncaught exception.
+
+    Replaces bare ``asyncio.create_task(...)`` plus the ``# noqa: RUF006``
+    suppression at every dispatch site in this module.  The default
+    event-loop behaviour is to attach an "exception was never
+    retrieved" warning to the task's future and only surface it when
+    the garbage collector runs -- which hides every exception in a
+    silent dispatcher (``_run_delegate_cache_*`` etc.) behind GC
+    timing.
+
+    [P2.3] fix: attach a done-callback so a raising coroutine always
+    produces an exception log line at ERROR level with the task
+    name, instead of a GC-timed warning that may never fire in a
+    long-lived publish-daemon process.
+
+    :param coro: Coroutine to schedule.
+    :param name: Optional task name for the log line; falls back to
+                 ``coro.__qualname__`` if not supplied.
+    """
+    task = asyncio.create_task(coro, name=name)
+
+    def _log_exception(fut):
+        try:
+            if fut.cancelled():
+                return
+            exc = fut.exception()
+        except Exception:  # pylint: disable=broad-except
+            # The future may have been garbage-collected mid-call
+            # (never seen in practice, but belt-and-braces).
+            return
+        if exc is not None:
+            log.error(
+                "background task %r raised %s: %s",
+                fut.get_name(),
+                type(exc).__name__,
+                exc,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    task.add_done_callback(_log_exception)
+    return task
+
+
 class ReqServerChannel:
     """
     ReqServerChannel handles request/reply messages from ReqChannels.
@@ -2653,6 +2735,93 @@ class MasterPubServerChannel:
                     pusher.pull_host,
                 )
 
+    async def publish_cache_flush(
+        self,
+        bank,
+        key,
+        originating_master,
+        target_master=None,
+    ):
+        """
+        Fan a cache flush out to every cluster peer -- or deliver it to
+        a single named peer.
+
+        Mirrors :meth:`publish_cache_write` but for flushes: wraps the
+        flush in a cluster_aes-encrypted
+        ``cluster/peer/delegate-cache-flush`` event and pushes it to
+        every peer's pool channel (or just the one named by
+        *target_master*).  The handshake gate + pending-queue reuse
+        logic is identical to writes.
+
+        ``key`` may be ``None`` for a full-bank flush.
+        """
+        try:
+            cluster_aes_value = salt.master.SMaster.secrets["cluster_aes"][
+                "secret"
+            ].value
+            crypticle = salt.crypt.Crypticle(self.opts, cluster_aes_value)
+        except Exception:  # pylint: disable=broad-except
+            log.exception("cache-replicate: cluster_aes unavailable for flush")
+            return
+        import salt.cache._cluster_replicator as _crep_fp  # pylint: disable=import-outside-toplevel
+
+        cluster_aes_fp = _crep_fp.secret_fingerprint(cluster_aes_value)
+        payload = {
+            "bank": bank,
+            "key": key,
+            "originating_master": originating_master,
+        }
+        if target_master is not None:
+            payload["target_master"] = target_master
+        event = salt.utils.event.SaltEvent.pack(
+            salt.utils.event.tagify("delegate-cache-flush", "peer", "cluster"),
+            crypticle.dumps(payload),
+        )
+        if target_master is None:
+            targets = list(self.pushers)
+        else:
+            targets = [p for p in self.pushers if p.pull_host == target_master]
+            if not targets:
+                log.warning(
+                    "cache-replicate: no pusher for flush target_master %s; "
+                    "dropping %s/%s (known peers: %s)",
+                    target_master,
+                    bank,
+                    key,
+                    [p.pull_host for p in self.pushers],
+                )
+                return
+        import salt.cache._cluster_replicator as _crep  # pylint: disable=import-outside-toplevel
+
+        discover_replies = getattr(self, "_discover_replies", None) or set()
+        peer_keys = getattr(self, "peer_keys", None) or {}
+        pending_event = _crep.PendingEvent(
+            kind="flush",
+            event=event,
+            tag="cluster/peer/delegate-cache-flush",
+            bank=bank,
+            key=str(key),
+            cluster_aes_fp=cluster_aes_fp,
+        )
+        targets, _skipped = _crep.filter_joined_pushers(
+            targets,
+            discover_replies,
+            peer_keys,
+            self.opts,
+            context="delegate-cache-flush",
+            pending_event=pending_event,
+        )
+        for pusher in targets:
+            try:
+                await _crep.publish_with_latch(pusher.pull_host, pusher, event)
+            except Exception:  # pylint: disable=broad-except
+                log.exception(
+                    "cache-replicate: failed to send flush %s/%s to %s",
+                    bank,
+                    key,
+                    pusher.pull_host,
+                )
+
     async def publish_resource_register_write(
         self,
         minion_id,
@@ -2973,12 +3142,70 @@ class MasterPubServerChannel:
             self._queue_cache_bank_delta_locked(bank, payload)
 
     def _queue_cache_bank_delta_locked(self, bank, payload):
-        """NEW-4 locked variant: caller MUST already hold the lock."""
+        """NEW-4 locked variant: caller MUST already hold the lock.
+
+        [A9] Enforces per-queue cap and TTL at enqueue time:
+            * ``cluster_cache_barrier_max_events`` (default 10_000):
+              evict oldest on overflow.
+            * ``cluster_cache_barrier_ttl`` (default 300.0): evict
+              head entries older than TTL.
+        Mirrors the shape of the per-peer pending queue's cap+TTL
+        knobs (see salt.cache._cluster_replicator.enqueue_pending).
+        A coalesced WARN log fires on drops so operators notice
+        memory pressure before OOM.
+        """
         barriers = getattr(self, "_cache_bank_barriers", None) or {}
-        for banks in barriers.values():
+        now = time.monotonic()
+        max_events = _CACHE_BANK_BARRIER_DEFAULT_MAX
+        ttl = _CACHE_BANK_BARRIER_DEFAULT_TTL
+        try:
+            opts_max = self.opts.get("cluster_cache_barrier_max_events")
+            if opts_max is not None:
+                max_events = int(opts_max) or max_events
+        except (TypeError, ValueError):
+            pass
+        try:
+            opts_ttl = self.opts.get("cluster_cache_barrier_ttl")
+            if opts_ttl is not None:
+                ttl = float(opts_ttl) or ttl
+        except (TypeError, ValueError):
+            pass
+
+        for session_id, banks in barriers.items():
             for pending, queue in banks.items():
                 if bank == pending or bank.startswith(pending + "/"):
+                    # Timestamp every entry with an ``_enqueued_at``
+                    # sentinel; drain pops it alongside the existing
+                    # _barrier_kind.  Wrapping in a dict is cheap and
+                    # keeps the drain's existing isinstance(dict)
+                    # branch intact.
+                    if isinstance(payload, dict):
+                        payload.setdefault("_enqueued_at", now)
+                    # Evict head entries past TTL.
+                    dropped_ttl = 0
+                    while queue:
+                        head = queue[0]
+                        if isinstance(head, dict):
+                            head_t = head.get("_enqueued_at", now)
+                            if now - head_t > ttl:
+                                queue.pop(0)
+                                dropped_ttl += 1
+                                continue
+                        break
                     queue.append(payload)
+                    # Enforce cap by evicting the oldest.
+                    dropped_overflow = 0
+                    while len(queue) > max_events:
+                        queue.pop(0)
+                        dropped_overflow += 1
+                    if dropped_ttl or dropped_overflow:
+                        _log_cache_bank_barrier_overflow(
+                            session_id,
+                            bank,
+                            dropped_ttl,
+                            dropped_overflow,
+                            len(queue),
+                        )
                     return
 
     def _release_cache_bank_barrier(self, session_id, bank):
@@ -3013,23 +3240,81 @@ class MasterPubServerChannel:
         # ``queue`` is a local list now; replay outside the lock so
         # the handler's disk / mmap work does not serialise other
         # executor threads trying to acquire the barrier lock.
+        #
+        # The queue may hold a mix of write and flush payloads tagged
+        # via ``_barrier_kind`` -- route each to the matching handler
+        # in FIFO order so the originator's write-then-flush ordering
+        # is preserved on this peer.
+        # [R3.4] Resolve TTL at drain time so an idle bank whose
+        # queue sat past the TTL (because A9's enqueue-side trim only
+        # runs on NEW enqueues, head-only) cannot clobber the
+        # state-sync snapshot that was just installed into the bank.
+        # This mirrors ``drain_pending_for_peer`` in the per-peer
+        # pending queue (salt/cache/_cluster_replicator.py).  Pre-R3.4
+        # a one-hour-stale queued write would replay over the
+        # authoritative sync chunk; now it is dropped with a
+        # coalesced WARN.
+        ttl = _CACHE_BANK_BARRIER_DEFAULT_TTL
+        try:
+            opts_ttl = self.opts.get("cluster_cache_barrier_ttl")
+            if opts_ttl is not None:
+                ttl = float(opts_ttl) or ttl
+        except (TypeError, ValueError):
+            pass
+        now = time.monotonic()
+        drained = 0
+        dropped_ttl = 0
         for queued_payload in queue:
+            if isinstance(queued_payload, dict):
+                # [R3.4] TTL check BEFORE popping the sentinel so we
+                # know the entry's enqueue age.  Skip (do not replay)
+                # if it is older than TTL.
+                enqueued_at = queued_payload.get("_enqueued_at")
+                if isinstance(enqueued_at, (int, float)) and now - enqueued_at > ttl:
+                    dropped_ttl += 1
+                    continue
+                # [A9] pop the enqueue-timestamp sentinel so the
+                # downstream handler never sees it; TTL enforcement
+                # already ran at enqueue time (plus R3.4's drain-time
+                # check above).
+                queued_payload.pop("_enqueued_at", None)
+            kind = (
+                queued_payload.pop("_barrier_kind", "write")
+                if isinstance(queued_payload, dict)
+                else "write"
+            )
             try:
-                salt.cache._cluster_replicator._handle_delegate_cache_write(
-                    self.opts, queued_payload
-                )
+                if kind == "flush":
+                    salt.cache._cluster_replicator._handle_delegate_cache_flush(
+                        self.opts, queued_payload
+                    )
+                else:
+                    salt.cache._cluster_replicator._handle_delegate_cache_write(
+                        self.opts, queued_payload
+                    )
+                drained += 1
             except Exception:  # pylint: disable=broad-except
                 log.exception(
                     "state-sync barrier: failed to replay queued "
-                    "delegate-cache-write for %s",
+                    "delegate-cache-%s for %s",
+                    kind,
                     bank,
                 )
-        if queue:
+        if dropped_ttl:
+            # Reuse the coalesced-WARN helper so the drain-skip signal
+            # shares the 30-second rate-limit with the enqueue-skip
+            # signal (an operator sees "dropped N (TTL)" lines without
+            # distinguishing enqueue vs drain -- the actionable fact
+            # is "TTL is biting" not "which side it ran on").
+            _log_cache_bank_barrier_overflow(session_id, bank, dropped_ttl, 0, drained)
+        if drained or dropped_ttl:
             log.info(
-                "state-sync %s/%s barrier released; drained %d queued writes",
+                "state-sync %s/%s barrier released; drained %d queued deltas "
+                "(dropped %d past TTL)",
                 session_id,
                 bank,
-                len(queue),
+                drained,
+                dropped_ttl,
             )
 
     def _drain_cache_bank_barrier(self, session_id):
@@ -3090,21 +3375,30 @@ class MasterPubServerChannel:
 
     async def _run_delegate_cache_write_ring(self, payload, batched):
         """
-        Route a ``write_kind="ring"`` cache write to a single peer.
+        Route a ``write_kind="ring"`` cache write to the ``replicas``
+        set of the owning ring.
 
-        Resolves the owning master for each (bank, key) via the
-        ``resource_index`` HashRing and publishes the delegate-write
-        event only to that peer.  The originator already applied the
-        local write in :class:`salt.cache.Cache` before firing this
-        event, so writes whose owner is *this* master are a no-op
-        (we drop them); writes whose owner cannot be resolved (empty
-        ring, missing module) fall back to broadcast replicate so
-        no update is lost.
+        Resolves the replica set for each (bank, key) via
+        :meth:`HashRing.get_replicas` and publishes the delegate-write
+        event to every replica other than this master.  The originator
+        already applied the local write in :class:`salt.cache.Cache`
+        before firing this event, so self-in-replicas is a no-op for
+        the self slot (we never publish to ourselves); writes whose
+        replica set cannot be resolved (empty ring, missing module)
+        fall back to broadcast replicate so no update is lost.
 
-        Batched payloads are partitioned by owner: each remote owner
-        receives a batch containing only its own ``[key, data]``
-        pairs; self-owned pairs are dropped; None-owner pairs fall
-        back to broadcast.
+        ``replicas`` defaults to 1 on the ring (see
+        :class:`salt.cluster.ring.HashRing`), which collapses this
+        fan-out to the historical 1-of-N behaviour:
+        ``get_replicas(key, 1) == [get_owner(key)]`` and the single
+        non-self publish exactly matches the pre-N-way code path.
+
+        Batched payloads are partitioned by replica-set: items sharing
+        the same ``frozenset(get_replicas(key))`` travel in one batch
+        per non-self replica.  Items where this master is in the
+        replica set still fan out to the *other* replicas -- self just
+        doesn't publish to itself.  None-replica pairs fall back to
+        broadcast.
 
         All banks that declare ``cluster_cache_routing: <bank>:
         ring`` in master opts hash their keys against the same
@@ -3121,6 +3415,76 @@ class MasterPubServerChannel:
         expires = payload.get("expires")
         ring = salt.cache._cluster_replicator._get_resource_index_ring()
         if ring is None or not ring.nodes():
+            # [NF2] Distinguish "ring not configured cluster-wide"
+            # (legit broadcast fallback) from "ring configured but
+            # this master is not a founding voter" (must not
+            # broadcast -- non-member masters in a cluster/ring
+            # split deployment receiving ring-routed writes would
+            # fan out to every cluster member and defeat ring
+            # mode).  The routing table (``_ROUTING``) is populated
+            # cluster-wide via ``RoutingStateMachine``; only the
+            # per-ring ``_RINGS`` entry is founder-only.  So if
+            # any data_type is routed to the resource_index ring,
+            # the ring exists -- we're just not a member.
+            from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
+                RING_STATUS_ACTIVE,
+                LogEntryType,
+            )
+            from salt.utils.resource_registry import (  # pylint: disable=import-outside-toplevel
+                RESOURCE_INDEX_RING_NAME,
+            )
+
+            # [NF2] Detect "ring configured cluster-wide but this
+            # master is not a founder" by scanning the committed
+            # log for any RING_REGISTRY entry naming this ring.
+            # The SM path is unreliable on daemon restart -- a
+            # master without a snapshot has ``last_applied ==
+            # commit_index`` after state.p load, so apply_entries'
+            # replay doesn't re-fire on_change and the per-process
+            # registry_sm stays empty.  Scanning log.entries is
+            # O(N) but N is bounded by snapshot compaction.
+            ring_exists = False
+            svc = getattr(self, "_raft_service", None)
+            if svc is not None:
+                node = getattr(svc, "_node", None)
+                log_ = getattr(node, "log", None) if node is not None else None
+                entries = getattr(log_, "entries", None) if log_ is not None else None
+                if entries:
+                    try:
+                        latest = None
+                        for entry in entries:
+                            if entry.type != LogEntryType.RING_REGISTRY:
+                                continue
+                            cmd = entry.cmd
+                            if isinstance(cmd, (bytes, bytearray)):
+                                try:
+                                    import json  # pylint: disable=import-outside-toplevel
+
+                                    cmd = json.loads(bytes(cmd).decode("utf-8"))
+                                except Exception:  # pylint: disable=broad-except
+                                    continue
+                            if not isinstance(cmd, dict):
+                                continue
+                            if cmd.get("ring_id") != RESOURCE_INDEX_RING_NAME:
+                                continue
+                            latest = cmd
+                        if latest is not None:
+                            ring_exists = (
+                                latest.get("status", RING_STATUS_ACTIVE)
+                                == RING_STATUS_ACTIVE
+                            )
+                    except Exception:  # pylint: disable=broad-except
+                        ring_exists = False
+            if ring_exists:
+                log.warning(
+                    "cache-replicate: ring %r configured but not hosted "
+                    "on this master; dropping ring-routed write for "
+                    "bank=%r (operator LB should route writes for "
+                    "ring-routed data_types to a ring member)",
+                    RESOURCE_INDEX_RING_NAME,
+                    bank,
+                )
+                return
             log.debug(
                 "cache-replicate: ring unavailable for %s; broadcasting",
                 bank,
@@ -3136,18 +3500,39 @@ class MasterPubServerChannel:
             return
         self_node = salt.cluster.node_id(self.opts) if self.opts.get("id") else None
         if batched:
-            buckets = {}  # owner -> list of [key, data]
+            # replica-set (frozenset) -> list of [key, data].  Grouping
+            # by the full replica set (not just the primary owner) lets
+            # one fan-out visit each non-self replica exactly once per
+            # unique set -- so ``replicas=2`` on a 3-node ring sends at
+            # most one batched event per peer, not one per primary.
+            buckets = {}  # frozenset(replicas) -> list of [key, data]
             unresolved = []
             for pair in payload.get("items") or ():
                 try:
                     key, data = pair
                 except (TypeError, ValueError):
                     continue
-                owner = ring.get_owner(key)
-                if owner is None:
+                # [P2.1] Wrap the ring lookup too.  A bad key (e.g.
+                # ``None`` - xxhash can't buffer it, same root as the
+                # P0.1 flush-ring crash, or any unhashable) would have
+                # raised partway through the loop and sunk the entire
+                # batch's fan-out.  Log + skip the bad item and keep
+                # dispatching the remainder.
+                try:
+                    replicas = ring.get_replicas(key)
+                except Exception:  # pylint: disable=broad-except
+                    log.warning(
+                        "cache-replicate: skipping batched item for %s/%r "
+                        "-- ring.get_replicas raised",
+                        bank,
+                        key,
+                        exc_info=True,
+                    )
+                    continue
+                if not replicas:
                     unresolved.append([key, data])
                 else:
-                    buckets.setdefault(owner, []).append([key, data])
+                    buckets.setdefault(frozenset(replicas), []).append([key, data])
             if unresolved:
                 await self.publish_cache_write(
                     bank,
@@ -3157,22 +3542,26 @@ class MasterPubServerChannel:
                     originating_master,
                     batch_items=unresolved,
                 )
-            for owner, items in buckets.items():
-                if owner == self_node:
-                    continue
-                await self.publish_cache_write(
-                    bank,
-                    None,
-                    None,
-                    expires,
-                    originating_master,
-                    batch_items=items,
-                    target_master=owner,
-                )
+            for replica_set, items in buckets.items():
+                # Publish to every non-self member of the replica set.
+                # Self-in-set means the originator already applied
+                # locally; we just never publish to ourselves.
+                for replica in replica_set:
+                    if replica == self_node:
+                        continue
+                    await self.publish_cache_write(
+                        bank,
+                        None,
+                        None,
+                        expires,
+                        originating_master,
+                        batch_items=items,
+                        target_master=replica,
+                    )
             return
         key = payload.get("key")
-        owner = ring.get_owner(key) if key is not None else None
-        if owner is None:
+        replicas = ring.get_replicas(key) if key is not None else []
+        if not replicas:
             await self.publish_cache_write(
                 bank,
                 key,
@@ -3181,15 +3570,226 @@ class MasterPubServerChannel:
                 originating_master,
             )
             return
-        if owner == self_node:
+        # Publish to every non-self replica.  ``replicas=1`` + self as
+        # primary -> no publishes (originator already wrote locally,
+        # same as the pre-N-way path).  ``replicas=1`` + peer primary
+        # -> single publish to that peer.  ``replicas=N`` + self in
+        # set -> N-1 publishes (one per other replica).
+        for replica in replicas:
+            if replica == self_node:
+                continue
+            await self.publish_cache_write(
+                bank,
+                key,
+                payload.get("data"),
+                expires,
+                originating_master,
+                target_master=replica,
+            )
+
+    async def _run_delegate_cache_flush(self, payload):
+        """
+        Dispatch a local ``cluster/runner/delegate_cache_flush`` event.
+
+        The cache facade (``salt/cache/__init__.py:Cache.flush``) fires
+        a single event that carries a ``write_kind`` describing the
+        desired cross-master routing:
+
+        * ``"replicate"`` -> :meth:`publish_cache_flush` (every peer).
+        * ``"ring"``      -> fan to every non-self replica of the key
+                             via :meth:`HashRing.get_replicas`.
+
+        Unknown kinds are logged and dropped.
+        """
+        write_kind = payload.get("write_kind", "replicate")
+        if write_kind == "replicate":
+            await self.publish_cache_flush(
+                payload.get("bank"),
+                payload.get("key"),
+                payload.get("originating_master"),
+            )
+        elif write_kind == "ring":
+            await self._run_delegate_cache_flush_ring(payload)
+        else:
+            log.warning(
+                "cache-replicate: unknown flush write_kind %r; dropping", write_kind
+            )
+
+    async def _run_delegate_cache_flush_ring(self, payload):
+        """
+        Route a ``write_kind="ring"`` cache flush to the replica set.
+
+        Parallels :meth:`_run_delegate_cache_write_ring` but for
+        flushes.  Resolves the replica set via
+        :meth:`HashRing.get_replicas` and publishes a flush event to
+        every non-self replica.  Empty-ring fallback broadcasts (same
+        as the write-side) so a flush issued before the ring is up is
+        not silently lost.
+
+        A flush with ``key=None`` is a bank-wide drop.  The hash ring
+        has no well-defined "replica set" for a bank-wide operation --
+        passing ``None`` to :meth:`HashRing.get_replicas` raises
+        ``TypeError`` because :mod:`xxhash` cannot digest ``None``.
+        Every ring member must drop its slice of the bank, so we
+        broadcast via :meth:`publish_cache_flush` with no
+        ``target_master`` -- same shape as the empty-ring fallback.
+        """
+        import salt.cache._cluster_replicator  # pylint: disable=import-outside-toplevel
+        import salt.cluster  # pylint: disable=import-outside-toplevel
+
+        bank = payload.get("bank")
+        originating_master = payload.get("originating_master")
+        key = payload.get("key")
+        if key is None:
+            # Bank-wide flush: fan to every peer so each drops its
+            # slice.  get_replicas(None) would TypeError; broadcast is
+            # the correct semantic anyway.
+            # [A14] INFO log so operators see a bank-wide cross-cluster
+            # eviction when it happens -- the broadcast is high-impact
+            # (drops every replica's local slice) and used to fire
+            # silently under a fire-and-forget asyncio task.
+            log.info(
+                "cache-replicate: bank-wide flush under ring routing "
+                "for bank=%r originator=%r; broadcasting to all peers "
+                "(each will drop its local slice)",
+                bank,
+                originating_master,
+            )
+            await self.publish_cache_flush(bank, key, originating_master)
             return
-        await self.publish_cache_write(
-            bank,
-            key,
-            payload.get("data"),
-            expires,
-            originating_master,
-            target_master=owner,
+        ring = salt.cache._cluster_replicator._get_resource_index_ring()
+        if ring is None or not ring.nodes():
+            # [NF2] Mirror write-side: drop on non-member masters
+            # when the ring is configured cluster-wide.
+            from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
+                RING_STATUS_ACTIVE,
+                LogEntryType,
+            )
+            from salt.utils.resource_registry import (  # pylint: disable=import-outside-toplevel
+                RESOURCE_INDEX_RING_NAME,
+            )
+
+            # [NF2] Detect "ring configured cluster-wide but this
+            # master is not a founder" by scanning the committed
+            # log for any RING_REGISTRY entry naming this ring.
+            # The SM path is unreliable on daemon restart -- a
+            # master without a snapshot has ``last_applied ==
+            # commit_index`` after state.p load, so apply_entries'
+            # replay doesn't re-fire on_change and the per-process
+            # registry_sm stays empty.  Scanning log.entries is
+            # O(N) but N is bounded by snapshot compaction.
+            ring_exists = False
+            svc = getattr(self, "_raft_service", None)
+            if svc is not None:
+                node = getattr(svc, "_node", None)
+                log_ = getattr(node, "log", None) if node is not None else None
+                entries = getattr(log_, "entries", None) if log_ is not None else None
+                if entries:
+                    try:
+                        latest = None
+                        for entry in entries:
+                            if entry.type != LogEntryType.RING_REGISTRY:
+                                continue
+                            cmd = entry.cmd
+                            if isinstance(cmd, (bytes, bytearray)):
+                                try:
+                                    import json  # pylint: disable=import-outside-toplevel
+
+                                    cmd = json.loads(bytes(cmd).decode("utf-8"))
+                                except Exception:  # pylint: disable=broad-except
+                                    continue
+                            if not isinstance(cmd, dict):
+                                continue
+                            if cmd.get("ring_id") != RESOURCE_INDEX_RING_NAME:
+                                continue
+                            latest = cmd
+                        if latest is not None:
+                            ring_exists = (
+                                latest.get("status", RING_STATUS_ACTIVE)
+                                == RING_STATUS_ACTIVE
+                            )
+                    except Exception:  # pylint: disable=broad-except
+                        ring_exists = False
+            if ring_exists:
+                log.warning(
+                    "cache-replicate: ring %r configured but not hosted "
+                    "on this master; dropping ring-routed flush for "
+                    "bank=%r key=%r",
+                    RESOURCE_INDEX_RING_NAME,
+                    bank,
+                    key,
+                )
+                return
+            log.debug(
+                "cache-replicate: ring unavailable for flush %s/%s; broadcasting",
+                bank,
+                key,
+            )
+            await self.publish_cache_flush(bank, key, originating_master)
+            return
+        self_node = salt.cluster.node_id(self.opts) if self.opts.get("id") else None
+        replicas = ring.get_replicas(key)
+        if not replicas:
+            await self.publish_cache_flush(bank, key, originating_master)
+            return
+        for replica in replicas:
+            if replica == self_node:
+                continue
+            await self.publish_cache_flush(
+                bank,
+                key,
+                originating_master,
+                target_master=replica,
+            )
+
+    def _handle_delegate_cache_flush(self, payload):
+        """
+        Peer-side handler for ``cluster/peer/delegate-cache-flush``.
+
+        Thin wrapper over
+        :func:`salt.cache._cluster_replicator._handle_delegate_cache_flush`.
+
+        Flushes DO participate in the state-sync catch-up barrier --
+        the mirror of :meth:`_handle_delegate_cache_write`.  A naive
+        "apply immediately" strategy loses flushes to a snapshot-wins
+        race:
+
+        1. Peer joining; the bank's snapshot chunk carrying ``K=v`` is
+           in flight on the socket.
+        2. Live flush for ``K`` arrives on the joiner.  ``K`` is not on
+           disk yet (snapshot hasn't applied) so ``localfs.flush`` is a
+           no-op.
+        3. Snapshot chunk arrives second.  ``install_bank_sync_chunk``
+           writes ``K=v`` to the joiner's cache.
+        4. Final state on the joiner: ``K=v``.  Originator intent was
+           ``K`` gone.  The snapshot resurrected the flushed key.
+
+        Same barrier shape the write-side uses: acquire the lock,
+        check if a state-sync is active for this bank, and if so
+        enqueue the flush payload tagged as a flush so the drain
+        re-dispatches via :meth:`_handle_delegate_cache_flush` after
+        the ``bank_sync:<bank>`` channel eofs.
+        """
+        import salt.cache._cluster_replicator  # pylint: disable=import-outside-toplevel
+
+        bank = None
+        if isinstance(payload, dict):
+            bank = payload.get("bank")
+        if bank:
+            lock = self._ensure_cache_bank_barrier_lock()
+            with lock:
+                if self._cache_bank_barrier_active_locked(bank):
+                    # Tag the queued payload so the barrier-release
+                    # drain knows to route it back through the flush
+                    # handler rather than the write handler.  Use a
+                    # top-level sentinel so the tag never collides
+                    # with wire-reserved payload keys.
+                    queued = dict(payload)
+                    queued["_barrier_kind"] = "flush"
+                    self._queue_cache_bank_delta_locked(bank, queued)
+                    return None
+        return salt.cache._cluster_replicator._handle_delegate_cache_flush(
+            self.opts, payload
         )
 
     async def _run_shed_unowned_all(self, request_payload):
@@ -4695,7 +5295,10 @@ class MasterPubServerChannel:
         if not depth:
             return
         try:
-            loop = asyncio.get_event_loop()
+            # Probe for a running loop so we fail loud (and log) if
+            # the dispatch happens from a non-loop thread -- we would
+            # not be able to schedule the follow-up task.
+            asyncio.get_event_loop()
         except RuntimeError:
             log.exception(
                 "cluster-cache-replication: no event loop for pending flush "
@@ -4704,8 +5307,12 @@ class MasterPubServerChannel:
                 depth,
             )
             return
-        loop.create_task(  # noqa: RUF006
-            _crep.flush_pending_for_peer(peer_id, pushers, opts=opts)
+        # [A5] Route through _dispatch_background_task so an exception
+        # in flush_pending_for_peer surfaces at ERROR instead of being
+        # silently attached to a Task that nothing retrieves.
+        _dispatch_background_task(
+            _crep.flush_pending_for_peer(peer_id, pushers, opts=opts),
+            name="flush_pending_for_peer",
         )
 
     def _signal_cluster_ready(self):
@@ -4963,8 +5570,70 @@ class MasterPubServerChannel:
                         extra={"handler": "delegate-cache-write"},
                     )
                     return
+                # [P1.1] Route through a per-(originator, bank) single-
+                # worker executor so write+flush on the same key land
+                # on this peer in originator-submission (FIFO) order.
+                # The default shared executor guarantees SUBMISSION
+                # order but not COMPLETION order -- fast flush can
+                # overtake slow preceding store and lose the flush.
+                import salt.cache._cluster_replicator as _crep  # pylint: disable=import-outside-toplevel
+
                 loop = asyncio.get_event_loop()
-                loop.run_in_executor(None, self._handle_delegate_cache_write, payload)
+                executor = _crep._get_cache_apply_executor(
+                    (
+                        payload.get("originating_master")
+                        if isinstance(payload, dict)
+                        else None
+                    ),
+                    payload.get("bank") if isinstance(payload, dict) else None,
+                )
+                loop.run_in_executor(
+                    executor, self._handle_delegate_cache_write, payload
+                )
+                return
+            if tag.startswith("cluster/peer/delegate-cache-flush"):
+                # Cross-master cache-flush replication arrival: another
+                # master's ``salt.cache.Cache.flush`` call fanned out a
+                # flush.  Decrypt (cluster_aes) and apply the flush
+                # locally with the ``_already_replicated`` flag set so
+                # the peer-side ``Cache.flush`` does NOT re-broadcast.
+                try:
+                    cluster_aes_secret = salt.master.SMaster.secrets["cluster_aes"][
+                        "secret"
+                    ].value
+                    crypticle = salt.crypt.Crypticle(self.opts, cluster_aes_secret)
+                    payload = crypticle.loads(data)
+                except Exception:  # pylint: disable=broad-except
+                    import salt.cache._cluster_replicator as _crep  # pylint: disable=import-outside-toplevel
+
+                    _crep.log_decrypt_failure(
+                        tag,
+                        self.opts,
+                        locals().get("cluster_aes_secret"),
+                        source_peer=None,
+                        extra={"handler": "delegate-cache-flush"},
+                    )
+                    return
+                # [P1.1] Same per-(originator, bank) FIFO executor as
+                # the write path above.  Keyed identically so a write
+                # and a subsequent flush from the same originator for
+                # the same bank serialise on the SAME worker thread
+                # -- the flush cannot complete before the earlier
+                # write.
+                import salt.cache._cluster_replicator as _crep  # pylint: disable=import-outside-toplevel
+
+                loop = asyncio.get_event_loop()
+                executor = _crep._get_cache_apply_executor(
+                    (
+                        payload.get("originating_master")
+                        if isinstance(payload, dict)
+                        else None
+                    ),
+                    payload.get("bank") if isinstance(payload, dict) else None,
+                )
+                loop.run_in_executor(
+                    executor, self._handle_delegate_cache_flush, payload
+                )
                 return
             if tag.startswith("cluster/peer/delegate-resource-register-write"):
                 # Cross-master resource-registry replication arrival:
@@ -5114,7 +5783,13 @@ class MasterPubServerChannel:
                         request,
                     )
                     return
-                asyncio.create_task(self._handle_collect_request(requester, channels))
+                # [A5] fire-and-forget collect-request handler --
+                # route through the error-logging helper so operators
+                # see a stack trace instead of a silent swallow.
+                _dispatch_background_task(
+                    self._handle_collect_request(requester, channels),
+                    name="handle_collect_request",
+                )
                 return
             if tag.startswith("cluster/peer/join-notify"):
                 # join-notify is encrypted with the shared cluster AES key.
@@ -6032,7 +6707,11 @@ class MasterPubServerChannel:
         # cluster event.
         if tag == "cluster/runner/sync_roots":
             channels = _decode_data().get("channels") or ["file_roots", "pillar_roots"]
-            asyncio.create_task(self._run_root_sync_to_peers(channels))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._run_root_sync_to_peers(channels),
+                name="run_root_sync_to_peers",
+            )
             return
         if tag == "cluster/runner/collect_from_peers":
             # Operator-driven pull of cache contents from peers.  The
@@ -6042,7 +6721,11 @@ class MasterPubServerChannel:
             # side reuses the existing state-sync chunk handler at
             # ``cluster/peer/state-sync-chunk``.
             channels = _decode_data().get("channels") or ["keys", "denied_keys"]
-            asyncio.create_task(self._run_collect_from_peers(channels))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._run_collect_from_peers(channels),
+                name="run_collect_from_peers",
+            )
             return
         if tag == "cluster/runner/shed_unowned_all":
             # Operator-driven fan-out of cluster.shed_unowned.  We
@@ -6051,7 +6734,11 @@ class MasterPubServerChannel:
             # writes a per-master sentinel.  The originator runner
             # subprocess (which fired this event) also ran its own
             # local shed inline -- no need to repeat that here.
-            asyncio.create_task(self._run_shed_unowned_all(_decode_data()))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._run_shed_unowned_all(_decode_data()),
+                name="run_shed_unowned_all",
+            )
             return
         if tag == "cluster/runner/delegate_write":
             # Delegate-on-miss: the EventMonitor on this master saw
@@ -6062,7 +6749,11 @@ class MasterPubServerChannel:
             # replication already delivered the original event to
             # the owner -- this delegate is a safety net for
             # asymmetric topologies (or a guard against bus drops).
-            asyncio.create_task(self._run_delegate_write(_decode_data()))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._run_delegate_write(_decode_data()),
+                name="run_delegate_write",
+            )
             return
         if tag == "cluster/runner/delegate_cache_write":
             # Default cross-master cache replication: the
@@ -6071,8 +6762,22 @@ class MasterPubServerChannel:
             # ``_run_delegate_cache_write`` which picks between
             # N-of-N replicate (encrypted peer-publish) and 1-of-N
             # ring delegation based on the payload's ``write_kind``.
-            asyncio.create_task(  # noqa: RUF006
-                self._run_delegate_cache_write(_decode_data())
+            _dispatch_background_task(
+                self._run_delegate_cache_write(_decode_data()),
+                name="delegate_cache_write",
+            )
+            return
+        if tag == "cluster/runner/delegate_cache_flush":
+            # Default cross-master cache-flush replication: the
+            # ``salt.cache.Cache`` facade fired this event after a
+            # local ``flush()``.  Dispatch via
+            # ``_run_delegate_cache_flush`` which picks between
+            # N-of-N replicate and ring-replica fan-out based on the
+            # payload's ``write_kind`` (the ``_maybe_replicate_flush``
+            # facade already consulted the routing table).
+            _dispatch_background_task(
+                self._run_delegate_cache_flush(_decode_data()),
+                name="delegate_cache_flush",
             )
             return
         if tag == "cluster/runner/delegate_resource_register_write":
@@ -6082,8 +6787,9 @@ class MasterPubServerChannel:
             # carries ``{minion_id, resources, originating_master}``
             # and is fanned out N-of-N to every peer master via an
             # encrypted ``cluster/peer/delegate-resource-register-write``.
-            asyncio.create_task(  # noqa: RUF006
-                self._run_delegate_resource_register_write(_decode_data())
+            _dispatch_background_task(
+                self._run_delegate_resource_register_write(_decode_data()),
+                name="delegate_resource_register_write",
             )
             return
         if tag in (
@@ -6103,7 +6809,11 @@ class MasterPubServerChannel:
             # double-commit because the leader is unique.
             data = _decode_data()
             self._handle_multi_ring_runner_event(tag, data)
-            asyncio.create_task(self._fanout_multi_ring_request(tag, data))
+            # [A5] Route through the error-logging helper.
+            _dispatch_background_task(
+                self._fanout_multi_ring_request(tag, data),
+                name=f"fanout_multi_ring_request:{tag}",
+            )
             return
         tasks = []
         if not tag.startswith("cluster/peer"):

@@ -62,6 +62,7 @@ def members():
     """
     # Lazy imports — the consensus modules are optional when Salt is
     # installed without cluster support.
+    import salt.cluster  # pylint: disable=import-outside-toplevel
     from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
         Log,
         LogEntryType,
@@ -71,7 +72,12 @@ def members():
         SaltStorage,
     )
 
-    node_id = __opts__.get("id") or __opts__.get("interface") or "unknown"
+    # [NF1] Route node_id through salt.cluster.node_id() so the
+    # SaltStorage path matches the daemon's.  ``apply_master_config``
+    # appends ``_master`` when ``id:`` is not configured; the daemon
+    # strips it before keying storage.  Raw ``__opts__["id"]`` would
+    # read a different (empty) path.  See also [A1] in ring_set.
+    node_id = salt.cluster.node_id(__opts__)
 
     membership_sm = MembershipStateMachine()
     storage = SaltStorage(node_id, __opts__)
@@ -135,6 +141,12 @@ def rings():
     same answer, but during a membership change a follower may lag
     by a heartbeat.
 
+    For each active ring the per-ring Raft log is also replayed to
+    surface the committed ``replicas`` factor; this mirrors what
+    ``cluster.shed_unowned`` reads to build its ``HashRing``.  Rings
+    with no committed ``RING_CONFIG`` report ``replicas=1``
+    (pre-N-way default).
+
     Output:
 
     .. code-block:: python
@@ -145,6 +157,13 @@ def rings():
                 "<ring_id>": {
                     "founding_voters": [str, ...],
                     "status":          "active" | "destroyed",
+                    "replicas":        int,  # committed replica factor
+                    # [R3.2] last leader observed by this master for the
+                    # ring; ``None`` if no leader has been seen yet (or
+                    # if the per-ring state file is missing).  Operators
+                    # directed here by ``cluster.ring_set`` preflight
+                    # errors use this to find the master to retry on.
+                    "leader_id":       str | None,
                 },
                 ...
             },
@@ -160,16 +179,21 @@ def rings():
 
     .. versionadded:: 3009.0
     """
+    import salt.cluster  # pylint: disable=import-outside-toplevel
     from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
         Log,
         LogEntryType,
+        RingConfigStateMachine,
         RingRegistryStateMachine,
     )
     from salt.cluster.consensus.storage import (  # pylint: disable=import-outside-toplevel
         SaltStorage,
     )
 
-    node_id = __opts__.get("id") or __opts__.get("interface") or "unknown"
+    if __opts__.get("id"):
+        node_id = salt.cluster.node_id(__opts__)
+    else:
+        node_id = __opts__.get("interface") or "unknown"
     registry_sm = RingRegistryStateMachine()
     storage = SaltStorage(node_id, __opts__)
     log_ = Log(
@@ -180,9 +204,64 @@ def rings():
         if entry.type == LogEntryType.RING_REGISTRY:
             registry_sm.apply(entry.cmd, index=entry.index)
 
+    # [A2] For every known ring, replay the ring's own Raft log and
+    # extract the committed ``replicas`` from RingConfigStateMachine.
+    # Bounded by the ring's persisted ``commit_index`` -- mirrors the
+    # same shape as ``migration.perform_shed`` so an uncommitted
+    # RING_CONFIG does not leak a mis-advertised replicas value.
+    enriched = {}
+    for ring_id, entry in registry_sm.rings().items():
+        ring_replicas = 1
+        # [R3.2] default to None so a missing / corrupted per-ring
+        # state file does not break the overall answer shape -- the
+        # error message that directs operators here promises a
+        # ``leader_id`` field and must still ship one.
+        ring_leader_id = None
+        try:
+            ring_storage = SaltStorage(node_id, __opts__, ring_id=ring_id)
+            ring_state = ring_storage.load_state()
+            ring_commit_bound = ring_state.get("commit_index", -1)
+            # [R3.2] ``load_state`` is already read above for the
+            # commit_index bound; surface its ``leader_id`` directly.
+            # The preflight at ``_assert_ring_hosted_locally_or_raise``
+            # reads from the same on-disk shape, so the two surfaces
+            # agree.
+            ring_leader_id = ring_state.get("leader_id")
+            ring_config_sm = RingConfigStateMachine()
+            for ring_entry in ring_storage.load_log():
+                if ring_commit_bound >= 0 and ring_entry.index > ring_commit_bound:
+                    continue
+                cmd = ring_entry.cmd
+                if isinstance(cmd, (bytes, bytearray, memoryview, str)):
+                    import json  # pylint: disable=import-outside-toplevel
+
+                    raw = (
+                        bytes(cmd).decode("utf-8")
+                        if isinstance(cmd, (bytes, bytearray, memoryview))
+                        else cmd
+                    )
+                    try:
+                        cmd = json.loads(raw)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                if ring_entry.type == LogEntryType.RING_CONFIG:
+                    ring_config_sm.apply(cmd, index=ring_entry.index)
+            ring_replicas = int(ring_config_sm.replicas)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Per-ring failure must not nuke the full rings() answer.
+            log.warning(
+                "cluster.rings: could not replay ring %r replicas: %s",
+                ring_id,
+                exc,
+            )
+        new_entry = dict(entry)
+        new_entry["replicas"] = ring_replicas
+        new_entry["leader_id"] = ring_leader_id
+        enriched[ring_id] = new_entry
+
     return {
         "node_id": node_id,
-        "rings": registry_sm.rings(),
+        "rings": enriched,
         "active_rings": registry_sm.active_rings(),
         "registry_version": registry_sm.registry_version,
     }
@@ -236,6 +315,7 @@ def routes():
 
     .. versionadded:: 3009.0
     """
+    import salt.cluster  # pylint: disable=import-outside-toplevel
     from salt.cluster import ring_membership  # pylint: disable=import-outside-toplevel
     from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
         Log,
@@ -246,7 +326,10 @@ def routes():
         SaltStorage,
     )
 
-    node_id = __opts__.get("id") or __opts__.get("interface") or "unknown"
+    # [NF1] Strip ``_master`` suffix via salt.cluster.node_id so the
+    # runner reads the same SaltStorage path the daemon writes to.
+    # See also [A1] in ring_set.
+    node_id = salt.cluster.node_id(__opts__)
     routing_sm = RoutingStateMachine()
     storage = SaltStorage(node_id, __opts__)
     log_ = Log(
@@ -402,6 +485,11 @@ def ring_info():
     is stable so the caller's contract does not change when the
     backing source does.
 
+    For the committed ``replicas`` factor per ring, use
+    :func:`rings` -- it replays the per-ring Raft log and reports the
+    authoritative configuration (``ring_info`` cannot, because its
+    source is the empty subprocess ring).
+
     CLI Example:
 
     .. code-block:: bash
@@ -413,6 +501,12 @@ def ring_info():
     from salt.cluster import ring_membership  # pylint: disable=import-outside-toplevel
 
     ring = ring_membership.get_ring()
+    # [A2] ``replicas`` deliberately NOT exposed here.  The runner
+    # subprocess's ring is empty (never receives RING_CONFIG applies
+    # from the daemon); any value we surface would always be 1
+    # regardless of what ``cluster.ring_set replicas=N`` committed.
+    # Operators who need the committed factor call ``cluster.rings``
+    # (per-ring replay from the local Raft log).
     return {
         "is_clustered": bool(ring.is_clustered),
         "node_count": ring.node_count(),
@@ -555,6 +649,22 @@ def route_set(data_type, ring):
         raise ValueError("cluster.route_set requires a non-empty 'data_type'")
     if not ring:
         raise ValueError("cluster.route_set requires a non-empty 'ring'")
+    # [P1.3] Operator safety gate: the cache side of ring routing is
+    # N-way but the resource-registry side is still 1-of-N.  Routing
+    # ``resource_grains`` to ``ring`` would make the grain cache
+    # N-way while the backing registry stays 1-of-N -- a dispatcher
+    # that resolves an SRN from a grain match on master-B would then
+    # find a registry MISS on master-B (the SRN lives only on the
+    # primary).  Refuse the configuration; the follow-up PR shipping
+    # resource-registry N-way lifts this gate.
+    if data_type == "resource_grains":
+        raise ValueError(
+            "cluster.route_set: refusing to route 'resource_grains' to a ring. "
+            "The resource-registry side is still 1-of-N while the cache is "
+            "N-way; this split produces grain-match vs registry-lookup "
+            "divergence on non-primary replicas.  Track the follow-up in "
+            "agents/reports/ring-n-way-adv-design.md Finding 4."
+        )
     return _fire_cluster_event(
         "cluster/runner/route_set",
         {"data_type": data_type, "ring_id": ring},
@@ -946,7 +1056,7 @@ def ring_set(name=None, members=None, replicas=None):
                      ``None`` keeps the existing value.
     :param replicas: Integer >= 1.  ``None`` keeps the existing value.
 
-    Must be invoked on a master that is a leader of the named ring's
+    Must be invoked on a master that is a member of the named ring's
     Raft group.  Operators typically discover this by checking
     ``cluster.members`` first to find the ring's current leader.
 
@@ -958,12 +1068,139 @@ def ring_set(name=None, members=None, replicas=None):
     """
     if not name:
         raise ValueError("cluster.ring_set requires a non-empty 'name'")
+    # [P1.4] Pre-flight the ring membership + locally-hosted view so an
+    # invocation on a wrong master fails LOUD instead of silently
+    # succeeding via the fire-and-forget event path.
+    #
+    # Pre-fix: ring_set returned a "fan-out initiated" success envelope
+    # from _fire_cluster_event unconditionally; the publish-daemon
+    # handler then logged a warning and returned when svc._nodes did
+    # not host the ring.  Operator thought they bumped replicas but
+    # nothing happened.  See adv-operator Finding H2.
+    _assert_ring_hosted_locally_or_raise(name)
     payload = {"ring_id": name}
     if members is not None:
         payload["members"] = members
     if replicas is not None:
         payload["replicas"] = int(replicas)
     return _fire_cluster_event("cluster/runner/ring_set", payload)
+
+
+def _assert_ring_hosted_locally_or_raise(ring_name):
+    """
+    Raise ValueError if the named ring is not active in the cluster
+    registry OR this master is not a founding voter of it.
+
+    Supporting invariant for :func:`ring_set` (and future runners
+    that require a ring-member master to issue the call).  Uses the
+    same log-replay shape as :func:`rings` / :func:`members` so the
+    check runs purely in the runner subprocess with no daemon IPC.
+
+    [A8] Leader-forwarding note: this runner must be invoked on the
+    ring's Raft LEADER.  The publish daemon's ``ring_set`` handler
+    at ``salt/channel/server.py`` rejects non-leader proposals with
+    a WARN and returns (no forward-to-leader plumbing exists in
+    ``salt/cluster/consensus/``).  A follower founding voter passes
+    this preflight today because the leader state is not persisted
+    deterministically on every heartbeat, so a reliable "I'm the
+    leader" check cannot be made from the runner subprocess without
+    daemon IPC; the softer "I'm a founding voter" check is the best
+    gate currently available.  A full fix either implements
+    proposer-forwarding in the daemon's ``ring_set`` handler or
+    adds a persisted leader lease the runner can consult.  TODO:
+    track in a design follow-up.
+
+    This gate still catches the HARD failure mode (``ring_set``
+    invoked on a master that isn't a ring member at all), which is
+    the dominant operator footgun.
+    """
+    import salt.cluster  # pylint: disable=import-outside-toplevel
+    from salt.cluster.consensus.raft.log import (  # pylint: disable=import-outside-toplevel
+        RING_STATUS_ACTIVE,
+        Log,
+        LogEntryType,
+        RingRegistryStateMachine,
+    )
+    from salt.cluster.consensus.storage import (  # pylint: disable=import-outside-toplevel
+        SaltStorage,
+    )
+
+    # [A1] Route node_id through salt.cluster.node_id() so the
+    # ``_master`` suffix added by ``apply_master_config`` when no
+    # explicit ``id`` is configured is stripped before comparing against
+    # the ring's founding_voters list.  Pre-fix the raw ``opts["id"]``
+    # was e.g. ``"m1_master"`` while voters were ``["m1","m2","m3"]``,
+    # so the check raised ValueError for every legitimate call made on
+    # a master that did not set ``id:`` explicitly.
+    if __opts__.get("id"):
+        node_id = salt.cluster.node_id(__opts__)
+    else:
+        node_id = __opts__.get("interface") or "unknown"
+    registry_sm = RingRegistryStateMachine()
+    storage = SaltStorage(node_id, __opts__)
+    log_ = Log(
+        storage=storage,
+        state_machines={"ring_registry_sm": registry_sm},
+    )
+    for entry in log_.entries:
+        if entry.type == LogEntryType.RING_REGISTRY:
+            # [A7] Mirror RaftService._seed_membership_from_log's
+            # bytes-cmd defensive decode AND the str-cmd variant
+            # produced by SaltStorage._decode_entry (which UTF-8
+            # decodes bytes to str before caching via LogEntry.info).
+            cmd = entry.cmd
+            if isinstance(cmd, (bytes, bytearray, memoryview, str)):
+                import json  # pylint: disable=import-outside-toplevel
+
+                raw = (
+                    bytes(cmd).decode("utf-8")
+                    if isinstance(cmd, (bytes, bytearray, memoryview))
+                    else cmd
+                )
+                try:
+                    cmd = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+            registry_sm.apply(cmd, index=entry.index)
+    entry = registry_sm.get(ring_name)
+    if not entry or entry.get("status") != RING_STATUS_ACTIVE:
+        raise ValueError(
+            f"cluster.ring_set: ring {ring_name!r} is not active in the "
+            f"cluster registry on this master.  Run 'salt-run cluster.rings' "
+            f"to see active rings; create the ring with cluster.ring_create "
+            f"first."
+        )
+    voters = entry.get("founding_voters") or []
+    if node_id not in voters:
+        raise ValueError(
+            f"cluster.ring_set: this master ({node_id!r}) is not a founding "
+            f"voter of ring {ring_name!r} (voters={voters}).  Run "
+            # [A10] the right runner to find the leader is cluster.rings
+            # (ring-aware), not cluster.members (cluster voter set).
+            f"'salt-run cluster.rings' on a ring member to find the "
+            f"current leader, and invoke cluster.ring_set from that master."
+        )
+    # [A8] Best-effort leader check: the ring's own state file carries
+    # the most recently observed leader for the current term.  If the
+    # runner subprocess can see it on disk AND it names a different
+    # master, reject -- the daemon handler would just log "not leader"
+    # and no-op, so failing loud here is operator-friendlier.
+    # Leader observation is NOT persisted on every heartbeat, so a
+    # stale leader_id can still slip through on a very recently
+    # elected leader -- that case still succeeds today (no false
+    # negative), and the daemon handler's silent-skip remains the
+    # ultimate guard.
+    ring_storage = SaltStorage(node_id, __opts__, ring_id=ring_name)
+    ring_state = ring_storage.load_state()
+    observed_leader = ring_state.get("leader_id")
+    if observed_leader and observed_leader != node_id:
+        raise ValueError(
+            f"cluster.ring_set: this master ({node_id!r}) is a founding "
+            f"voter of ring {ring_name!r} but is not its leader "
+            f"(last observed leader: {observed_leader!r}).  Followers do "
+            f"NOT forward proposals; invoke cluster.ring_set from the "
+            f"leader.  Run 'salt-run cluster.rings' to confirm."
+        )
 
 
 # Filename constants matching ``salt.returners.local_cache``.  Kept
