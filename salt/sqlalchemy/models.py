@@ -1,6 +1,5 @@
 import logging
 from datetime import datetime, timezone
-from typing import Optional, Type, Union
 
 try:
     from sqlalchemy import (
@@ -74,12 +73,12 @@ class DateTimeUTC(TypeDecorator):  # type: ignore[misc]  # pylint: disable=abstr
         return dialect.type_descriptor(DateTime(timezone=True))
 
     @property
-    def python_type(self) -> Type[datetime]:
+    def python_type(self) -> type[datetime]:
         return datetime
 
     def process_bind_param(
-        self, value: Union[datetime, str, None], dialect: Dialect
-    ) -> Optional[datetime]:
+        self, value: datetime | str | None, dialect: Dialect
+    ) -> datetime | None:
         if value is None:
             return value
         if isinstance(value, str):
@@ -94,8 +93,8 @@ class DateTimeUTC(TypeDecorator):  # type: ignore[misc]  # pylint: disable=abstr
         return value
 
     def process_result_value(
-        self, value: Optional[datetime], dialect: Dialect
-    ) -> Optional[datetime]:
+        self, value: datetime | None, dialect: Dialect
+    ) -> datetime | None:
         if value is None:
             return value
         if isinstance(value, datetime) and value.tzinfo is None:
@@ -296,7 +295,7 @@ def _create_partman_parent(table, connection, opts):
         raise salt.exceptions.SaltConfigurationError(
             "pg_partman is enabled but not installed"
         )
-    major, minor = [int(value) for value in version.split(".")[:2]]
+    major, minor = (int(value) for value in version.split(".")[:2])
     if major not in {4, 5} or (major == 4 and minor < 7):
         raise salt.exceptions.SaltConfigurationError(
             "Supported pg_partman versions are 4.7.x and 5.x"
@@ -412,12 +411,12 @@ def populate_model_registry(opts, name, engine):
             server_default=utcnow(),
             nullable=False,
         )
-        expires_at: Mapped[Optional[datetime]] = mapped_column(DateTimeUTC)
+        expires_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
         if is_postgres:
             # Searchable grain and pillar terms; see salt.sqlalchemy.terms.
-            terms: Mapped[Optional[list]] = mapped_column(ARRAY(Text))
+            terms: Mapped[list | None] = mapped_column(ARRAY(Text))
             # Fingerprint of the term paths the terms were built with.
-            terms_config: Mapped[Optional[str]] = mapped_column(Text)
+            terms_config: Mapped[str | None] = mapped_column(Text)
 
     class Events(Base):
         __tablename__ = "events"
@@ -441,7 +440,7 @@ def populate_model_registry(opts, name, engine):
         data: Mapped[dict] = mapped_column(get_json_type(engine))
         master_id: Mapped[str] = mapped_column(get_text_type(engine))
         cluster: Mapped[str] = mapped_column(get_text_type(engine), nullable=False)
-        created_at: Mapped[Optional[datetime]] = mapped_column(
+        created_at: Mapped[datetime | None] = mapped_column(
             "created_at",
             DateTimeUTC,
             server_default=utcnow(),
@@ -472,7 +471,7 @@ def populate_model_registry(opts, name, engine):
 
         jid: Mapped[str] = mapped_column(get_text_type(engine), primary_key=True)
         load: Mapped[dict] = mapped_column(get_json_type(engine))
-        minions: Mapped[Optional[list]] = mapped_column(
+        minions: Mapped[list | None] = mapped_column(
             get_json_type(engine), default=list
         )
         cluster: Mapped[str] = mapped_column(get_text_type(engine), primary_key=True)
@@ -531,7 +530,7 @@ def populate_model_registry(opts, name, engine):
         success: Mapped[bool] = mapped_column(Boolean)
         ret: Mapped[dict] = mapped_column("ret", get_json_type(engine))
         cluster: Mapped[str] = mapped_column(get_text_type(engine), nullable=False)
-        created_at: Mapped[Optional[datetime]] = mapped_column(
+        created_at: Mapped[datetime | None] = mapped_column(
             "created_at",
             DateTimeUTC,
             server_default=utcnow(),
