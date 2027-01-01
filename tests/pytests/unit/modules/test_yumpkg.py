@@ -1622,6 +1622,70 @@ def test_install_with_options():
             )
 
 
+def test_install_sources_verifies_gpg_signature():
+    """
+    Tests that pkg.install with sources verifies the GPG signature of each
+    local RPM (via lowpkg.verify_signature) when skip_verify is False, excludes any
+    package that fails verification from the install command, and raises
+    CommandExecutionError.
+    """
+    parse_targets = MagicMock(return_value=(["/tmp/good.rpm", "/tmp/bad.rpm"], "file"))
+    checksum = MagicMock(return_value={"/tmp/good.rpm": True, "/tmp/bad.rpm": False})
+    cmd = MagicMock(return_value={"retcode": 0})
+    with patch.object(yumpkg, "list_pkgs", MagicMock(return_value={})), patch.object(
+        yumpkg, "list_holds", MagicMock(return_value=[])
+    ), patch.dict(
+        yumpkg.__salt__,
+        {
+            "pkg_resource.parse_targets": parse_targets,
+            "lowpkg.verify_signature": checksum,
+            "cmd.run_all": cmd,
+        },
+    ), patch(
+        "salt.utils.systemd.has_scope", MagicMock(return_value=False)
+    ):
+        with pytest.raises(CommandExecutionError):
+            yumpkg.install(sources=[{"good": "/tmp/good.rpm"}, {"bad": "/tmp/bad.rpm"}])
+
+        checksum.assert_called_once_with("/tmp/good.rpm", "/tmp/bad.rpm")
+        cmd.assert_called_once()
+        installed_cmd = cmd.call_args[0][0]
+        assert "/tmp/good.rpm" in installed_cmd
+        assert "/tmp/bad.rpm" not in installed_cmd
+
+
+def test_install_sources_skip_verify_bypasses_gpg_check():
+    """
+    Tests that pkg.install with sources and skip_verify=True does not call
+    lowpkg.verify_signature and installs all sources normally.
+    """
+    parse_targets = MagicMock(return_value=(["/tmp/good.rpm", "/tmp/bad.rpm"], "file"))
+    checksum = MagicMock()
+    cmd = MagicMock(return_value={"retcode": 0})
+    with patch.object(yumpkg, "list_pkgs", MagicMock(return_value={})), patch.object(
+        yumpkg, "list_holds", MagicMock(return_value=[])
+    ), patch.dict(
+        yumpkg.__salt__,
+        {
+            "pkg_resource.parse_targets": parse_targets,
+            "lowpkg.verify_signature": checksum,
+            "cmd.run_all": cmd,
+        },
+    ), patch(
+        "salt.utils.systemd.has_scope", MagicMock(return_value=False)
+    ):
+        yumpkg.install(
+            sources=[{"good": "/tmp/good.rpm"}, {"bad": "/tmp/bad.rpm"}],
+            skip_verify=True,
+        )
+
+        checksum.assert_not_called()
+        installed_cmd = cmd.call_args[0][0]
+        assert "/tmp/good.rpm" in installed_cmd
+        assert "/tmp/bad.rpm" in installed_cmd
+        assert "--nogpgcheck" in installed_cmd
+
+
 def test_remove_retcode_error():
     """
     Tests that we throw an error if retcode isn't 0
@@ -3760,3 +3824,45 @@ def test_dnf5_group_info_skips_blank_member_lines():
     assert info["optional"] == ["cmake"]
     assert "" not in info["mandatory"]
     assert "" not in info["optional"]
+
+
+def test_get_mark():
+    call_yum = MagicMock(return_value={"retcode": 0, "stdout": "vim\n", "stderr": ""})
+    with patch.object(yumpkg, "_yum", MagicMock(return_value="dnf")), patch.object(
+        yumpkg, "_call_yum", call_yum
+    ), patch.object(
+        yumpkg, "list_pkgs", MagicMock(return_value={"jq": "1.6", "vim": "9.0"})
+    ):
+        assert yumpkg.get_mark("manual") == ["vim"]
+        assert yumpkg.get_mark("auto") == ["jq"]
+        with pytest.raises(SaltInvocationError):
+            yumpkg.get_mark("hold")
+
+
+@pytest.mark.parametrize("yum_bin,action", [("dnf", "install"), ("dnf5", "user")])
+def test_set_mark(yum_bin, action):
+    call_yum = MagicMock(return_value={"retcode": 0, "stdout": "", "stderr": ""})
+    with patch.object(yumpkg, "_yum", MagicMock(return_value=yum_bin)), patch.object(
+        yumpkg, "_call_yum", call_yum
+    ):
+        assert yumpkg.set_mark(["jq", "vim"], "manual") is True
+        call_yum.assert_called_once_with(["mark", action, "jq", "vim"])
+        with pytest.raises(SaltInvocationError):
+            yumpkg.set_mark([], "manual")
+        with pytest.raises(SaltInvocationError):
+            yumpkg.set_mark(["jq"], "auto")
+
+
+def test_get_mark_unsupported_yum_bin():
+    with patch.object(yumpkg, "_yum", MagicMock(return_value="tdnf")):
+        with pytest.raises(CommandExecutionError):
+            yumpkg.get_mark("auto")
+
+
+def test_get_mark_repoquery_failure():
+    call_yum = MagicMock(return_value={"retcode": 1, "stdout": "", "stderr": "bad"})
+    with patch.object(yumpkg, "_yum", MagicMock(return_value="dnf")), patch.object(
+        yumpkg, "_call_yum", call_yum
+    ):
+        with pytest.raises(CommandExecutionError):
+            yumpkg.get_mark("auto")

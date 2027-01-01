@@ -407,6 +407,31 @@ class MacUtilsTestCase(TestCase, LoaderModuleMockMixin):
 
         self.assertEqual(len(ret), 0)
 
+    @patch("salt.utils.mac_utils.__salt__")
+    @patch("salt.utils.path.os_walk")
+    @patch("os.path.exists")
+    def test_available_services_os_error(self, mock_exists, mock_os_walk, mock_run):
+        """
+        test available_services excludes files with OSErrors (permission denied etc).
+        """
+        results = {"/Library/LaunchAgents": ["com.apple.lla1.plist"]}
+        mock_os_walk.side_effect = _get_walk_side_effects(results)
+        mock_exists.return_value = True
+
+        file_path = os.sep + os.path.join(
+            "Library", "LaunchAgents", "com.apple.lla1.plist"
+        )
+        if salt.utils.platform.is_windows():
+            file_path = "c:" + file_path
+
+        mock_load = MagicMock()
+        mock_load.side_effect = OSError
+        with patch("salt.utils.files.fopen", mock_open()):
+            with patch("plistlib.load", mock_load):
+                ret = mac_utils._available_services()
+
+        self.assertEqual(len(ret), 0)
+
     def test_bootout_retcode_36_success(self):
         """
         Make sure that if we run a `launchctl bootout` cmd and it returns

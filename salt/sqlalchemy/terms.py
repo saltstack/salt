@@ -35,7 +35,7 @@ configuration are always rechecked.
 import functools
 import hashlib
 import json
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import salt.utils.args
 
@@ -108,7 +108,7 @@ class Paths(NamedTuple):
     """Which document paths carry terms."""
 
     # None indexes every path; otherwise only these subtrees.
-    include: Optional[tuple]
+    include: tuple | None
     exclude: tuple = ()
     fingerprint: str = ""
 
@@ -226,7 +226,7 @@ class Plan(NamedTuple):
     candidate_prefixes: frozenset = frozenset()
     # First path segments subdict_match can read, for fetching rechecks.
     keys: frozenset = frozenset()
-    fallback: Optional[str] = None
+    fallback: str | None = None
     never: bool = False
 
 

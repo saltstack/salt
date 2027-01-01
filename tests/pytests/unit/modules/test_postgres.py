@@ -6,6 +6,7 @@ from pytestskipmarkers.utils import platform
 
 import salt.modules.config as configmod
 import salt.modules.postgres as postgres
+import salt.utils.files
 from salt.exceptions import SaltInvocationError
 from tests.support.mock import MagicMock, Mock, call, patch
 
@@ -3096,6 +3097,146 @@ def test_find_pg_binary_returns_none_when_not_found_anywhere():
     ), patch("salt.utils.path.which", MagicMock(return_value=None)):
         result = postgres._find_pg_binary("psql")
     assert result is None
+
+
+def _rows_for_owner_to_query(query):
+    """
+    Return catalog rows for the SQL ``owner_to`` sends.
+
+    Predicates are checked before the broader ``proisagg`` / ``prokind``
+    fragments so the function query is not mistaken for the aggregate query.
+    """
+    if "information_schema.schemata" in query:
+        return [{"n": "public"}, {"n": '"app"'}]
+    if "information_schema.tables" in query:
+        return [{"n": "public.t"}, {"n": '"app"."v"'}]
+    if "information_schema.sequences" in query:
+        return [{"n": "public.q"}]
+    if "p.prokind = 'p'" in query:
+        return [{"n": "public.pr()"}]
+    if "p.prokind in ('f', 'w')" in query or "not p.proisagg" in query:
+        return [{"n": "public.f()"}]
+    if "p.prokind = 'a'" in query or "and p.proisagg" in query:
+        return [{"n": "public.sum(integer)"}]
+    raise AssertionError(f"unexpected owner_to query: {query}")
+
+
+@pytest.mark.parametrize(
+    "server_version,expect_prokind",
+    [
+        ("17.2", True),
+        ("16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)", True),
+        ("11.0", True),
+        ("10.23", False),
+        ("9.6.24 (Debian 9.6.24-5.pgdg90+1)", False),
+        (None, False),
+    ],
+)
+def test_owner_to_writes_text_sql_and_skips_system_catalogs(
+    server_version, expect_prokind
+):
+    """
+    ``owner_to`` must write a text SQL script, use ``prokind`` on PostgreSQL
+    11 and newer (functions, window functions, aggregates, and procedures),
+    keep ``proisagg`` on older servers, and omit system schemas.
+    """
+    queries = []
+
+    def fake_query(query, **kwargs):
+        assert kwargs == {
+            "user": "dbuser",
+            "host": "dbhost",
+            "port": "5432",
+            "maintenance_db": "testdb",
+            "password": "secret",
+            "runas": "postgres",
+        }
+        queries.append(query)
+        return _rows_for_owner_to_query(query)
+
+    def fake_run(args, **kwargs):
+        assert args[0] == "-f"
+        assert kwargs["user"] == "dbuser"
+        assert kwargs["host"] == "dbhost"
+        assert kwargs["port"] == "5432"
+        assert kwargs["maintenance_db"] == "testdb"
+        assert kwargs["password"] == "secret"
+        assert kwargs["runas"] == "postgres"
+        with salt.utils.files.fopen(args[1]) as sql_fp:
+            return {
+                "retcode": 0,
+                "stdout": sql_fp.read(),
+                "stderr": "",
+            }
+
+    version_mock = Mock(return_value=server_version)
+    with patch("salt.modules.postgres.version", version_mock), patch(
+        "salt.modules.postgres.psql_query", side_effect=fake_query
+    ), patch("salt.modules.postgres._psql_prepare_and_run", side_effect=fake_run):
+        ret = postgres.owner_to(
+            "testdb",
+            "newowner",
+            user="dbuser",
+            host="dbhost",
+            port="5432",
+            password="secret",
+            runas="postgres",
+        )
+
+    version_mock.assert_called_once_with(
+        "dbuser",
+        host="dbhost",
+        port="5432",
+        maintenance_db="testdb",
+        password="secret",
+        runas="postgres",
+    )
+    schema_query = queries[0]
+    assert "information_schema.schemata" in schema_query
+    assert (
+        "schema_name not in ('pg_catalog', 'information_schema', 'pg_toast')"
+        in schema_query
+    )
+    assert "schema_name not like 'pg_temp_%'" in schema_query
+    assert "schema_name not like 'pg_toast_temp_%'" in schema_query
+
+    catalog_sql = "\n".join(queries)
+    procedure_sql = ""
+    if expect_prokind:
+        assert len(queries) == 6
+        assert "p.prokind in ('f', 'w')" in catalog_sql
+        assert "p.prokind = 'a'" in catalog_sql
+        assert "p.prokind = 'p'" in catalog_sql
+        assert "p.prokind <> 'a'" not in catalog_sql
+        assert "proisagg" not in catalog_sql
+        proc_queries = [q for q in queries if "p.prokind = 'p'" in q]
+        assert len(proc_queries) == 1
+        assert (
+            "ns.nspname not in ('pg_catalog', 'information_schema')" in proc_queries[0]
+        )
+        procedure_sql = "alter procedure public.pr() owner to newowner;\n"
+    else:
+        assert len(queries) == 5
+        assert "not p.proisagg" in catalog_sql
+        assert "and p.proisagg" in catalog_sql
+        assert "prokind" not in catalog_sql
+
+    assert ret["stdout"] == (
+        "begin;\n"
+        'alter database "testdb" owner to "newowner";\n'
+        "alter schema public owner to newowner;\n"
+        'alter schema "app" owner to newowner;\n'
+        "alter table public.t owner to newowner;\n"
+        'alter table "app"."v" owner to newowner;\n'
+        "alter function public.f() owner to newowner;\n"
+        f"{procedure_sql}"
+        "alter aggregate public.sum(integer) owner to newowner;\n"
+        "alter sequence public.q owner to newowner;\n"
+        "commit;\n"
+    )
+    assert "pg_catalog" not in ret["stdout"]
+    assert "information_schema" not in ret["stdout"]
+    assert "pg_toast" not in ret["stdout"]
 
 
 def test_tablespace_remove():

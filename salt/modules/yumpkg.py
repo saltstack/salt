@@ -1309,7 +1309,14 @@ def install(
         .. versionadded:: 2014.7.0
 
     skip_verify
-        Skip the GPG verification check (e.g., ``--nogpgcheck``)
+        Skip the GPG verification check. For packages installed from a
+        configured repository this passes ``--nogpgcheck``. For packages
+        installed via the ``sources`` parameter, the RPM signature is
+        checked directly (equivalent to ``rpm -K -v``), since yum/dnf's
+        ``--nogpgcheck``/``gpgcheck`` repo setting does not apply to
+        locally-specified package files. A package with no signature at
+        all, or one signed by a key that isn't trusted on the minion, fails
+        this check.
 
     downloadonly
         Only download the packages, do not install.
@@ -1514,6 +1521,7 @@ def install(
     #
     # The reason that we need both items is to be able to modify the installed
     # version of held packages.
+    errors = []
     if pkg_type == "repository":
         has_wildcards = []
         has_comparison = []
@@ -1537,9 +1545,19 @@ def install(
                 raise CommandExecutionError(f'Advisory id "{advisory_id}" not found')
             else:
                 pkg_params_items.append(advisory_id)
-    else:
+    elif pkg_type == "file":
         pkg_params_items = []
+        verify_result = (
+            None if skip_verify else __salt__["lowpkg.verify_signature"](*pkg_params)
+        )
         for pkg_source in pkg_params:
+            if verify_result is not None and not verify_result.get(pkg_source):
+                errors.append(
+                    "The package {} does not have a valid GPG signature "
+                    "and skip_verify is not enabled. Set 'skip_verify' to "
+                    "True to install it anyway.".format(pkg_source)
+                )
+                continue
             if "lowpkg.bin_pkg_info" in __salt__:
                 rpm_info = __salt__["lowpkg.bin_pkg_info"](pkg_source)
             else:
@@ -1556,8 +1574,9 @@ def install(
                 pkg_params_items.append(
                     [rpm_info["name"], pkg_source, rpm_info["version"]]
                 )
+    else:
+        pkg_params_items = []
 
-    errors = []
     for pkg_item_list in pkg_params_items:
         if pkg_type == "repository":
             pkgname, version_num = pkg_item_list
@@ -2252,6 +2271,83 @@ def purge(name=None, pkgs=None, **kwargs):  # pylint: disable=W0613
         salt '*' pkg.purge pkgs='["foo", "bar"]'
     """
     return remove(name=name, pkgs=pkgs)
+
+
+def _require_dnf():
+    yum_bin = _yum()
+    if yum_bin not in ("dnf", "dnf5"):
+        raise CommandExecutionError(f"Package marks are not supported by {yum_bin}")
+    return yum_bin
+
+
+def get_mark(mark="auto"):
+    """
+    .. versionadded:: 3008.0
+
+    Return the installed packages that have the given install reason. Requires
+    ``dnf`` or ``dnf5``.
+
+    mark
+        Either ``auto`` (installed to satisfy another package, and removable by
+        ``dnf autoremove``; dnf calls this ``dependency``) or ``manual`` (dnf
+        calls this ``user``). Default is ``auto``.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' pkg.get_mark
+        salt '*' pkg.get_mark mark=manual
+    """
+    if mark not in ("auto", "manual"):
+        raise SaltInvocationError("mark must be one of 'auto' or 'manual'.")
+    _require_dnf()
+    out = _call_yum(["repoquery", "--userinstalled", "--queryformat", r"%{name}\n"])
+    if out["retcode"] != 0:
+        raise CommandExecutionError(
+            f"Unable to list user installed packages: {out['stderr']}"
+        )
+    user = set(out["stdout"].split())
+    if mark == "manual":
+        return sorted(user)
+    return sorted(set(list_pkgs()) - user)
+
+
+def set_mark(pkgs, mark="manual"):
+    """
+    .. versionadded:: 3008.0
+
+    Set the install reason on packages (``dnf mark install`` on dnf, ``dnf5
+    mark user`` on dnf5). Always acts; deciding whether a change is needed, and
+    honouring ``test=True``, is up to the caller (e.g. the
+    :py:func:`pkg.installed <salt.states.pkg.installed>` state). Only
+    ``manual`` is supported.
+
+    pkgs
+        A list of packages to mark. Must be passed as a python list.
+
+    mark
+        Only ``manual`` is supported.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' pkg.set_mark pkgs='["jq", "oniguruma"]' mark=manual
+    """
+    if mark != "manual":
+        raise SaltInvocationError("Only mark=manual is supported.")
+    if not pkgs:
+        raise SaltInvocationError("pkgs must be specified.")
+    yum_bin = _require_dnf()
+    # dnf calls this "mark install"; dnf5 renamed it to "mark user"
+    action = "user" if yum_bin == "dnf5" else "install"
+    out = _call_yum(["mark", action, *pkgs])
+    if out["retcode"] != 0:
+        raise CommandExecutionError(
+            f"Unable to mark packages as user installed: {out['stderr']}"
+        )
+    return True
 
 
 def hold(

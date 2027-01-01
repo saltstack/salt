@@ -106,7 +106,7 @@ def list_available(return_yaml=True, **kwargs):
                 )
                 if event_ret and event_ret["complete"]:
                     beacons = event_ret["beacons"]
-    except KeyError as e:
+    except KeyError:
         # Effectively a no-op, since we can't really return without an event system
         ret = {}
         ret["result"] = False
@@ -764,8 +764,8 @@ def reset(**kwargs):
                         ret["comment"] = "Beacon configuration reset."
                     else:
                         ret["result"] = False
-                        if ret is not None:
-                            ret["comment"] = event_ret["comment"]
+                        if event_ret is not None:
+                            ret["comment"] = event_ret.get("comment", "")
                         else:
                             ret["comment"] = (
                                 "Did not receive the beacon reset event before the"

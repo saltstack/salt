@@ -140,27 +140,75 @@ def test_bare_resource_id_in_cache_reuses_passed_cache_for_grains():
 
 
 # ---------------------------------------------------------------------------
-# No-pillar invariant: the opts["pillar"] subtree must NEVER be read by the
-# resource utils that remain. Guards against regression that re-introduces
-# removed pillar helpers by any other name.
+# Pillar enablement: only KEYS of opts["pillar"][resource_pillar_key] are
+# read, as the enabled-type list. Pillar VALUES are never consulted as
+# inventory -- that's discover()'s responsibility. The memory-ceiling fix
+# (no 200K-id dict materialised in opts) stays intact because the values
+# at these keys are typically empty dicts; even non-empty ones are ignored.
 # ---------------------------------------------------------------------------
 
 
-def test_enabled_resource_types_does_not_read_pillar():
-    """A trap pillar subtree must not influence enabled_resource_types."""
+def test_enabled_resource_types_reads_pillar_keys_only():
+    """
+    Pillar-declared types (keys of ``opts['pillar']['resources']``) are
+    enabled; the VALUES at those keys (``{"resource_ids": [...]}``) are
+    NOT read as inventory -- discover() owns inventory, not pillar.
+    """
     opts = {
-        "pillar": {"resources": {"dummy": {"resource_ids": ["poison"]}}},
+        # Even if a legacy pillar still carries the inventory dict, we
+        # only use the top-level keys. "dummy" and "ssh" become enabled;
+        # the resource_ids list is NEVER read as inventory.
+        "pillar": {
+            "resources": {
+                "dummy": {"resource_ids": ["poison"]},
+                "ssh": {"hosts": {"host-a": {}}},
+            }
+        },
     }
-    # Pillar's "resources" key must NOT be interpreted as enabling the dummy type.
-    assert salt.utils.resources.enabled_resource_types(opts) == []
+    assert sorted(salt.utils.resources.enabled_resource_types(opts)) == [
+        "dummy",
+        "ssh",
+    ]
 
 
-def test_module_has_no_pillar_helpers():
-    """Guard the removed pillar-reader helpers. If anyone re-adds either, fail."""
-    removed = ("pillar" + "_resources_tree", "resource" + "_pillar_key")
-    for name in removed:
-        assert not hasattr(salt.utils.resources, name), (
-            f"salt.utils.resources.{name} is re-added; pillar-as-source "
-            "is deprecated -- use enabled_resource_types(opts) and per-module "
-            "opts keys instead."
-        )
+def test_enabled_resource_types_merges_opts_and_pillar():
+    """Opts + pillar enablement de-duplicate; opts order is preserved."""
+    opts = {
+        "resource_types": ["dummy", "ssh"],
+        "pillar": {"resources": {"ssh": {}, "esxi": {}}},
+    }
+    # Opts-first ordering (dummy, ssh), then pillar-only additions (esxi).
+    assert salt.utils.resources.enabled_resource_types(opts) == [
+        "dummy",
+        "ssh",
+        "esxi",
+    ]
+
+
+def test_enabled_resource_types_honors_custom_resource_pillar_key():
+    """The pillar subtree can be re-rooted via ``resource_pillar_key``."""
+    opts = {
+        "resource_pillar_key": "my_resources",
+        "pillar": {"my_resources": {"esxi": {}}},
+    }
+    assert salt.utils.resources.enabled_resource_types(opts) == ["esxi"]
+
+
+def test_resource_pillar_key_default_and_override():
+    """``resource_pillar_key(opts)`` defaults to ``'resources'`` and
+    honours a non-empty string override; empty/wrong-shape values fall
+    back to the default with a log line (not asserted)."""
+    assert salt.utils.resources.resource_pillar_key({}) == "resources"
+    assert (
+        salt.utils.resources.resource_pillar_key({"resource_pillar_key": "my_key"})
+        == "my_key"
+    )
+    # Empty / wrong-shape falls back to default
+    assert (
+        salt.utils.resources.resource_pillar_key({"resource_pillar_key": ""})
+        == "resources"
+    )
+    assert (
+        salt.utils.resources.resource_pillar_key({"resource_pillar_key": 7})
+        == "resources"
+    )

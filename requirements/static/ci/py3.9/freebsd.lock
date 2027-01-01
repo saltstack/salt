@@ -244,7 +244,7 @@ gitdb==4.0.12
     # via
     #   -c requirements/static/pkg/py3.9/freebsd.lock
     #   gitpython
-gitpython==3.2.0
+gitpython==3.2.1
     # via
     #   -c requirements/static/pkg/py3.9/freebsd.lock
     #   -r requirements/base.txt
@@ -417,6 +417,8 @@ mdurl==0.1.2
     #   markdown-it-py
 mercurial==7.2.6
     # via -r requirements/static/ci/freebsd.txt
+mock==5.2.0
+    # via -r requirements/pytest.txt
 more-itertools==10.8.0 ; python_full_version < '3.10'
     # via
     #   -c requirements/static/pkg/py3.9/freebsd.lock
@@ -451,7 +453,19 @@ msgpack==1.2.4 ; python_full_version >= '3.10'
     #   -c requirements/static/pkg/py3.9/freebsd.lock
     #   -r requirements/base.txt
     #   pytest-salt-factories
-multidict==6.7.1
+multidict==6.7.1 ; python_full_version < '3.10'
+    # via
+    #   -c requirements/static/pkg/py3.9/freebsd.lock
+    #   -r requirements/base.txt
+    #   aiohttp
+    #   yarl
+multidict==7.1.0 ; python_full_version == '3.10.*'
+    # via
+    #   -c requirements/static/pkg/py3.9/freebsd.lock
+    #   -r requirements/base.txt
+    #   aiohttp
+    #   yarl
+multidict==7.2.1 ; python_full_version >= '3.11'
     # via
     #   -c requirements/static/pkg/py3.9/freebsd.lock
     #   -r requirements/base.txt
@@ -563,6 +577,7 @@ packaging==26.3
     # via
     #   -c requirements/static/pkg/py3.9/freebsd.lock
     #   -r requirements/base.txt
+    #   -r requirements/pytest.txt
     #   pytest
     #   virtualenv
 paramiko==5.0.0 ; sys_platform != 'win32'
@@ -646,7 +661,7 @@ psycopg2-binary==2.9.13 ; python_full_version >= '3.10' and sys_platform != 'win
     # via -r requirements/static/ci/common.txt
 py-cpuinfo==9.0.0
     # via pytest-benchmark
-pyasn1==0.6.4
+pyasn1==0.6.5
     # via
     #   -c requirements/static/pkg/py3.9/freebsd.lock
     #   -r requirements/base.txt
@@ -685,7 +700,7 @@ pygments==2.20.0
     #   rich
 pyinotify==0.9.6 ; platform_system != 'openbsd' and sys_platform != 'darwin' and sys_platform != 'win32'
     # via -r requirements/static/ci/common.txt
-pymssql==2.3.11 ; sys_platform == 'win32'
+pymssql==2.3.11 ; platform_machine != 'ARM64' and sys_platform == 'win32'
     # via
     #   -c requirements/static/pkg/py3.9/freebsd.lock
     #   -r requirements/base.txt
@@ -941,7 +956,11 @@ tomli==2.2.1 ; python_full_version < '3.11'
     # via
     #   alembic
     #   pytest
-tornado==6.5.10
+tornado==6.5.10 ; python_full_version < '3.11'
+    # via
+    #   -c requirements/static/pkg/py3.9/freebsd.lock
+    #   -r requirements/base.txt
+tornado==6.6.1 ; python_full_version >= '3.11'
     # via
     #   -c requirements/static/pkg/py3.9/freebsd.lock
     #   -r requirements/base.txt

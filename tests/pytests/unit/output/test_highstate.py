@@ -1186,3 +1186,13 @@ def test_colorized_diff_strips_embedded_escape_sequences(minion_opts):
     # ...but the visible text and colorization are preserved.
     assert _GREEN in rendered
     assert "+new line" in _strip_ansi(rendered)
+
+
+def test_format_host_with_string_data_outputs_one_line_per_line():
+    """
+    A string is the output of saltmod.function. Each of its lines is output
+    and it counts as a change.
+    """
+    output, has_changes = highstate._format_host("minion", "line one\nline two")
+    assert has_changes is True
+    assert output == "minion:\n    line one\n    line two"

@@ -255,14 +255,20 @@ class _Zypper:
         """
         if salt.utils.files.is_fcntl_available():
             if self.exit_code > 0 and os.path.exists(self.RPM_LOCK):
-                with salt.utils.files.fopen(self.RPM_LOCK, mode="w+") as rfh:
-                    try:
-                        fcntl.lockf(rfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError as err:
-                        if err.errno == errno.EAGAIN:
-                            return True
-                    else:
-                        fcntl.lockf(rfh, fcntl.LOCK_UN)
+                try:
+                    with salt.utils.files.fopen(self.RPM_LOCK, mode="w+") as rfh:
+                        try:
+                            fcntl.lockf(rfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except OSError as err:
+                            if err.errno == errno.EAGAIN:
+                                return True
+                        else:
+                            fcntl.lockf(rfh, fcntl.LOCK_UN)
+                except OSError as err:
+                    # e.g. read-only root filesystem on transactional systems
+                    if err.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+                        raise
+                    log.debug("Unable to open %s: %s", self.RPM_LOCK, err)
 
         return False
 
@@ -943,7 +949,9 @@ def list_pkgs(versions_as_list=False, root=None, includes=None, **kwargs):
             salt.utils.pkg.rpm.QUERYFORMAT.replace("%{REPOID}", "(none)") + "\n",
         ]
     )
-    output = __salt__["cmd.run"](cmd, python_shell=False, output_loglevel="trace")
+    output = __salt__["cmd.run_all"](cmd, python_shell=False, output_loglevel="trace")[
+        "stdout"
+    ]
     for line in output.splitlines():
         pkginfo = salt.utils.pkg.rpm.parse_pkginfo(line, osarch=__grains__["osarch"])
         if pkginfo:
@@ -1542,7 +1550,12 @@ def install(
         Only download the packages, do not install.
 
     skip_verify
-        Skip the GPG verification check (e.g., ``--no-gpg-checks``)
+        Skip the GPG verification check. For packages installed from a
+        configured repository this passes ``--no-gpg-checks``. For packages
+        installed via the ``sources`` parameter, the RPM signature is
+        checked directly (equivalent to ``rpm -K -v``). A package with no
+        signature at all, or one signed by a key that isn't trusted on the
+        minion, fails this check.
 
     version
         Can be either a version number, or the combination of a comparison
@@ -1660,6 +1673,7 @@ def install(
                 '"version" parameter will be ignored for multiple package targets'
             )
 
+    errors = []
     if pkg_type == "repository":
         targets = []
         for param, version_num in pkg_params.items():
@@ -1686,6 +1700,19 @@ def install(
                 # to do, but we can break software the depends on the
                 # old behaviour.
                 targets.append(advisory_id)
+    elif pkg_type == "file":
+        targets = pkg_params
+        if not skip_verify:
+            verify_result = __salt__["lowpkg.verify_signature"](*targets, root=root)
+            failed = [t for t in targets if not verify_result.get(t)]
+            if failed:
+                errors.extend(
+                    "The package {} does not have a valid GPG signature "
+                    "and skip_verify is not enabled. Set 'skip_verify' to "
+                    "True to install it anyway.".format(t)
+                    for t in failed
+                )
+                targets = [t for t in targets if t not in failed]
     else:
         targets = pkg_params
 
@@ -1720,8 +1747,6 @@ def install(
         cmd_install.extend(fromrepoopt)
     if no_recommends:
         cmd_install.append("--no-recommends")
-
-    errors = []
 
     # If the type is 'advisory', we manually add the 'patch:'
     # prefix. This kind of package will not appear in pkg_list in this
@@ -3134,9 +3159,9 @@ def list_provides(root=None, **kwargs):
             cmd.extend(["--root", root])
         cmd.extend(["-qa", "--queryformat", "%{PROVIDES}_|-%{NAME}\n"])
         ret = dict()
-        for line in __salt__["cmd.run"](
+        for line in __salt__["cmd.run_all"](
             cmd, output_loglevel="trace", python_shell=False
-        ).splitlines():
+        )["stdout"].splitlines():
             provide, realname = line.split("_|-")
 
             if provide == realname:

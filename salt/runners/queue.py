@@ -61,9 +61,16 @@ run them.  And it will do this every minute, unless there are any jobs that are
 still running from the last time the process_runner task was executed.
 """
 
+import logging
+import re
+
 import salt.loader
 from salt.exceptions import SaltInvocationError
 from salt.utils.event import get_event, tagify
+
+log = logging.getLogger(__name__)
+
+_FUN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def insert(queue, items, backend="sqlite"):
@@ -296,5 +303,25 @@ def process_runner(quantity=1, queue=None, backend=None):
     """
     queue_kwargs = __get_queue_opts(queue=queue, backend=backend)
     data = process_queue(quantity=quantity, is_runner=True, **queue_kwargs)
+    allowlist = __opts__.get("queue_runner_allowlist", [])
     for job in data["items"]:
-        __salt__[job["fun"]](*job["args"], **job["kwargs"])
+        fun = job.get("fun", "")
+        # Validate the function name is a safe dotted identifier before
+        # dispatching, preventing confused-deputy execution of arbitrary
+        # functions stored in the queue (CVE-2026-47817).
+        if not _FUN_RE.match(fun):
+            log.error(
+                "process_runner: ignoring queue entry with invalid fun name %r",
+                fun,
+            )
+            continue
+        if fun not in allowlist:
+            log.error(
+                "process_runner: fun '%s' is not in queue_runner_allowlist "
+                "(CVE-2026-47817) - refusing to dispatch. Add it to "
+                "queue_runner_allowlist in the master config to permit "
+                "execution via the queue.",
+                fun,
+            )
+            continue
+        __salt__[fun](*job["args"], **job["kwargs"])

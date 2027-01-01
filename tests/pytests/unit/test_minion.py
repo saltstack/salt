@@ -6,8 +6,10 @@ import logging
 import os
 import pathlib
 import signal
+import sys
 import threading
 import time
+import types
 import uuid
 
 import pytest
@@ -25,6 +27,7 @@ import salt.payload
 import salt.syspaths
 import salt.utils.crypt
 import salt.utils.doc
+import salt.utils.event
 import salt.utils.event as event
 import salt.utils.files
 import salt.utils.jid
@@ -338,6 +341,79 @@ async def test_send_req_async_regression_62453(minion_opts):
             # We are just validating no exception is raised
             with pytest.raises(SaltReqTimeoutError):
                 rtn = await minion._send_req_async(load, timeout)
+
+
+async def test_send_req_async_raises_when_return_has_error(minion_opts):
+    """
+    ``_send_req_async`` must mirror ``_send_req_sync``: when the return
+    event on ``__master_req_channel_return/{request_id}`` carries an
+    ``error`` field (e.g. the ``channel_unavailable`` response fired by
+    the ``__master_req_channel_payload`` branch when ``req_channel`` is
+    nulled mid-flight) the caller must see a raised ``SaltReqTimeoutError``,
+    not a silently unwrapped ``ret["ret"]`` of ``None`` which would be
+    indistinguishable from the master actually replying ``None``.
+    """
+
+    class _MockEvent:
+        def __init__(self):
+            self.returned = False
+
+        async def fire_event_async(self, *args, **kwargs):
+            return
+
+        def get_event(self, *args, **kwargs):
+            if self.returned:
+                return None
+            self.returned = True
+            return {"ret": None, "error": "channel_unavailable"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return
+
+    mock_event = _MockEvent()
+
+    minion_opts["random_startup_delay"] = 0
+    minion_opts["return_retry_tries"] = 5
+    minion_opts["grains"] = {}
+    minion_opts["ipc_mode"] = "tcp"
+    with patch("salt.loader.grains"):
+        minion = salt.minion.Minion(minion_opts)
+        try:
+            with patch("salt.utils.event.get_event", return_value=mock_event):
+                with pytest.raises(SaltReqTimeoutError, match="channel_unavailable"):
+                    await minion._send_req_async({"load": "value"}, timeout=1)
+        finally:
+            minion.destroy()
+
+
+async def test_send_req_async_main_raises_when_req_channel_none(minion_opts):
+    """
+    ``_send_req_async_main`` is the main-process send path used by
+    ``_fire_master_main``, ``_return_pub_main`` (scheduled-job returns)
+    and resource-chunk registration.  If a master-disconnect nulls
+    ``self.req_channel`` while one of those sends is in flight, the
+    ``.send`` attribute lookup raises ``AttributeError``.  The method
+    must convert that into ``SaltReqTimeoutError`` -- which every caller
+    already handles -- rather than let the ``AttributeError`` propagate
+    up to ``MinionManager.handle_event`` and be silently swallowed as
+    ``'NoneType' object has no attribute 'send'``.
+    """
+    minion_opts["random_startup_delay"] = 0
+    minion_opts["return_retry_tries"] = 1
+    minion_opts["grains"] = {}
+    with patch("salt.loader.grains"):
+        minion = salt.minion.Minion(minion_opts)
+        try:
+            minion.req_channel = None
+            with pytest.raises(
+                SaltReqTimeoutError, match="master reconnect in progress"
+            ):
+                await minion._send_req_async_main({"load": "value"}, timeout=1)
+        finally:
+            minion.destroy()
 
 
 async def test_mine_send_tries(minion_opts):
@@ -5108,3 +5184,825 @@ async def test_minion_process_process_queue_keeps_task_reference(
     with contextlib.suppress(Exception):
         await asyncio.gather(*minion._background_tasks, return_exceptions=True)
     minion.destroy()
+
+
+def _unwinding_task(cleaned):
+    """
+    A coroutine that closes something only while it unwinds after a cancel, and
+    that needs more loop iterations to do it, like closing a channel.
+    """
+
+    async def background():
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(0)
+            cleaned.append(True)
+
+    return background()
+
+
+@contextlib.contextmanager
+def _minion_ready_to_tune_in(minion_opts):
+    """
+    A real ``Minion`` on its own event loop, with the start-up that
+    ``tune_in()`` does before ``run_forever()`` replaced by no-ops.
+    """
+    loop = asyncio.new_event_loop()
+    with patch("salt.minion.Minion.ctx", MagicMock(return_value={})), patch.multiple(
+        "salt.minion.Minion",
+        _pre_tune=MagicMock(),
+        sync_connect_master=MagicMock(),
+        _state_run=MagicMock(),
+        setup_beacons=MagicMock(),
+        setup_scheduler=MagicMock(),
+        setup_state_queue_processing=MagicMock(),
+        setup_process_queue_processing=MagicMock(),
+    ), patch("salt.minion.enable_sigusr1_handler"), patch(
+        "salt.utils.process.SignalHandlingProcess.start", MagicMock(return_value=True)
+    ), patch(
+        "salt.utils.process.SignalHandlingProcess.join", MagicMock(return_value=True)
+    ):
+        minion = salt.minion.Minion(minion_opts, io_loop=loop)
+        try:
+            yield minion, loop
+        finally:
+            minion.destroy()
+            if not loop.is_closed():
+                loop.close()
+
+
+@contextlib.contextmanager
+def _syndic_manager_ready_to_tune_in(minion_opts):
+    """
+    A real ``SyndicManager`` on its own event loop, with the master connections,
+    the local client and the event forwarding that ``tune_in()`` sets up
+    replaced by mocks.
+    """
+    loop = asyncio.new_event_loop()
+    minion_opts["order_masters"] = True
+    minion_opts["_minion_conf_file"] = "minion"
+    minion_opts.setdefault("syndic_event_forward_timeout", 0.5)
+    with patch("salt.minion.SyndicManager._spawn_syndics", MagicMock()), patch(
+        "salt.client.get_local_client", MagicMock()
+    ), patch("salt.minion.tornado.ioloop.PeriodicCallback", MagicMock()), patch(
+        "salt.minion.enable_sigusr1_handler"
+    ):
+        manager = salt.minion.SyndicManager(minion_opts, io_loop=loop)
+        try:
+            yield manager, loop
+        finally:
+            manager.destroy()
+            if not loop.is_closed():
+                loop.close()
+
+
+def _interrupt():
+    raise KeyboardInterrupt
+
+
+def test_minion_tune_in_lets_background_tasks_finish_before_closing_the_loop(
+    minion_opts,
+):
+    """
+    A background task of a ``Minion`` closes its sockets only while it unwinds
+    after a cancel.  ``tune_in()`` must let it do that before it closes the loop
+    (#70624, #70857).
+    """
+    cleaned = []
+    with _minion_ready_to_tune_in(minion_opts) as (minion, loop):
+        minion._spawn_background(_unwinding_task(cleaned))
+        loop.call_later(0.1, loop.stop)
+        minion.tune_in()
+        assert cleaned == [True]
+        assert loop.is_closed()
+
+
+def test_minion_tune_in_waits_for_tasks_that_destroy_cancelled_already(minion_opts):
+    """
+    After Ctrl-C ``tune_in()`` calls ``destroy()``, which cancels the background
+    tasks and forgets them.  The drain still has to wait for them.
+    """
+    cleaned = []
+    with _minion_ready_to_tune_in(minion_opts) as (minion, loop):
+        minion._spawn_background(_unwinding_task(cleaned))
+        loop.call_later(0.1, _interrupt)
+        minion.tune_in()
+        assert not minion._background_tasks
+        assert cleaned == [True]
+        assert loop.is_closed()
+
+
+def test_minion_tune_in_closes_the_loop_when_draining_fails(minion_opts):
+    with _minion_ready_to_tune_in(minion_opts) as (minion, loop):
+        loop.call_later(0.1, loop.stop)
+        with patch(
+            "salt.utils.asynchronous.cancel_and_drain",
+            side_effect=RuntimeError("boom"),
+        ) as drain:
+            minion.tune_in()
+        drain.assert_called_once()
+        assert loop.is_closed()
+
+
+def test_syndic_manager_tune_in_lets_background_tasks_finish_before_closing_the_loop(
+    minion_opts,
+):
+    cleaned = []
+    with _syndic_manager_ready_to_tune_in(minion_opts) as (manager, loop):
+        manager._spawn_background(_unwinding_task(cleaned))
+        loop.call_later(0.1, loop.stop)
+        manager.tune_in()
+        assert cleaned == [True]
+        assert loop.is_closed()
+
+
+def test_syndic_manager_tune_in_closes_the_loop_when_draining_fails(minion_opts):
+    with _syndic_manager_ready_to_tune_in(minion_opts) as (manager, loop):
+        loop.call_later(0.1, loop.stop)
+        with patch(
+            "salt.utils.asynchronous.cancel_and_drain",
+            side_effect=RuntimeError("boom"),
+        ) as drain:
+            manager.tune_in()
+        drain.assert_called_once()
+        assert loop.is_closed()
+
+
+def _master_alive_minion(minion_opts, master_alive_interval):
+    minion_opts.update(
+        {
+            "master": "master1",
+            "master_type": "str",
+            "master_alive_interval": master_alive_interval,
+            "transport": "zeromq",
+        }
+    )
+    minion = salt.minion.Minion(
+        minion_opts, io_loop=MagicMock(spec=asyncio.AbstractEventLoop)
+    )
+    minion.ready = True
+    minion.schedule = MagicMock()
+    return minion
+
+
+def _alive_job_calls(mock_method):
+    return [
+        call
+        for call in mock_method.call_args_list
+        if call.kwargs.get("name", "").startswith("__master_alive")
+    ]
+
+
+async def test_master_disconnect_deletes_per_master_alive_job(minion_opts):
+    """
+    The master_alive job is named after the master, so the disconnect
+    handler has to delete it using that name.
+    """
+    minion = _master_alive_minion(minion_opts, 30)
+    minion.connected = True
+    with patch.object(
+        minion, "eval_master", MagicMock(side_effect=SaltClientError("down"))
+    ):
+        package = salt.utils.event.SaltEvent.pack(
+            "__master_disconnected", {"master": "master1"}
+        )
+        await minion.handle_event(package)
+
+    minion.schedule.delete_job.assert_any_call(name="__master_alive_master1")
+    assert minion.connected is False
+
+
+@pytest.mark.parametrize("master_alive_interval", [0, 30])
+async def test_master_reconnect_respects_master_alive_interval(
+    minion_opts, master_alive_interval
+):
+    """
+    When the connection is re-established, the master_alive job should
+    only come back if master_alive_interval is enabled, same as at startup.
+    """
+    minion = _master_alive_minion(minion_opts, master_alive_interval)
+    minion.connected = False
+    package = salt.utils.event.SaltEvent.pack(
+        "__master_connected", {"master": "master1"}
+    )
+    await minion.handle_event(package)
+
+    assert minion.connected is True
+    calls = _alive_job_calls(minion.schedule.modify_job)
+    if master_alive_interval:
+        assert len(calls) == 1
+        assert calls[0].kwargs["name"] == "__master_alive_master1"
+        assert calls[0].kwargs["schedule"]["seconds"] == master_alive_interval
+    else:
+        assert not calls
+
+
+@pytest.mark.parametrize("master_alive_interval", [0, 30])
+async def test_master_failover_reinit_respects_master_alive_interval(
+    minion_opts, master_alive_interval
+):
+    """
+    After a disconnect, re-initialising for the (new) master must not add
+    a master_alive job with "seconds: 0" when master_alive_interval is 0.
+    """
+    minion = _master_alive_minion(minion_opts, master_alive_interval)
+    minion.connected = True
+    pub_channel = MagicMock()
+
+    @tornado.gen.coroutine
+    def fake_eval_master(*args, **kwargs):
+        minion.connected = True
+        return "master2", pub_channel
+
+    @tornado.gen.coroutine
+    def fake_coro(*args, **kwargs):
+        return None
+
+    req_channel = MagicMock()
+    req_channel.connect = fake_coro
+    with patch.object(minion, "eval_master", fake_eval_master), patch.object(
+        minion, "_fire_master_minion_start", fake_coro
+    ), patch.object(minion, "_register_resources_with_master", fake_coro), patch.object(
+        minion, "_load_modules", MagicMock(return_value=(None, None, None, None))
+    ), patch(
+        "salt.channel.client.AsyncReqChannel.factory",
+        MagicMock(return_value=req_channel),
+    ):
+        package = salt.utils.event.SaltEvent.pack(
+            "__master_disconnected", {"master": "master1"}
+        )
+        await minion.handle_event(package)
+
+    assert minion.opts["master"] == "master2"
+    minion.schedule.delete_job.assert_any_call(name="__master_alive_master1")
+    calls = _alive_job_calls(minion.schedule.modify_job)
+    if master_alive_interval:
+        assert len(calls) == 1
+        assert calls[0].kwargs["name"] == "__master_alive_master2"
+        assert calls[0].kwargs["schedule"]["seconds"] == master_alive_interval
+    else:
+        assert not calls
+
+
+async def test_master_req_channel_payload_fires_error_when_channel_none(minion_opts):
+    """
+    If a ``__master_req_channel_payload`` event is dispatched while
+    ``req_channel`` is ``None`` -- the window ``_handle_tag_master_disconnected``
+    opens between nulling the old channel and rebuilding the new one -- the
+    branch must snapshot the channel into a local, detect the ``None`` once,
+    and fire an explicit ``channel_unavailable`` error on the matching
+    ``__master_req_channel_return/{request_id}`` tag.
+
+    Prior behavior: ``_minion.req_channel.send(...)`` NPE'd on the ``None``
+    attribute lookup, ``MinionManager.handle_event`` swallowed the exception
+    with the log line ``Error dispatching event. 'NoneType' object has no
+    attribute 'send'``, and the originating request hung until its own
+    timeout -- which operators saw as a hard failure on a job whose
+    underlying state had actually succeeded.
+    """
+    minion_opts["master"] = "master1"
+    minion = salt.minion.Minion(
+        minion_opts, io_loop=MagicMock(spec=asyncio.AbstractEventLoop)
+    )
+    minion.ready = True
+    minion.req_channel = None
+
+    fired = []
+
+    class _CapturingEvent:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        async def fire_event_async(self, data, tag):
+            fired.append((tag, data))
+
+    request_id = "req-abc-123"
+    tag = f"__master_req_channel_payload/{request_id}/master1"
+    package = salt.utils.event.SaltEvent.pack(
+        tag, {"cmd": "_return", "ret": "irrelevant"}
+    )
+
+    try:
+        with patch("salt.utils.event.get_event", return_value=_CapturingEvent()):
+            await minion.handle_event(package)
+    finally:
+        minion.destroy()
+
+    assert fired, "Expected __master_req_channel_return event to be fired"
+    event_tag, event_data = fired[0]
+    assert event_tag == f"__master_req_channel_return/{request_id}"
+    assert event_data["ret"] is None
+    assert event_data["error"] == "channel_unavailable"
+
+
+async def test_pillar_refresh_marks_request_as_regular_fetch():
+    """
+    The minion's own pillar refresh is what updates the master's targeting
+    data, so it must ask for it.
+    """
+    minion = MagicMock(
+        opts={"grains": {}, "id": "m1", "saltenv": "base", "pillarenv": "dev"},
+        connected=True,
+    )
+    pillar = MagicMock()
+    pillar.compile_pillar = AsyncMock(side_effect=SaltClientError("down"))
+    pillar.aclose = AsyncMock()
+    with patch("salt.pillar.get_async_pillar", return_value=pillar) as get_pillar:
+        with patch("salt.utils.event.get_event"):
+            await salt.minion.Minion.pillar_refresh(minion, clean_cache=True)
+    kwargs = get_pillar.call_args.kwargs
+    assert kwargs["snapshot"] is True
+    assert kwargs["pillarenv"] == "dev"
+    assert kwargs["clean_cache"] is True
+
+
+def _tune_in_manager(loop, spawn):
+    """
+    The parts of a MinionManager that ``tune_in`` uses, without building a real one.
+    """
+    manager = types.SimpleNamespace(
+        io_loop=loop, _bind=lambda: None, _background_tasks=set()
+    )
+    manager._spawn_minions = lambda: spawn(manager)
+    return manager
+
+
+def test_tune_in_lets_background_tasks_finish_before_closing_the_loop():
+    """
+    ``tune_in()`` can return before ``MinionManager.destroy()`` runs, which then
+    finds a closed loop.  The background tasks must be able to run their cleanup
+    before the loop is closed, otherwise the sockets they hold stay open
+    (#70624, #70857).
+    """
+    loop = asyncio.new_event_loop()
+    cleaned = []
+
+    async def background():
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            # a channel that is closed with ``await`` needs more loop iterations
+            await asyncio.sleep(0)
+            cleaned.append(True)
+
+    def spawn(manager):
+        task = manager.io_loop.create_task(background())
+        manager._background_tasks.add(task)
+        manager.io_loop.call_later(0.05, sys.exit)
+
+    salt.minion.MinionManager.tune_in(_tune_in_manager(loop, spawn))
+    assert cleaned == [True]
+    assert loop.is_closed()
+
+
+def test_tune_in_waits_for_tasks_that_destroy_cancelled_already():
+    """
+    SIGTERM: ``destroy()`` cancels the background tasks and forgets them, then
+    ``SystemExit`` ends ``run_forever()`` before they could unwind.
+    """
+    loop = asyncio.new_event_loop()
+    cleaned = []
+
+    async def background():
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(0.2)
+            cleaned.append(True)
+
+    def spawn(manager):
+        task = manager.io_loop.create_task(background())
+        manager._background_tasks.add(task)
+
+        def destroy():
+            for background_task in list(manager._background_tasks):
+                background_task.cancel()
+            manager._background_tasks.clear()
+            sys.exit()
+
+        manager.io_loop.call_later(0.05, destroy)
+
+    salt.minion.MinionManager.tune_in(_tune_in_manager(loop, spawn))
+    assert cleaned == [True]
+    assert loop.is_closed()
+
+
+def test_tune_in_closes_the_loop_when_draining_fails():
+    loop = asyncio.new_event_loop()
+
+    def spawn(manager):
+        manager.io_loop.call_later(0.05, sys.exit)
+
+    with patch(
+        "salt.utils.asynchronous.cancel_and_drain", side_effect=RuntimeError("boom")
+    ):
+        salt.minion.MinionManager.tune_in(_tune_in_manager(loop, spawn))
+    assert loop.is_closed()
+
+
+def test_tune_in_closes_the_loop_when_a_task_does_not_finish(caplog):
+    """
+    A task that ignores the cancel must not keep the minion from stopping.
+    """
+    loop = asyncio.new_event_loop()
+    stop = []
+    real_drain = salt.utils.asynchronous.cancel_and_drain
+
+    async def stubborn():
+        while not stop:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                pass
+
+    def spawn(manager):
+        task = manager.io_loop.create_task(stubborn())
+        manager._background_tasks.add(task)
+        manager.io_loop.call_later(0.05, sys.exit)
+
+    # the real timeout is 5 seconds, do not wait that long in a test
+    with patch(
+        "salt.utils.asynchronous.cancel_and_drain",
+        side_effect=lambda lp, tasks: real_drain(lp, tasks, timeout=0.2),
+    ):
+        with caplog.at_level(logging.WARNING):
+            salt.minion.MinionManager.tune_in(_tune_in_manager(loop, spawn))
+    stop.append(True)
+    assert loop.is_closed()
+    assert "did not finish" in caplog.text
+    # the message says which coroutine is stuck, not just ``Task-<number>``
+    assert "stubborn" in caplog.text
+
+
+def test_tune_in_does_not_wait_when_there_is_nothing_to_drain():
+    loop = asyncio.new_event_loop()
+
+    def spawn(manager):
+        manager.io_loop.call_later(0.05, sys.exit)
+
+    start = time.monotonic()
+    salt.minion.MinionManager.tune_in(_tune_in_manager(loop, spawn))
+    assert time.monotonic() - start < 2
+    assert loop.is_closed()
+
+
+# ---------------------------------------------------------------------------
+# Tests for SSDP fingerprint requirement (CVE-2026-47815)
+# ---------------------------------------------------------------------------
+
+
+class TestDiscoverMastersSSDPFingerprint:
+    """
+    _discover_masters() must refuse to connect when SSDP selects a master but
+    master_finger is not configured, unless discovery_insecure_auth is True.
+    Config-load validation (_update_discovery_config) is the primary
+    enforcement point and should prevent this state from being reachable in
+    practice; these tests exercise this function's own defense-in-depth check.
+    """
+
+    def _make_opts(self, master_finger=None, discovery_insecure_auth=False):
+        from salt.config import DEFAULT_MINION_OPTS
+
+        opts = {
+            "master": DEFAULT_MINION_OPTS["master"],
+            "discovery": {"attempts": 1, "pause": 0, "match": "any", "mapping": {}},
+            "discovery_insecure_auth": discovery_insecure_auth,
+        }
+        if master_finger:
+            opts["master_finger"] = master_finger
+        return opts
+
+    def test_refuses_connection_without_master_finger_by_default(self, caplog):
+        opts = self._make_opts()
+        original_master = opts["master"]
+        minion = MagicMock()
+        minion.opts = opts
+        fake_masters = {"1.2.3.4": [{"master": "1.2.3.4"}]}
+
+        with patch("salt.utils.ssdp.SSDPDiscoveryClient") as mock_ssdp, caplog.at_level(
+            logging.CRITICAL, logger="salt.minion"
+        ):
+            mock_ssdp.return_value.discover.return_value = fake_masters
+            salt.minion.Minion._discover_masters(minion)
+
+        # master must NOT have been updated when master_finger is unset and
+        # discovery_insecure_auth was not explicitly set
+        assert opts["master"] == original_master
+        assert any("master_finger" in r.message for r in caplog.records)
+
+    def test_allows_connection_with_discovery_insecure_auth_true(self, caplog):
+        opts = self._make_opts(discovery_insecure_auth=True)
+        minion = MagicMock()
+        minion.opts = opts
+        fake_masters = {"1.2.3.4": [{"master": "1.2.3.4"}]}
+
+        with patch("salt.utils.ssdp.SSDPDiscoveryClient") as mock_ssdp, caplog.at_level(
+            logging.CRITICAL, logger="salt.minion"
+        ):
+            mock_ssdp.return_value.discover.return_value = fake_masters
+            salt.minion.Minion._discover_masters(minion)
+
+        # the explicit, documented opt-out is honored
+        assert opts["master"] == "1.2.3.4"
+        assert any("discovery_insecure_auth" in r.message for r in caplog.records)
+
+    def test_accepts_connection_when_master_finger_configured(self, caplog):
+        opts = self._make_opts(master_finger="AA:BB:CC:DD")
+        minion = MagicMock()
+        minion.opts = opts
+        fake_masters = {"1.2.3.4": [{"master": "1.2.3.4"}]}
+
+        with patch("salt.utils.ssdp.SSDPDiscoveryClient") as mock_ssdp:
+            mock_ssdp.return_value.discover.return_value = fake_masters
+            salt.minion.Minion._discover_masters(minion)
+
+        assert opts["master"] == "1.2.3.4"
+
+
+# Tests for CVE-2026-47855: Windows TCP IPC control-plane event injection
+# ---------------------------------------------------------------------------
+
+
+class TestIPCWriteToken:
+    """Verify that handle_event rejects control-plane events without the IPC token."""
+
+    def _make_opts(self, ipc_mode, token=None):
+        opts = {
+            "ipc_mode": ipc_mode,
+            "master": "localhost",
+            "id": "test-minion",
+        }
+        if token is not None:
+            opts["ipc_write_token"] = token
+        return opts
+
+    def _make_package(self, tag, data):
+        return salt.payload.dumps({"tag": tag, "data": data}, use_bin_type=True)
+
+    def test_token_set_when_ipc_mode_tcp(self, minion_opts):
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        with patch("salt.minion.Minion._post_master_init", MagicMock()):
+            m = salt.minion.Minion.__new__(salt.minion.Minion)
+            m.opts = minion_opts
+            m.opts["ipc_mode"] = "tcp"
+            import secrets
+
+            m.opts["ipc_write_token"] = secrets.token_hex(32)
+            assert len(m.opts["ipc_write_token"]) == 64
+
+    def test_protected_event_rejected_without_token(self, minion_opts):
+        """manage_schedule event without token is dropped on TCP IPC."""
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+
+        dispatched = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            m.manage_schedule = MagicMock()
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=("manage_schedule", {"func": "run_job", "name": "evil"}),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                dispatched.append(m.manage_schedule.called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert dispatched == [False]
+
+    def test_protected_event_accepted_with_token(self, minion_opts):
+        """manage_schedule event with correct token is not dropped on TCP IPC."""
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+
+        dispatched = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            m.manage_schedule = MagicMock()
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=(
+                    "manage_schedule",
+                    {"func": "list", "_ipc_token": token},
+                ),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                dispatched.append(m.manage_schedule.called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert dispatched == [True]
+
+    def test_unprotected_event_passes_without_token(self, minion_opts):
+        """Non-control-plane events are not gated by the IPC token."""
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+
+        reached_dispatch = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            m.beacons_refresh = MagicMock()
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=("beacons_refresh", {}),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                reached_dispatch.append(m.beacons_refresh.called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert reached_dispatch == [True]
+
+    @pytest.mark.parametrize(
+        "tag,attr,event_data",
+        [
+            ("environ_setenv", "environ_setenv", {}),
+            ("_minion_mine", "_mine_send", {}),
+            ("fire_master", "_fire_master_main", {"tag": "x", "data": {}}),
+        ],
+    )
+    def test_newly_protected_event_rejected_without_token(
+        self, minion_opts, tag, attr, event_data
+    ):
+        """
+        environ_setenv, _minion_mine, and fire_master are at least as
+        security-sensitive as the originally-gated tags (env var injection,
+        forwarding arbitrary data to the master) and must also require the
+        IPC token (CVE-2026-47855).
+        """
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+
+        dispatched = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            setattr(m, attr, MagicMock())
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=(tag, event_data),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                dispatched.append(getattr(m, attr).called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert dispatched == [False]
+
+    @pytest.mark.parametrize(
+        "tag,attr,event_data",
+        [
+            ("environ_setenv", "environ_setenv", {}),
+            ("_minion_mine", "_mine_send", {}),
+        ],
+    )
+    def test_newly_protected_event_accepted_with_token(
+        self, minion_opts, tag, attr, event_data
+    ):
+        """The same newly-protected tags proceed normally with a valid token."""
+        token = "aabbccdd" * 8
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts["ipc_write_token"] = token
+        event_data = dict(event_data, _ipc_token=token)
+
+        dispatched = []
+
+        @tornado.gen.coroutine
+        def _run():
+            m = MagicMock()
+            m.opts = minion_opts
+            m.ready = True
+            m.deltaproxy_objs = {}
+            # ``_mine_send`` is ``async def`` on 3008.x and awaited from
+            # handle_event; the sync ``environ_setenv`` is called directly.
+            setattr(m, attr, AsyncMock() if attr == "_mine_send" else MagicMock())
+
+            with patch.object(
+                salt.utils.event.SaltEvent,
+                "unpack",
+                return_value=(tag, event_data),
+            ):
+                pkg = b""
+                try:
+                    yield salt.minion.Minion.handle_event(m, pkg)
+                except (tornado.gen.Return, StopIteration):
+                    pass
+                dispatched.append(getattr(m, attr).called)
+
+        tornado.ioloop.IOLoop.current().run_sync(_run)
+        assert dispatched == [True]
+
+
+class TestIPCWriteTokenGeneration:
+    """
+    Tests for _ensure_ipc_write_token, the shared helper that closes the
+    startup race where the IPC socket could accept connections before a
+    token existed to check them against (CVE-2026-47855).
+    """
+
+    def test_minion_manager_generates_token_before_bind(self, minion_opts):
+        """
+        MinionManager must generate the token in __init__, before _bind()
+        ever runs, so there is no window where the IPC socket is live
+        without a token to check incoming events against.
+        """
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        mm = salt.minion.MinionManager(minion_opts)
+        assert mm.opts.get("ipc_write_token")
+        assert len(mm.opts["ipc_write_token"]) == 64
+
+    def test_windows_acl_hardening_applied(self, minion_opts, tmp_path):
+        """On Windows, the token file's ACL must be restricted via win_dacl."""
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        minion_opts["sock_dir"] = str(tmp_path)
+
+        mock_dacl_obj = MagicMock()
+        with patch("salt.utils.platform.is_windows", return_value=True), patch(
+            "salt.utils.win_dacl.set_owner"
+        ) as mock_set_owner, patch(
+            "salt.utils.win_dacl.dacl", return_value=mock_dacl_obj
+        ) as mock_dacl:
+            salt.minion._ensure_ipc_write_token(minion_opts)
+
+        mock_set_owner.assert_called_once()
+        mock_dacl.assert_called_once_with(obj_type="file")
+        assert mock_dacl_obj.add_ace.call_count == 3
+        mock_dacl_obj.save.assert_called_once()
+
+    def test_windows_acl_skipped_on_posix(self, minion_opts, tmp_path):
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        minion_opts["sock_dir"] = str(tmp_path)
+
+        with patch("salt.utils.platform.is_windows", return_value=False), patch(
+            "salt.utils.win_dacl.set_owner"
+        ) as mock_set_owner:
+            salt.minion._ensure_ipc_write_token(minion_opts)
+
+        mock_set_owner.assert_not_called()
+
+    def test_windows_acl_failure_does_not_raise(self, minion_opts, tmp_path):
+        """
+        ACL hardening is best-effort: a failure must be logged, not raised,
+        so it can't be abused to prevent the minion from starting.
+        """
+        minion_opts["ipc_mode"] = "tcp"
+        minion_opts.pop("ipc_write_token", None)
+        minion_opts["sock_dir"] = str(tmp_path)
+
+        with patch("salt.utils.platform.is_windows", return_value=True), patch(
+            "salt.utils.win_dacl.set_owner", side_effect=Exception("boom")
+        ):
+            salt.minion._ensure_ipc_write_token(minion_opts)
+
+        assert minion_opts.get("ipc_write_token")
