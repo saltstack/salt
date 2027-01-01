@@ -1413,7 +1413,7 @@ DEFAULT_MINION_OPTS = immutabletypes.freeze(
         "request_channel_timeout": 60,
         "request_channel_tries": 3,
         "reconnect_rebuild_timeout": 420,
-        "reconnect_rebuild_tries": 20,
+        "reconnect_rebuild_tries": 5,
         "gpg_cache": False,
         "gpg_cache_ttl": 86400,
         "gpg_cache_backend": "disk",
