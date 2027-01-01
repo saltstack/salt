@@ -27,26 +27,54 @@ updating documentation, or fixing tests—should be targeted at the appropriate
 branch. This helps us manage changes effectively and maintain stability across
 versions.
 
+Supported branches
+------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 60
+
+   * - Branch
+     - Policy
+     - Accepts
+   * - ``3006.x``
+     - Security maintenance (through **July 2027**)
+     - CVE and critical security fixes **only**
+   * - ``3008.x``
+     - Active bug-fix branch
+     - Bug fixes, test fixes, and documentation fixes
+   * - ``master``
+     - Next major release (in development)
+     - New features and enhancements; fixes merged forward from ``3008.x``
+
+Fixes on ``3008.x`` are merged forward to ``master`` automatically, so you do
+not need to open a separate PR against ``master`` for a bug fix. The ``3007.x``
+branch has reached end of life and no longer receives fixes.
+
+Where to target your PR
+-----------------------
+
 - **Bug Fixes:**
 
-  Create your Pull Request against the oldest supported branch where the bug
-  exists. This ensures that the fix can be applied to all relevant versions.
+  Create your Pull Request against ``3008.x``. It will be merged forward to
+  ``master``. Only open a PR against ``3006.x`` if the change is a CVE or
+  critical security fix; otherwise maintainers will ask you to retarget.
 
 - **New Features**:
 
-  For new features or enhancements, create your Pull Request against the master
-  branch.
+  For new features or enhancements, create your Pull Request against the
+  ``master`` branch.
 
 - **Documentation Updates:**
 
-  Documentation changes should be made against the master branch, unless they
-  are related to a bug fix, in which case they should follow the same branch as
-  the bug fix.
+  Documentation changes should be made against the ``master`` branch, unless
+  they are related to a bug fix, in which case they should follow the same
+  branch as the bug fix.
 
 - **Test Fixes:**
 
-  Pull Requests that fix broken or failing tests should be created against the
-  oldest supported branch where the issue occurs.
+  Pull Requests that fix broken or failing tests should be created against
+  ``3008.x``.
 
 Incremental Ruff Checks (3008 and Later)
 ========================================
