@@ -5696,7 +5696,7 @@ def check_perms(
                 current_serole,
                 current_setype,
                 current_serange,
-            ) = get_selinux_context(name).split(":")
+            ) = get_selinux_context(name).split(":", 3)
             log.debug(
                 "Current selinux context user:%s role:%s type:%s range:%s",
                 current_seuser,
@@ -5777,8 +5777,8 @@ def check_perms(
                             current_serole,
                             current_setype,
                             current_serange,
-                        ) = result.split(":")
-                    except ValueError:
+                        ) = result.split(":", 3)
+                    except (AttributeError, ValueError):
                         log.error("Unable to set current selinux attributes")
                         ret["result"] = False
                         ret["comment"].append("Failed to set selinux attributes")
@@ -6405,7 +6405,7 @@ def check_file_meta(
                     current_serole,
                     current_setype,
                     current_serange,
-                ) = get_selinux_context(name).split(":")
+                ) = get_selinux_context(name).split(":", 3)
                 log.debug(
                     "Current selinux context user:%s role:%s type:%s range:%s",
                     current_seuser,
@@ -6413,18 +6413,18 @@ def check_file_meta(
                     current_setype,
                     current_serange,
                 )
-            except ValueError as exc:
+            except ValueError:
                 log.error("Unable to get current selinux attributes")
-                changes["selinux"] = exc.strerror
-
-            if seuser and seuser != current_seuser:
-                changes["selinux"] = {"user": seuser}
-            if serole and serole != current_serole:
-                changes["selinux"] = {"role": serole}
-            if setype and setype != current_setype:
-                changes["selinux"] = {"type": setype}
-            if serange and serange != current_serange:
-                changes["selinux"] = {"range": serange}
+                changes["selinux"] = "Failed to get selinux attributes"
+            else:
+                if seuser and seuser != current_seuser:
+                    changes["selinux"] = {"user": seuser}
+                if serole and serole != current_serole:
+                    changes["selinux"] = {"role": serole}
+                if setype and setype != current_setype:
+                    changes["selinux"] = {"type": setype}
+                if serange and serange != current_serange:
+                    changes["selinux"] = {"range": serange}
 
     if any([ignore_ordering, ignore_whitespace, ignore_comment_characters]):
         return has_changes, changes
