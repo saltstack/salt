@@ -3689,6 +3689,7 @@ def managed(
                     setype=setype,
                     serange=serange,
                     verify_ssl=verify_ssl,
+                    use_etag=use_etag,
                     follow_symlinks=follow_symlinks,
                     source_hash_sig=source_hash_sig,
                     signed_by_any=signed_by_any,

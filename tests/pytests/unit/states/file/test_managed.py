@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+import salt.modules.file as filemod
 import salt.serializers.json as jsonserializer
 import salt.serializers.msgpack as msgpackserializer
 import salt.serializers.yaml as yamlserializer
@@ -36,6 +37,30 @@ def configure_loader_modules():
             "__utils__": {},
         }
     }
+
+
+@pytest.mark.parametrize("use_etag", [False, True])
+def test_managed_dry_run_forwards_use_etag(tmp_path, monkeypatch, use_etag):
+    name = str(tmp_path / "managed")
+    source = "https://example.com/managed"
+    get_managed = MagicMock(return_value=("", {}, ""))
+    monkeypatch.setitem(filestate.__opts__, "test", True)
+    monkeypatch.setitem(
+        filestate.__salt__, "file.check_managed_changes", filemod.check_managed_changes
+    )
+    monkeypatch.setattr(filestate, "_load_accumulators", lambda: ({}, {}))
+    monkeypatch.setattr(filemod, "source_list", lambda *_: (source, None))
+    monkeypatch.setattr(filemod, "get_managed", get_managed)
+    monkeypatch.setattr(
+        filemod, "check_file_meta", lambda *args, **kwargs: {"diff": "preview"}
+    )
+
+    result = filestate.managed(name, source=source, use_etag=use_etag)
+
+    assert result["result"] is None
+    assert result["changes"] == {"diff": "preview"}
+    assert get_managed.call_args.kwargs["use_etag"] is use_etag
+    assert not os.path.exists(name)
 
 
 # 'managed' function tests: 1
