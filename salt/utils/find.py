@@ -226,6 +226,16 @@ def _parse_size(value):
     return min_size, max_size
 
 
+def _get_file_type(path, fstat):
+    """
+    Return the file type bits for path. fstat describes the target of a symlink
+    if the target exists, so symlinks have to be detected separately.
+    """
+    if os.path.islink(path):
+        return stat.S_IFLNK
+    return stat.S_IFMT(fstat[stat.ST_MODE])
+
+
 class Option:
     """
     Abstract base class for all find options.
@@ -331,7 +341,7 @@ class TypeOption(Option):
         return _REQUIRES_STAT
 
     def match(self, dirname, filename, fstat):
-        return stat.S_IFMT(fstat[stat.ST_MODE]) in self.ftypes
+        return _get_file_type(os.path.join(dirname, filename), fstat) in self.ftypes
 
 
 class OwnerOption(Option):
@@ -505,7 +515,7 @@ class PrintOption(Option):
             elif arg == "size":
                 result.append(fstat[stat.ST_SIZE])
             elif arg == "type":
-                result.append(_FILE_TYPES.get(stat.S_IFMT(fstat[stat.ST_MODE]), "?"))
+                result.append(_FILE_TYPES.get(_get_file_type(fullpath, fstat), "?"))
             elif arg == "mode":
                 # PY3 compatibility: Use radix value 8 on int type-cast explicitly
                 result.append(int(oct(fstat[stat.ST_MODE])[-3:], 8))
