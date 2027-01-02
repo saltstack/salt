@@ -17,6 +17,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -32,7 +33,6 @@ import salt.modules.cmdmod
 import salt.modules.file as file
 import salt.modules.network
 import salt.modules.smbios
-import salt.utils.args
 import salt.utils.dns
 import salt.utils.files
 import salt.utils.locales
@@ -3683,15 +3683,17 @@ def kernelparams():
                 "/proc/cmdline", "r", errors="surrogateescape"
             ) as fhr:
                 cmdline = fhr.read()
+                # The kernel only treats double quotes as special. Backslashes and
+                # single quotes are part of the value.
+                lexer = shlex.shlex(cmdline, posix=True)
+                lexer.whitespace_split = True
+                lexer.commenters = ""
+                lexer.escape = ""
+                lexer.quotes = '"'
                 grains = {"kernelparams": []}
-                for data in [
-                    item.split("=") for item in salt.utils.args.shlex_split(cmdline)
-                ]:
-                    value = None
-                    if len(data) == 2:
-                        value = data[1].strip('"')
-
-                    grains["kernelparams"] += [(data[0], value)]
+                for item in lexer:
+                    key, sep, value = item.partition("=")
+                    grains["kernelparams"] += [(key, value if sep else None)]
         except FileNotFoundError:
             grains = {}
         except OSError as exc:
