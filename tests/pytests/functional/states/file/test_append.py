@@ -183,3 +183,38 @@ def test_append_show_changes(file, show_changes, tmp_path):
         assert "cheese" in ret.changes["diff"]
     else:
         assert ret.changes["diff"] == "<show_changes=False>"
+
+
+@pytest.mark.parametrize("fun", ("append", "prepend", "blockreplace"))
+def test_source_list_uses_first_existing_source(file, tmp_path, state_tree, fun):
+    """
+    A list passed as "source" uses the first source which exists
+    https://github.com/saltstack/salt/issues/66404
+    """
+    name = tmp_path / "testfile"
+    kwargs = {}
+    if fun == "blockreplace":
+        name.write_text("# START\n# END\n")
+        kwargs = {"marker_start": "# START", "marker_end": "# END"}
+    else:
+        name.write_text("#salty!\n")
+    with pytest.helpers.temp_file("cheese", directory=state_tree, contents="cheese"):
+        ret = getattr(file, fun)(
+            name=str(name), source=["salt://missing", "salt://cheese"], **kwargs
+        )
+    assert ret.result is True
+    assert "cheese" in name.read_text()
+
+
+@pytest.mark.parametrize("fun", ("append", "prepend", "blockreplace"))
+def test_source_list_without_existing_source(file, tmp_path, fun):
+    """
+    When no source in the list exists, the state fails without a traceback
+    https://github.com/saltstack/salt/issues/66404
+    """
+    name = tmp_path / "testfile"
+    name.write_text("#salty!\n")
+    ret = getattr(file, fun)(name=str(name), source=["salt://missing"])
+    assert ret.result is False
+    assert ret.comment == "none of the specified sources were found"
+    assert name.read_text() == "#salty!\n"
