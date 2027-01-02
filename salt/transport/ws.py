@@ -248,6 +248,19 @@ class PublishClient(salt.transport.base.PublishClient):
             body = messages
         return body
 
+    def _create_socket(self, addr_info):
+        """
+        Create the socket of the publish connection, with TCP keepalive.
+
+        The minion only listens on this connection. Without keepalive it
+        never notices that the connection is gone if nothing tells it so,
+        for example when a firewall drops an idle connection.
+        """
+        family, type_, proto, _, _ = addr_info
+        sock = socket.socket(family=family, type=type_, proto=proto)
+        _set_tcp_keepalive(sock, self.opts)
+        return sock
+
     async def getstream(self, **kwargs):
         if self.source_ip or self.source_port:
             kwargs.update(source_ip=self.source_ip, source_port=self.source_port)
@@ -262,7 +275,7 @@ class PublishClient(salt.transport.base.PublishClient):
                 if self.ssl is not None:
                     ctx = salt.transport.base.ssl_context(self.ssl, server_side=False)
                 if self.host and self.port:
-                    conn = aiohttp.TCPConnector()
+                    conn = aiohttp.TCPConnector(socket_factory=self._create_socket)
                     session = aiohttp.ClientSession(connector=conn)
                     # Stay on the resolved address. A hostname master is
                     # sent as Host so a proxy can route on the configured name.
