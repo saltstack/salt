@@ -1352,6 +1352,14 @@ def _unify_sources_and_hashes(
         return (False, "source_hash and source_hashes are mutually exclusive", [])
 
     if source:
+        # A list of sources means "use the first one which exists"
+        if isinstance(source, list):
+            try:
+                source, source_hash = __salt__["file.source_list"](
+                    source, source_hash, __env__
+                )
+            except CommandExecutionError as exc:
+                return (False, str(exc), [])
         return (True, "", [(source, source_hash)])
 
     # Make a nice neat list of tuples exactly len(sources) long..

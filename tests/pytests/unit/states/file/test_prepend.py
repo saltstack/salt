@@ -72,6 +72,7 @@ def test_prepend():
             "cp.get_template": mock_f,
             "file.search": mock_f,
             "file.prepend": mock_t,
+            "file.source_list": MagicMock(return_value=(source[0], None)),
         },
     ):
         comt = "The following files will be changed:\n/tmp/etc: directory - new\n"
@@ -89,8 +90,8 @@ def test_prepend():
 
         with patch.object(os.path, "isabs", mock_t):
             with patch.object(os.path, "exists", mock_t):
-                comt = f"Failed to load template file {source}"
-                ret.update({"comment": comt, "name": source, "data": []})
+                comt = f"Failed to load template file {source[0]}"
+                ret.update({"comment": comt, "name": source[0], "data": []})
                 assert filestate.prepend(name, source=source) == ret
 
                 ret.pop("data", None)
